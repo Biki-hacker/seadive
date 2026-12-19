@@ -1,0 +1,552 @@
+use seadive_agent::AgentEvent;
+use seadive_core::{ActionId, ActionKind, ActionStep, TaskState, VerificationSpec};
+use seadive_runtime::TaskControl;
+use seadive_session::format_user_error;
+
+use super::*;
+
+#[test]
+fn tui_state_handles_voice_agent_and_approval_events() {
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 10, true, ApprovalMode::Confirm);
+    assert!(state.credential_present);
+    assert!(state.vision_enabled);
+    assert_eq!(state.approval_mode, ApprovalMode::Confirm);
+
+    assert_eq!(state.cycle_approval_mode(), ApprovalMode::AutoUi);
+    assert_eq!(state.cycle_approval_mode(), ApprovalMode::FullAuto);
+    assert_eq!(state.cycle_approval_mode(), ApprovalMode::Guide);
+    assert_eq!(state.cycle_approval_mode(), ApprovalMode::Confirm);
+
+    let cmd = state.apply_event(UiEvent::VoiceTranscript {
+        text: "Open Chrome".to_string(),
+        audio_duration_ms: 1200,
+        inference_ms: 180,
+        load_ms: Some(900),
+        hands_free_gen: None,
+    });
+    assert_eq!(cmd.as_deref(), Some("Open Chrome"));
+    assert!(!state.transcribing);
+
+    let silent = state.apply_event(UiEvent::VoiceSilence {
+        audio_duration_ms: 800,
+        inference_ms: 0,
+        load_ms: None,
+        hands_free_gen: None,
+    });
+    assert!(silent.is_none());
+    assert_eq!(state.stage, "IDLE");
+
+    let (tx, _rx) = mpsc::sync_channel(1);
+    state.apply_event(UiEvent::ApprovalNeeded {
+        step: Box::new(ActionStep {
+            id: ActionId(1),
+            action: ActionKind::TypeText {
+                target: None,
+                text: "Hello?".to_string(),
+            },
+            timeout_ms: 1000,
+            verification: VerificationSpec::None,
+        }),
+        fingerprint: "abcdef1234567890".to_string(),
+        responder: tx,
+    });
+    assert!(state.pending_approval.is_some());
+    assert_eq!(state.stage, "AWAITING APPROVAL");
+
+    state.apply_event(UiEvent::TaskFinished {
+        final_state: TaskState::Completed,
+        turns_executed: 2,
+        summary: "Sent greeting".to_string(),
+        error: None,
+    });
+    assert!(state.pending_approval.is_none());
+    assert_eq!(state.stage, "COMPLETED");
+    assert_eq!(state.turn_label, "2/10");
+
+    // Continuation lines must stay strictly within max_width after accounting for 2-space indent.
+    let wrapped = wrap_text(
+        "Check file contents inside C:\\Users\\demo\\Workspace\\notes.txt",
+        24,
+    );
+    assert!(wrapped.len() >= 2);
+    assert!(
+        wrapped.iter().all(|l| l.chars().count() <= 24),
+        "{wrapped:?}"
+    );
+
+    record_command_history(&mut state.session, "first task");
+    record_command_history(&mut state.session, "second task");
+    recall_history_prev(&mut state.session);
+    assert_eq!(state.input, "second task");
+    recall_history_prev(&mut state.session);
+    assert_eq!(state.input, "first task");
+    recall_history_next(&mut state.session);
+    assert_eq!(state.input, "second task");
+    recall_history_next(&mut state.session);
+    assert!(state.input.is_empty());
+
+    assert!(format_user_error("HTTP 503 high demand").contains("temporarily busy"));
+    assert!(format_user_error("provider authentication failed: HTTP 401").contains("config.toml"));
+    // Bare screen coordinates must never trigger HTTP status error rewriting.
+    let coord_err = "click failed at (429, 503) in window 401";
+    assert_eq!(format_user_error(coord_err), coord_err);
+}
+
+#[test]
+fn tui_mid_flight_steering_pauses_and_steers_existing_task() {
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 10, true, ApprovalMode::Confirm);
+    let ctrl = TaskControl::default();
+    state.hands_free_enabled = true;
+    state.hands_free_gen = 1;
+    state.running_cancel = Some(ctrl.cancel_token().clone());
+    state.running_control = Some(ctrl.clone());
+
+    // Hands-free speech onset immediately pauses active execution.
+    assert!(
+        state
+            .apply_event(UiEvent::HandsFreeSpeechStarted { generation: 1 })
+            .is_none()
+    );
+    assert!(ctrl.is_paused());
+
+    // Empty STT transcript after accidental cough resumes cleanly instead of freezing forever.
+    assert!(
+        state
+            .apply_event(UiEvent::VoiceSilence {
+                audio_duration_ms: 400,
+                inference_ms: 10,
+                load_ms: None,
+                hands_free_gen: Some(1),
+            })
+            .is_none()
+    );
+    assert!(!ctrl.is_paused());
+
+    // Spoken context steering while busy injects note into existing ctrl and returns None.
+    let launch_new = state.apply_event(UiEvent::VoiceTranscript {
+        text: "Save as PDF instead".to_string(),
+        audio_duration_ms: 1000,
+        inference_ms: 120,
+        load_ms: None,
+        hands_free_gen: Some(1),
+    });
+    assert!(
+        launch_new.is_none(),
+        "mid-flight steering must NOT launch a second parallel task"
+    );
+    assert_eq!(
+        ctrl.drain_steering(),
+        vec!["Save as PDF instead".to_string()]
+    );
+
+    // "stop" cancels the running task locally without extra tokens.
+    assert!(state.apply_mid_flight_steering("stop"));
+    assert!(ctrl.is_cancelled());
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => Arc::new(r),
+        Err(e) => panic!("failed building runtime: {e}"),
+    };
+    let (ev_tx, _ev_rx) = mpsc::channel();
+    let ctrl2 = TaskControl::default();
+    state.running_cancel = Some(ctrl2.cancel_token().clone());
+    state.running_control = Some(ctrl2.clone());
+    state.pending_approval = None;
+    state.recording = None;
+
+    // Empty Backspace and Alt+char must NOT pause an active task.
+    assert!(!handle_key_event(
+        KeyCode::Backspace,
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(!ctrl2.is_paused());
+    assert!(!handle_key_event(
+        KeyCode::Char('x'),
+        KeyModifiers::ALT,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(!ctrl2.is_paused());
+    assert!(state.input.is_empty());
+
+    // Typing into the prompt box pauses execution; clearing via Esc resumes it cleanly.
+    assert!(!handle_key_event(
+        KeyCode::Char('g'),
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(ctrl2.is_paused());
+    assert!(!handle_key_event(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(state.input.is_empty());
+    assert!(!ctrl2.is_paused());
+
+    // Typing and pressing Enter steers with context.
+    assert!(!handle_key_event(
+        KeyCode::Char('g'),
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(!handle_key_event(
+        KeyCode::Char('o'),
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(!handle_key_event(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(state.input.is_empty());
+    assert_eq!(ctrl2.drain_steering(), vec!["go".to_string()]);
+}
+
+#[test]
+fn tui_sticky_overlay_persists_across_completion_until_dismissed() {
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 10, true, ApprovalMode::Confirm);
+    assert!(
+        state
+            .apply_event(UiEvent::Agent(AgentEvent::OverlayUpdated { active: true }))
+            .is_none()
+    );
+    assert!(state.sticky_overlay_active);
+
+    state.apply_event(UiEvent::TaskFinished {
+        final_state: TaskState::Completed,
+        turns_executed: 1,
+        summary: "Annotated".to_string(),
+        error: None,
+    });
+    assert!(state.sticky_overlay_active);
+
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => Arc::new(r),
+        Err(e) => panic!("failed building runtime: {e}"),
+    };
+    let (ev_tx, _ev_rx) = mpsc::channel();
+    let quit = handle_key_event(KeyCode::Esc, KeyModifiers::NONE, &rt, &mut state, &ev_tx);
+    assert!(!quit);
+    assert!(!state.sticky_overlay_active);
+
+    let _ = state.apply_event(UiEvent::Agent(AgentEvent::OverlayUpdated { active: true }));
+    let quit_f8 = handle_key_event(KeyCode::F(8), KeyModifiers::NONE, &rt, &mut state, &ev_tx);
+    assert!(!quit_f8);
+    assert!(!state.sticky_overlay_active);
+}
+
+#[test]
+fn voice_model_ready_clears_preload_busy_flags() {
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 10, true, ApprovalMode::Confirm);
+    state.transcribing = true;
+    state.downloading_stt = true;
+    state.stt_loading = true;
+    assert!(state.is_busy());
+    assert!(
+        state
+            .apply_event(UiEvent::VoiceModelReady(PathBuf::from(
+                "C:/models/moonshine-medium-streaming-en"
+            )))
+            .is_none()
+    );
+    assert!(!state.transcribing);
+    assert!(!state.downloading_stt);
+    assert!(!state.stt_loading);
+    assert!(!state.is_busy());
+    assert_eq!(state.stage, "IDLE");
+}
+
+#[test]
+fn tui_provider_modal_adds_custom_provider_filters_models_and_activates_selection() {
+    let nanos = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos(),
+        Err(e) => panic!("clock error: {e}"),
+    };
+    let dir = std::env::temp_dir().join(format!("seadive_tui_provider_{nanos}"));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        panic!("failed creating temp dir: {e}");
+    }
+    let cfg_path = dir.join("config.toml");
+
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 10, true, ApprovalMode::Confirm)
+        .with_runtime_env(Some(cfg_path.clone()), HashMap::new());
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => Arc::new(r),
+        Err(e) => panic!("failed building runtime: {e}"),
+    };
+    let (ev_tx, _ev_rx) = mpsc::channel();
+
+    assert!(!handle_key_event(
+        KeyCode::F(9),
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    assert!(state.provider_modal.is_some());
+
+    assert!(!handle_key_event(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        &rt,
+        &mut state,
+        &ev_tx,
+    ));
+    for ch in "Local LM".chars() {
+        let _ = handle_key_event(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+            &rt,
+            &mut state,
+            &ev_tx,
+        );
+    }
+    let _ = handle_key_event(KeyCode::Tab, KeyModifiers::NONE, &rt, &mut state, &ev_tx);
+    for ch in "http://127.0.0.1:1234/v1".chars() {
+        let _ = handle_key_event(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+            &rt,
+            &mut state,
+            &ev_tx,
+        );
+    }
+    let _ = handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &ev_tx);
+    assert_eq!(state.active_config.intelligence.custom_providers.len(), 1);
+    assert_eq!(
+        state.active_config.intelligence.custom_providers[0].name,
+        "Local LM"
+    );
+    assert!(state.active_config.intelligence.custom_providers[0].auth_optional);
+
+    let req_id = state.provider_fetch_seq;
+    let _ = state.apply_event(UiEvent::ProviderModelsLoaded {
+        request_id: req_id,
+        models: Ok(vec![
+            ListedModel {
+                id: "llama-3.2-3b".to_string(),
+                display_name: None,
+                context_length: Some(8192),
+                supports_vision: Some(false),
+                owned_by: None,
+            },
+            ListedModel {
+                id: "qwen2.5-coder-7b".to_string(),
+                display_name: None,
+                context_length: Some(32768),
+                supports_vision: Some(false),
+                owned_by: None,
+            },
+        ]),
+    });
+
+    for ch in "qwen".chars() {
+        let _ = handle_key_event(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+            &rt,
+            &mut state,
+            &ev_tx,
+        );
+    }
+    let _ = handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &ev_tx);
+
+    assert!(state.provider_modal.is_none());
+    assert_eq!(state.provider_label, "Local LM");
+    assert_eq!(state.model, "qwen2.5-coder-7b");
+    assert_eq!(state.base_url, "http://127.0.0.1:1234/v1");
+    assert_eq!(state.active_config.intelligence.model, "qwen2.5-coder-7b");
+
+    let reloaded = match seadive_core::load_config(
+        Some(&cfg_path),
+        true,
+        |_| None,
+        &seadive_core::CliOverrides::default(),
+    ) {
+        Ok(r) => r,
+        Err(e) => panic!("persisted TUI config failed to load: {e}"),
+    };
+    assert_eq!(reloaded.config.intelligence.model, "qwen2.5-coder-7b");
+    assert_eq!(reloaded.config.intelligence.custom_providers.len(), 1);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hands_free_notch_actions_control_mute_pause_stop_type_and_display_text() {
+    use seadive_windows::{NotchAction, NotchStatus};
+
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 10, true, ApprovalMode::Confirm);
+    state.hands_free_enabled = true;
+    state.hands_free_gen = 1;
+
+    // Mute ignores buffered voice transcripts even during an active task.
+    assert!(
+        state
+            .apply_event(UiEvent::Notch(NotchAction::ToggleMute))
+            .is_none()
+    );
+    assert!(state.hands_free_muted);
+    assert_eq!(state.notch_status, NotchStatus::Muted);
+    assert!(
+        state
+            .apply_event(UiEvent::VoiceTranscript {
+                text: "stale utterance".to_string(),
+                audio_duration_ms: 500,
+                inference_ms: 40,
+                load_ms: None,
+                hands_free_gen: Some(1),
+            })
+            .is_none()
+    );
+
+    // Explicit Type submission bypasses mic mute and returns the command to launch.
+    let typed = state.apply_event(UiEvent::Notch(NotchAction::SubmitText(
+        "Open Notepad".to_string(),
+    )));
+    assert_eq!(typed.as_deref(), Some("Open Notepad"));
+
+    // Active task + user Pause: VoiceSilence must NOT auto-resume a user-paused task.
+    let ctrl = TaskControl::default();
+    state.running_cancel = Some(ctrl.cancel_token().clone());
+    state.running_control = Some(ctrl.clone());
+    assert!(
+        state
+            .apply_event(UiEvent::Notch(NotchAction::TogglePause))
+            .is_none()
+    );
+    assert!(state.hands_free_paused);
+    assert!(ctrl.is_paused());
+    assert_eq!(state.notch_status, NotchStatus::Paused);
+    assert!(
+        state
+            .apply_event(UiEvent::VoiceTranscript {
+                text: "buffered during pause".to_string(),
+                audio_duration_ms: 400,
+                inference_ms: 15,
+                load_ms: None,
+                hands_free_gen: Some(1),
+            })
+            .is_none()
+    );
+    assert!(ctrl.drain_steering().is_empty());
+    assert!(
+        state
+            .apply_event(UiEvent::VoiceSilence {
+                audio_duration_ms: 300,
+                inference_ms: 10,
+                load_ms: None,
+                hands_free_gen: Some(1),
+            })
+            .is_none()
+    );
+    assert!(ctrl.is_paused());
+
+    // Toggle Pause again resumes active task.
+    assert!(
+        state
+            .apply_event(UiEvent::Notch(NotchAction::TogglePause))
+            .is_none()
+    );
+    assert!(!state.hands_free_paused);
+    assert!(!ctrl.is_paused());
+
+    // Voice auto-pause followed by Mute resumes task cleanly so it doesn't freeze forever.
+    state.hands_free_muted = false;
+    assert!(
+        state
+            .apply_event(UiEvent::HandsFreeSpeechStarted { generation: 1 })
+            .is_none()
+    );
+    assert!(ctrl.is_paused());
+    assert!(
+        state
+            .apply_event(UiEvent::Notch(NotchAction::ToggleMute))
+            .is_none()
+    );
+    assert!(state.hands_free_muted);
+    assert!(!ctrl.is_paused());
+
+    // Planned display_text preserves Muted status while muted.
+    assert!(
+        state
+            .apply_event(UiEvent::Agent(AgentEvent::Planned {
+                turn: 1,
+                done: true,
+                summary: "Internal summary: opened Notepad hwnd=123".to_string(),
+                display_text: Some("All set! Notepad is open.".to_string()),
+                step_count: 1,
+                model_latency_ms: 120,
+            }))
+            .is_none()
+    );
+    assert_eq!(state.notch_text, "All set! Notepad is open.");
+    assert_eq!(state.notch_status, NotchStatus::Muted);
+    assert!(
+        state
+            .apply_event(UiEvent::TaskFinished {
+                final_state: TaskState::Completed,
+                turns_executed: 1,
+                summary: "Internal summary: opened Notepad hwnd=123".to_string(),
+                error: None,
+            })
+            .is_none()
+    );
+    assert_eq!(state.notch_text, "All set! Notepad is open.");
+
+    // Stop while a task is running cancels the task but keeps Hands-Free ON.
+    let ctrl2 = TaskControl::default();
+    state.running_cancel = Some(ctrl2.cancel_token().clone());
+    state.running_control = Some(ctrl2.clone());
+    assert!(
+        state
+            .apply_event(UiEvent::Notch(NotchAction::Stop))
+            .is_none()
+    );
+    assert!(ctrl2.is_cancelled());
+    assert!(state.hands_free_enabled);
+
+    // Stop while idle turns Hands-Free OFF and ignores subsequent late Notch/Speech events.
+    state.running_cancel = None;
+    state.running_control = None;
+    state.hands_free_paused = true;
+    assert!(
+        state
+            .apply_event(UiEvent::Notch(NotchAction::Stop))
+            .is_none()
+    );
+    assert!(!state.hands_free_enabled);
+    assert!(!state.hands_free_muted);
+    assert!(!state.hands_free_paused);
+}

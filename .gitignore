@@ -1,0 +1,40 @@
+# Build artifacts
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Locally installed agent skills (sources are pinned in skills-lock.json)
+/.agents/
+
+# Local configuration & secrets
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+*.key
+*.p12
+*.pfx
+config.local.toml
+
+# Runtime databases & logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+.vs/
+*.suo
+*.user
+*.swp
+*.tmp
+*.bak

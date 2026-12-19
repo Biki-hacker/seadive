@@ -1,0 +1,35 @@
+[package]
+name = "seadive-gui"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.95"
+publish.workspace = true
+
+[[bin]]
+name = "seadive-gui"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+eframe.workspace = true
+png.workspace = true
+raw-window-handle = "0.6.2"
+seadive-agent.workspace = true
+seadive-core.workspace = true
+seadive-intelligence.workspace = true
+seadive-memory.workspace = true
+seadive-runtime.workspace = true
+seadive-safety.workspace = true
+seadive-session.workspace = true
+seadive-telemetry.workspace = true
+seadive-windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "seadive-perception"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+seadive-capture.workspace = true
+seadive-core.workspace = true
+seadive-windows.workspace = true
+serde.workspace = true
+tracing.workspace = true

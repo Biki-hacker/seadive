@@ -1,0 +1,56 @@
+//! Native Windows desktop integration: DPI, window inspection, and UI Automation.
+
+pub mod abort;
+pub mod apps;
+pub mod audio;
+pub mod cpu;
+pub mod credentials;
+pub mod dpi;
+pub mod drives;
+pub mod dwm;
+pub mod metrics;
+pub mod net;
+pub mod notch;
+pub mod ocr;
+pub mod overlay;
+pub mod uia;
+pub mod window;
+
+pub use abort::{DoubleEscTracker, EscAbortGuard};
+pub use apps::{
+    BrowserInstallation, StartAppEntry, activate_start_app, detect_default_browser,
+    extract_executable_from_command, is_uri_scheme_registered, jaro_winkler,
+    list_installed_browsers, list_installed_browsers_shared, list_start_apps,
+    list_start_apps_shared, match_installed_start_app, match_start_app, resolve_browser_executable,
+    resolve_known_folder_executable, shell_open_target, suggest_start_apps, warm_shell_caches,
+};
+pub use audio::{MicRecorder, encode_pcm16_wav, microphone_device_count};
+pub use cpu::{
+    CpuTopology, HighResTimer, MmcssAudioGuard, cpu_topology, ort_p_core_thread_config,
+    pin_current_thread_to_p_cores, sleep_precise,
+};
+pub use dpi::{enable_per_monitor_v2_dpi, virtual_screen_bounds, window_dpi};
+pub use drives::fixed_non_system_drive_roots;
+pub use dwm::{
+    WindowBackdrop, WindowChromeOptions, apply_window_chrome, system_prefers_reduced_motion,
+    system_uses_dark_mode,
+};
+pub use metrics::{ProcessResourceSnapshot, current_process_resources};
+pub use net::is_tcp_port_listening_local;
+pub use notch::{
+    NotchAction, NotchButton, NotchHandle, NotchHit, NotchLayout, NotchSnapshot, NotchStatus,
+    apply_resize_drag, clamp_notch_window_pos, compute_notch_layout, default_notch_window_rect,
+    hit_test_notch,
+};
+pub use ocr::{OcrLineResult, recognize_frame_text, recognize_frame_text_shared};
+pub use overlay::{
+    HighlightShape, OverlayArrow, OverlayCue, OverlayHandle, OverlayIntent, OverlayTarget,
+    TypewriterReveal, choose_highlight_shape, compute_arrow_endpoints,
+    compute_compact_callout_rect, poll_left_click_inside_rect,
+};
+pub use uia::UiaClient;
+pub use window::{
+    DesktopIconInfo, active_window, cursor_position, enumerate_desktop_icons, enumerate_windows,
+    find_taskbar_window, focus_window, inspect_window, primary_monitor_rect, validate_window,
+    window_capture_origin,
+};

@@ -1,0 +1,1561 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use seadive_core::{
+    ActionId, ActionKind, CapturedFrame, IntelligenceConfig, Rect, UiElementInfo, UiTreeNode,
+    WindowId, WindowInfo,
+};
+use seadive_intelligence::{
+    AgentPlan, CompactBrowserContext, CompactBrowserElement, CredentialSource, IntelligenceError,
+    IntelligenceProvider, LocalMoonshineStt, MockProvider, OpenAiProvider, TurnPlan,
+    build_compact_context, decode_pcm16_wav_to_f32, downscale_frame_for_vlm,
+    encode_frame_png_data_url, missing_moonshine_model_files, parse_and_validate_plan,
+    parse_and_validate_transcript, parse_and_validate_turn_plan, resolve_moonshine_model_dir,
+    score_element_relevance,
+};
+use seadive_perception::DesktopObservation;
+use seadive_runtime::CancelToken;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct StaticKey(String);
+impl CredentialSource for StaticKey {
+    fn resolve_api_key(&self, _target: &str) -> Result<String, IntelligenceError> {
+        Ok(self.0.clone())
+    }
+}
+
+async fn spawn_http_mock(responses: Vec<(u16, String)>) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local");
+    let addr = listener.local_addr().expect("local addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    tokio::spawn(async move {
+        for (status, body) in responses {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut buf = vec![0u8; 65536];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    (format!("http://{addr}/v1"), hits)
+}
+
+#[test]
+fn context_minimization_redacts_secrets_and_caps_elements() {
+    let obs = DesktopObservation {
+        active_window: Some(WindowInfo {
+            id: WindowId(1),
+            pid: 42,
+            process_name: Some("notepad.exe".to_string()),
+            title: "Notes api_key=sk-1234567890abcdef".to_string(),
+            class_name: "Notepad".to_string(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 400,
+                bottom: 300,
+            },
+            client_rect: Rect::default(),
+            dpi: 96,
+            is_visible: true,
+            is_minimized: false,
+            is_foreground: true,
+        }),
+        target_window: None,
+        windows: vec![WindowInfo {
+            id: WindowId(2),
+            pid: 99,
+            process_name: Some("viewer.exe".to_string()),
+            title: "Workspace token=secret_bg".to_string(),
+            class_name: "WorkerWindow".to_string(),
+            rect: Rect {
+                left: 100,
+                top: 100,
+                right: 900,
+                bottom: 700,
+            },
+            client_rect: Rect::default(),
+            dpi: 96,
+            is_visible: true,
+            is_minimized: false,
+            is_foreground: false,
+        }],
+        focused_element: None,
+        tree: (0..10)
+            .map(|i| UiTreeNode {
+                element: UiElementInfo {
+                    runtime_id: vec![i],
+                    name: format!("Item {i}"),
+                    automation_id: format!("id_{i}"),
+                    class_name: "Button".to_string(),
+                    control_type: 50000,
+                    control_type_name: "button".to_string(),
+                    bounding_rect: Rect::default(),
+                    is_enabled: i % 2 == 0,
+                    is_offscreen: false,
+                    has_keyboard_focus: false,
+                    pid: 42,
+                },
+                depth: 1,
+            })
+            .collect(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+
+    let ctx = build_compact_context(
+        "Use token=secret123",
+        &obs,
+        &["Bearer abcdefghij".to_string()],
+        3,
+        None,
+    );
+    assert!(!ctx.instruction.contains("secret123"));
+    assert!(
+        ctx.active_window
+            .as_ref()
+            .unwrap()
+            .title
+            .contains("[REDACTED]")
+    );
+    assert_eq!(ctx.elements.len(), 3);
+    assert_eq!(ctx.windows.len(), 1);
+    assert!(ctx.windows[0].title.contains("[REDACTED]"));
+    assert!(!ctx.recent_results[0].contains("abcdefghij"));
+}
+
+#[test]
+fn context_caps_oversized_untrusted_strings_to_protect_prompt_budget() {
+    let huge = "x".repeat(20_000);
+    let obs = DesktopObservation {
+        active_window: Some(WindowInfo {
+            id: WindowId(1),
+            pid: 42,
+            process_name: Some("viewer.exe".to_string()),
+            title: format!("Title {huge}"),
+            class_name: "Viewer".to_string(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 400,
+                bottom: 300,
+            },
+            client_rect: Rect::default(),
+            dpi: 96,
+            is_visible: true,
+            is_minimized: false,
+            is_foreground: true,
+        }),
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: vec![UiTreeNode {
+            depth: 1,
+            element: UiElementInfo {
+                runtime_id: vec![1],
+                name: format!("Name {huge}"),
+                automation_id: format!("id_{huge}"),
+                class_name: "Button".to_string(),
+                control_type: 50000,
+                control_type_name: format!("button {huge}"),
+                bounding_rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 30,
+                },
+                is_enabled: true,
+                is_offscreen: false,
+                has_keyboard_focus: false,
+                pid: 42,
+            },
+        }],
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+
+    let ctx = build_compact_context(&huge, &obs, std::slice::from_ref(&huge), 4, None);
+    assert!(ctx.instruction.chars().count() <= 2_048);
+    assert!(
+        ctx.active_window
+            .as_ref()
+            .is_some_and(|w| w.title.chars().count() <= 180)
+    );
+    assert_eq!(ctx.elements.len(), 1);
+    assert!(ctx.elements[0].name.chars().count() <= 160);
+    assert!(ctx.elements[0].automation_id.chars().count() <= 96);
+    assert!(ctx.elements[0].control_type_name.chars().count() <= 32);
+    assert!(ctx.recent_results[0].chars().count() <= 1_200);
+}
+
+#[test]
+fn parser_rejects_malformed_empty_or_invalid_action_plans() {
+    assert!(matches!(
+        parse_and_validate_plan("{bad json"),
+        Err(IntelligenceError::InvalidModelResponse { .. })
+    ));
+
+    let empty = r#"{"summary":"empty","steps":[]}"#;
+    assert!(matches!(
+        parse_and_validate_plan(empty),
+        Err(IntelligenceError::InvalidModelResponse { .. })
+    ));
+
+    let bad_wait = r#"{"summary":"bad","steps":[{"id":1,"action":{"action":"wait","duration_ms":0},"timeout_ms":500}]}"#;
+    assert!(matches!(
+        parse_and_validate_plan(bad_wait),
+        Err(IntelligenceError::InvalidModelResponse { .. })
+    ));
+
+    let valid = r#"{"summary":"drag and scroll","steps":[{"id":1,"action":{"action":"drag","button":"left","points":[{"x":10,"y":10},{"x":100,"y":120},{"x":200,"y":90}]},"timeout_ms":2000},{"id":2,"action":{"action":"scroll","target":null,"delta_x":0,"delta_y":-4},"timeout_ms":1000}]}"#;
+    let plan = parse_and_validate_plan(valid).expect("valid drag/scroll plan parses");
+    assert_eq!(plan.steps.len(), 2);
+    assert_eq!(plan.steps[0].id, ActionId(1));
+}
+
+#[test]
+fn parser_normalizes_aliases_numeric_strings_and_missing_verification() {
+    let raw = r#"{
+        "done": false,
+        "summary": "Create and observe",
+        "steps": [
+            {"action": "Type", "text": "hello", "timeout_ms": "1500", "verification": null},
+            {"action": "write_file", "path": "C:/tmp/a.txt", "content": "hi"},
+            {"action": "observe"}
+        ]
+    }"#;
+    let plan = parse_and_validate_turn_plan(raw).expect("normalized turn plan parses");
+    assert!(!plan.done);
+    assert_eq!(plan.steps.len(), 3);
+    assert_eq!(plan.steps[0].id, ActionId(1));
+    assert_eq!(plan.steps[0].timeout_ms, 1500);
+    assert_eq!(
+        plan.steps[0].verification,
+        seadive_core::VerificationSpec::None
+    );
+    assert!(matches!(
+        plan.steps[0].action,
+        ActionKind::TypeText { ref text, .. } if text == "hello"
+    ));
+    assert_eq!(plan.steps[1].timeout_ms, 5000);
+    assert!(matches!(
+        plan.steps[1].action,
+        ActionKind::FsWrite { ref path, ref content, .. }
+            if path == &std::path::PathBuf::from("C:/tmp/a.txt") && content == "hi"
+    ));
+    assert!(matches!(
+        plan.steps[2].action,
+        ActionKind::Observe {
+            window: None,
+            capture: false
+        }
+    ));
+}
+
+#[test]
+fn turn_plan_accepts_model_declared_blocked_state() {
+    let blocked = parse_and_validate_turn_plan(
+        r#"{"done":true,"blocked":true,"summary":"Blocked by sign-in page","steps":[]}"#,
+    )
+    .expect("blocked turn plan with empty steps must validate");
+    assert!(blocked.blocked);
+    assert!(blocked.done);
+    assert!(blocked.steps.is_empty());
+
+    let unblocked =
+        parse_and_validate_turn_plan(r#"{"done":true,"summary":"Finished","steps":[]}"#)
+            .expect("legacy turn plan without blocked field must validate");
+    assert!(!unblocked.blocked);
+}
+
+#[test]
+fn vision_fallback_encodes_bgra_frame_as_png_data_url() {
+    let frame = CapturedFrame {
+        width: 2,
+        height: 2,
+        bgra_pixels: vec![
+            0, 0, 255, 255, // red
+            0, 255, 0, 255, // green
+            255, 0, 0, 255, // blue
+            255, 255, 255, 255, // white
+        ],
+    };
+    let url = encode_frame_png_data_url(&frame).expect("png data url");
+    assert!(url.starts_with("data:image/png;base64,"));
+
+    use base64::Engine;
+    let b64 = url.strip_prefix("data:image/png;base64,").unwrap();
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("valid base64");
+    let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+    let mut reader = decoder.read_info().expect("valid PNG header");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("buf size")];
+    let info = reader.next_frame(&mut buf).expect("decode PNG frame");
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    assert_eq!(
+        &buf[..info.buffer_size()],
+        &[
+            255, 0, 0, // red
+            0, 255, 0, // green
+            0, 0, 255, // blue
+            255, 255, 255, // white
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_provider_retries_503_once_and_never_retries_401() {
+    let plan_json = serde_json::to_string(&AgentPlan {
+        summary: "observe desktop".to_string(),
+        steps: vec![seadive_core::ActionStep {
+            id: ActionId(1),
+            action: ActionKind::Observe {
+                window: None,
+                capture: false,
+            },
+            timeout_ms: 1500,
+            verification: Default::default(),
+        }],
+    })
+    .unwrap();
+    let ok_envelope = serde_json::json!({
+        "choices": [{ "message": { "content": plan_json } }]
+    })
+    .to_string();
+
+    let (base_url, hits) = spawn_http_mock(vec![
+        (503, r#"{"error":{"message":"busy"}}"#.to_string()),
+        (200, ok_envelope),
+    ])
+    .await;
+
+    let cfg = IntelligenceConfig {
+        base_url,
+        timeout_ms: 2000,
+        max_retries: 2,
+        ..Default::default()
+    };
+    let provider = OpenAiProvider::new(cfg, Arc::new(StaticKey("sk-test-key".to_string())))
+        .expect("provider builds");
+
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("inspect desktop", &obs, &[], 8, None);
+    let plan = provider
+        .plan(&ctx, &CancelToken::new())
+        .await
+        .expect("retry after 503 succeeds");
+    assert_eq!(plan.steps.len(), 1);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 401 must fail immediately without retries.
+    let (auth_url, auth_hits) = spawn_http_mock(vec![
+        (401, r#"{"error":{"message":"bad key"}}"#.to_string()),
+        (200, "{}".to_string()),
+    ])
+    .await;
+    let auth_cfg = IntelligenceConfig {
+        base_url: auth_url,
+        timeout_ms: 2000,
+        max_retries: 3,
+        ..Default::default()
+    };
+    let auth_provider =
+        OpenAiProvider::new(auth_cfg, Arc::new(StaticKey("bad".to_string()))).unwrap();
+    let err = auth_provider
+        .plan(&ctx, &CancelToken::new())
+        .await
+        .expect_err("401 must fail");
+    assert!(matches!(
+        err,
+        IntelligenceError::AuthenticationFailed { .. }
+    ));
+    assert_eq!(auth_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn mock_provider_returns_scripted_plan() {
+    let mock = MockProvider::with_plan(AgentPlan {
+        summary: "mock".to_string(),
+        steps: vec![seadive_core::ActionStep {
+            id: ActionId(7),
+            action: ActionKind::Wait { duration_ms: 10 },
+            timeout_ms: 500,
+            verification: Default::default(),
+        }],
+    });
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("wait", &obs, &[], 4, None);
+    let plan = mock.plan(&ctx, &CancelToken::new()).await.unwrap();
+    assert_eq!(plan.steps[0].id, ActionId(7));
+}
+
+#[tokio::test]
+async fn openai_provider_attaches_vision_image_url_and_rejects_malformed_content_without_retry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured_req = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let captured_ref = Arc::clone(&captured_req);
+
+    let plan_json = serde_json::to_string(&AgentPlan {
+        summary: "vision plan".to_string(),
+        steps: vec![seadive_core::ActionStep {
+            id: ActionId(2),
+            action: ActionKind::Observe {
+                window: None,
+                capture: false,
+            },
+            timeout_ms: 1000,
+            verification: Default::default(),
+        }],
+    })
+    .unwrap();
+    let ok_envelope = serde_json::json!({
+        "choices": [{ "message": { "content": plan_json } }]
+    })
+    .to_string();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *captured_ref.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_envelope}",
+                ok_envelope.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let _ = sock.read(&mut buf).await;
+            let bad_body = serde_json::json!({
+                "choices": [{ "message": { "content": "{not_valid_json" } }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
+                bad_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let cfg = IntelligenceConfig {
+        base_url: format!("http://{addr}/v1"),
+        timeout_ms: 2000,
+        max_retries: 2,
+        vision_enabled: true,
+        ..Default::default()
+    };
+    let provider =
+        OpenAiProvider::new(cfg, Arc::new(StaticKey("sk-vision-test".to_string()))).unwrap();
+
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let frame = CapturedFrame {
+        width: 1,
+        height: 1,
+        bgra_pixels: vec![0, 0, 255, 255],
+    };
+    let ctx = build_compact_context("click visible button", &obs, &[], 4, Some(frame));
+    let plan = provider.plan(&ctx, &CancelToken::new()).await.unwrap();
+    assert_eq!(plan.steps[0].id, ActionId(2));
+
+    let sent_http = captured_req.lock().await;
+    assert!(sent_http.contains("data:image/png;base64,"));
+    assert!(sent_http.contains("image_url"));
+    assert!(sent_http.contains("\"detail\":\"high\""));
+    drop(sent_http);
+
+    let err = provider
+        .plan(&ctx, &CancelToken::new())
+        .await
+        .expect_err("malformed model content must fail without retry");
+    assert!(matches!(
+        err,
+        IntelligenceError::InvalidModelResponse { .. }
+    ));
+}
+
+#[tokio::test]
+async fn turn_plan_validation_redacts_browser_context_and_steps_through_turns() {
+    // Reject incomplete turn (`done: false`) with empty steps.
+    assert!(parse_and_validate_turn_plan(r#"{"done":false,"summary":"wait","steps":[]}"#).is_err());
+
+    // Legacy payloads omitting `done` default to `done: true`.
+    let legacy = parse_and_validate_turn_plan(
+        r#"{"summary":"done","steps":[{"id":1,"action":{"action":"wait","duration_ms":100},"timeout_ms":1000}]}"#,
+    )
+    .unwrap();
+    assert!(legacy.done);
+    assert_eq!(legacy.steps.len(), 1);
+
+    // Completed turn (`done: true`) may omit steps.
+    let finished = parse_and_validate_turn_plan(r#"{"done":true,"summary":"all set"}"#).unwrap();
+    assert!(finished.done);
+    assert!(finished.steps.is_empty());
+
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("compose email", &obs, &[], 8, None).with_browser(
+        CompactBrowserContext {
+            port: 9222,
+            target_id: "tab-1".to_string(),
+            title: "Gmail token=secret999".to_string(),
+            url: "https://mail.google.com/?bearer=abc".to_string(),
+            page_state: Some("media: playing sk-1234567890abcdef".to_string()),
+            elements: vec![CompactBrowserElement {
+                selector: "[aria-label=\"Compose\"]".to_string(),
+                tag: "div".to_string(),
+                role: "button".to_string(),
+                label: "Compose sk-secret12345".to_string(),
+                text: "Compose".to_string(),
+                input_type: String::new(),
+            }],
+        },
+    );
+    let br = ctx.browser.as_ref().unwrap();
+    assert!(!br.title.contains("secret999"));
+    assert!(!br.elements[0].label.contains("sk-secret12345"));
+    assert!(
+        br.page_state
+            .as_deref()
+            .is_some_and(|s| s.contains("[REDACTED]"))
+    );
+
+    let mock = MockProvider::with_turn_plans(vec![
+        TurnPlan {
+            done: false,
+            summary: "step 1".to_string(),
+            display_text: None,
+            question: None,
+            needs_vision: false,
+            blocked: false,
+            steps: legacy.steps,
+        },
+        finished,
+    ]);
+    let t1 = mock.plan_turn(&ctx, &CancelToken::new()).await.unwrap();
+    assert!(!t1.done);
+    let t2 = mock.plan_turn(&ctx, &CancelToken::new()).await.unwrap();
+    assert!(t2.done);
+
+    // Optional clarifying question permits done=false with empty steps for user interaction.
+    let q_plan = parse_and_validate_turn_plan(
+        r#"{"done":false,"summary":"Ask destination drive","question":"Save to C or D drive?","steps":[]}"#,
+    )
+    .expect("turn plan with non-empty question and empty steps must validate");
+    assert_eq!(q_plan.question.as_deref(), Some("Save to C or D drive?"));
+
+    // needs_vision=true permits done=false with empty steps so orchestrator fetches a screenshot next turn.
+    let v_plan = parse_and_validate_turn_plan(
+        r#"{"done":false,"needs_vision":true,"summary":"Inspect canvas visually","steps":[]}"#,
+    )
+    .expect("turn plan requesting vision with empty steps must validate");
+    assert!(v_plan.needs_vision);
+    assert!(!v_plan.done);
+
+    // Tolerate omitted `id` / `timeout_ms` / markdown fences from lightweight models while keeping validation strict.
+    let no_id_plan = parse_and_validate_turn_plan(
+        "```json\n{\"done\":false,\"summary\":\"Click result\",\"steps\":[{\"action\":{\"action\":\"browser_click\",\"endpoint_port\":9222,\"selector\":\"a#video-title\"}}]}\n```",
+    )
+    .expect("step omitting id and timeout_ms must normalize cleanly");
+    assert_eq!(no_id_plan.steps[0].id, ActionId(1));
+    assert_eq!(no_id_plan.steps[0].timeout_ms, 5000);
+
+    let flat_step = parse_and_validate_turn_plan(
+        r#"{"done":true,"summary":"Wait briefly","steps":[{"action":"wait","duration_ms":200}]}"#,
+    )
+    .expect("flat action object omitting id must normalize cleanly");
+    assert_eq!(flat_step.steps[0].id, ActionId(1));
+    assert_eq!(flat_step.steps[0].timeout_ms, 5000);
+
+    // AnnotateScreen parses boxes/circles/arrows/text and clear flags cleanly.
+    let ann_plan = parse_and_validate_turn_plan(
+        r#"{"done":true,"summary":"Pointed out text input field","steps":[{"action":{"action":"annotate_screen","title":"Copilot Input","message":"Type here","annotations":[{"shape":"box","rect":{"left":100,"top":800,"right":700,"bottom":860},"color":"cyan","label":"Input","step":1},{"shape":"arrow","from":{"x":120,"y":700},"to":{"x":180,"y":798},"color":"amber"}]}}]}"#,
+    )
+    .expect("annotate_screen plan must parse cleanly");
+    assert_eq!(ann_plan.steps.len(), 1);
+    assert!(matches!(
+        ann_plan.steps[0].action,
+        ActionKind::AnnotateScreen { clear: false, .. }
+    ));
+
+    // plan_turn system prompt exposes annotate_screen capability to the LLM.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_req = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let seen_req_bg = Arc::clone(&seen_req);
+    let reply_json = serde_json::json!({
+        "choices": [{ "message": { "content": r#"{"done":true,"summary":"Annotated","steps":[{"action":"annotate_screen","title":"Here","annotations":[{"shape":"circle","point":{"x":200,"y":200},"radius":20}]}]}"# } }]
+    })
+    .to_string();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *seen_req_bg.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_json}",
+                reply_json.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    let prov = OpenAiProvider::new(
+        IntelligenceConfig {
+            base_url: format!("http://{addr}/v1"),
+            ..Default::default()
+        },
+        Arc::new(StaticKey("sk-ann".to_string())),
+    )
+    .unwrap();
+    let turn_res = prov
+        .plan_turn(&ctx, &CancelToken::new())
+        .await
+        .expect("plan_turn parses annotate_screen response");
+    assert!(turn_res.done);
+    let captured_body = seen_req.lock().await;
+    assert!(captured_body.contains("annotate_screen"));
+    assert!(captured_body.contains("shell:AppsFolder"));
+}
+
+#[tokio::test]
+async fn transcribe_wav_encodes_input_audio_and_validates_transcript() {
+    assert!(parse_and_validate_transcript(r#"{"transcript":"  "}"#).is_err());
+
+    let reply = serde_json::json!({
+        "choices": [{ "message": { "content": r#"{"transcript":"Open Chrome and say Hello?"}"# } }]
+    })
+    .to_string();
+    let (base_url, hits) = spawn_http_mock(vec![(200, reply)]).await;
+    let cfg = IntelligenceConfig {
+        base_url,
+        ..Default::default()
+    };
+    let provider = OpenAiProvider::new(cfg, Arc::new(StaticKey("sk-audio".to_string()))).unwrap();
+
+    // Reject non-WAV payloads locally without hitting network.
+    assert!(
+        provider
+            .transcribe_wav(b"not-wav", &CancelToken::new())
+            .await
+            .is_err()
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Valid RIFF WAV reaches endpoint and parses clean transcript.
+    let mut wav = Vec::from(*b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00");
+    wav.extend_from_slice(&[0u8; 4]);
+    let text = provider
+        .transcribe_wav(&wav, &CancelToken::new())
+        .await
+        .unwrap();
+    assert_eq!(text, "Open Chrome and say Hello?");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+#[ignore = "requires live API key (OPENAI_API_KEY env or SEADIVE_LIVE_LLM_TEST=1)"]
+async fn live_openai_provider_smoke_test() {
+    if std::env::var("SEADIVE_LIVE_LLM_TEST").ok().as_deref() != Some("1") {
+        return;
+    }
+    let key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY set for live test");
+    let mut cfg = IntelligenceConfig::default();
+    if let Ok(base) = std::env::var("SEADIVE_BASE_URL")
+        && !base.trim().is_empty()
+    {
+        cfg.base_url = base;
+    }
+    if let Ok(model) = std::env::var("SEADIVE_MODEL")
+        && !model.trim().is_empty()
+    {
+        cfg.model = model;
+    }
+    let provider = OpenAiProvider::new(cfg, Arc::new(StaticKey(key))).expect("provider builds");
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context(
+        "Observe the active window without modifying anything.",
+        &obs,
+        &[],
+        8,
+        None,
+    );
+    let plan = provider
+        .plan(&ctx, &CancelToken::new())
+        .await
+        .expect("live plan succeeds");
+    assert!(!plan.steps.is_empty());
+}
+
+fn build_pcm16_wav_with_extra_chunk(
+    sample_rate_hz: u32,
+    channels: u16,
+    samples: &[i16],
+    extra_junk: bool,
+) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let byte_rate = sample_rate_hz * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let junk_len: u32 = if extra_junk { 12 } else { 0 };
+    let riff_size = 4 + (8 + 16) + junk_len + (8 + data_bytes);
+    let mut out = Vec::with_capacity((riff_size + 8) as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    if extra_junk {
+        out.extend_from_slice(b"JUNK");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(b"ABCD");
+    }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &sample in samples {
+        out.extend_from_slice(&sample.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn wav_pcm16_decoder_handles_mono_stereo_extra_chunks_and_errors() {
+    assert!(decode_pcm16_wav_to_f32(b"not-a-wav").is_err());
+
+    let wrong_rate = build_pcm16_wav_with_extra_chunk(44_100, 1, &[0, 1000], false);
+    let err = decode_pcm16_wav_to_f32(&wrong_rate).expect_err("must reject 44.1 kHz");
+    assert!(err.to_string().contains("16000"));
+
+    let mono_wav = build_pcm16_wav_with_extra_chunk(16_000, 1, &[0, 16_384, -16_384], true);
+    let decoded = decode_pcm16_wav_to_f32(&mono_wav).expect("mono 16k wav decodes");
+    assert_eq!(decoded.sample_rate_hz, 16_000);
+    assert_eq!(decoded.channels, 1);
+    assert_eq!(decoded.samples_f32.len(), 3);
+    assert!((decoded.samples_f32[0] - 0.0).abs() < 1e-6);
+    assert!((decoded.samples_f32[1] - 0.5).abs() < 1e-4);
+    assert!((decoded.samples_f32[2] + 0.5).abs() < 1e-4);
+
+    // Stereo [16384, -16384] averages cleanly to 0.0 mono frame.
+    let stereo_wav = build_pcm16_wav_with_extra_chunk(16_000, 2, &[16_384, -16_384], false);
+    let stereo = decode_pcm16_wav_to_f32(&stereo_wav).expect("stereo 16k downmixes");
+    assert_eq!(stereo.channels, 2);
+    assert_eq!(stereo.samples_f32.len(), 1);
+    assert!(stereo.samples_f32[0].abs() < 1e-6);
+}
+
+#[test]
+fn moonshine_model_dir_validation_detects_missing_files_and_accepts_onnx_or_ort() {
+    let dir = std::env::temp_dir().join(format!(
+        "seadive-moonshine-check-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let missing = missing_moonshine_model_files(&dir);
+    assert_eq!(missing.len(), 7);
+    let err = match LocalMoonshineStt::load_cpu(&dir, 2) {
+        Ok(_) => panic!("missing model files must fail cleanly"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, IntelligenceError::ProviderUnavailable { .. }));
+
+    std::fs::write(dir.join("streaming_config.json"), b"{}").unwrap();
+    std::fs::write(dir.join("tokenizer.bin"), b"\x00").unwrap();
+    std::fs::write(dir.join("frontend.ort"), b"").unwrap();
+    std::fs::write(dir.join("encoder.onnx"), b"").unwrap();
+    std::fs::write(dir.join("adapter.ort"), b"").unwrap();
+    std::fs::write(dir.join("cross_kv.ort"), b"").unwrap();
+    std::fs::write(dir.join("decoder_kv.ort"), b"").unwrap();
+    assert!(missing_moonshine_model_files(&dir).is_empty());
+
+    let resolved = resolve_moonshine_model_dir(Some(dir.parent().unwrap()));
+    assert!(!resolved.as_os_str().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires local Moonshine medium model under %LOCALAPPDATA%\\Seadive\\models"]
+fn live_local_moonshine_cpu_silence_and_load_test() {
+    let model_dir = resolve_moonshine_model_dir(None);
+    assert!(
+        missing_moonshine_model_files(&model_dir).is_empty(),
+        "expected Moonshine medium files under {}",
+        model_dir.display()
+    );
+    let stt = LocalMoonshineStt::load_cpu(&model_dir, 4).expect("Moonshine loads on CPU");
+    let silent_samples = vec![0i16; 16_000];
+    let silent_wav = build_pcm16_wav_with_extra_chunk(16_000, 1, &silent_samples, false);
+    let transcript = stt.transcribe_wav(&silent_wav).expect("silence succeeds");
+    assert!(transcript.is_empty());
+}
+
+fn verify_strict_schema_node(val: &serde_json::Value, path: &str) {
+    if let Some(obj) = val.as_object() {
+        if obj.get("type").and_then(|v| v.as_str()) == Some("object") {
+            assert_eq!(
+                obj.get("additionalProperties").and_then(|v| v.as_bool()),
+                Some(false),
+                "object at {path} must enforce additionalProperties: false"
+            );
+            let props = obj
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .expect("object must define properties");
+            let req = obj
+                .get("required")
+                .and_then(|v| v.as_array())
+                .expect("object must define required array");
+            for key in props.keys() {
+                assert!(
+                    req.iter().any(|r| r.as_str() == Some(key.as_str())),
+                    "property `{key}` at {path} missing from required list"
+                );
+            }
+        }
+        for (k, child) in obj {
+            verify_strict_schema_node(child, &format!("{path}.{k}"));
+        }
+    } else if let Some(arr) = val.as_array() {
+        for (i, item) in arr.iter().enumerate() {
+            verify_strict_schema_node(item, &format!("{path}[{i}]"));
+        }
+    }
+}
+
+#[test]
+fn strict_json_schemas_enforce_closed_objects_and_complete_required_fields() {
+    use seadive_intelligence::StructuredSchemaKind;
+    for kind in [
+        StructuredSchemaKind::TurnPlan,
+        StructuredSchemaKind::AgentPlan,
+        StructuredSchemaKind::Interpretation,
+        StructuredSchemaKind::RecoveryPlan,
+        StructuredSchemaKind::Transcript,
+    ] {
+        let rf = kind.response_format_value();
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["strict"], true);
+        verify_strict_schema_node(&rf["json_schema"]["schema"], kind.schema_name());
+    }
+}
+
+struct CountingKey {
+    key: String,
+    calls: Arc<AtomicUsize>,
+}
+impl CredentialSource for CountingKey {
+    fn resolve_api_key(&self, _target: &str) -> Result<String, IntelligenceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(self.key.clone())
+    }
+}
+
+#[tokio::test]
+async fn openai_provider_streams_sse_caches_api_key_and_downgrades_schema_on_400() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let captured_bodies = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let captured_ref = Arc::clone(&captured_bodies);
+
+    let interp_json =
+        r#"{"summary":"Notepad visible","needs_vision":false,"target_candidates":["Edit"]}"#;
+    let part1 = serde_json::json!({
+        "choices": [{ "delta": { "content": &interp_json[..25] } }]
+    })
+    .to_string();
+    let part2 = serde_json::json!({
+        "choices": [{ "delta": { "content": &interp_json[25..] } }]
+    })
+    .to_string();
+    let usage_tail = serde_json::json!({ "choices": [] }).to_string();
+    let sse_body =
+        format!("data: {part1}\n\ndata: {part2}\n\ndata: {usage_tail}\n\ndata: [DONE]\n\n");
+
+    tokio::spawn(async move {
+        // 1st request: reject strict json_schema with 400
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            captured_ref
+                .lock()
+                .await
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let err_body = r#"{"error":{"message":"json_schema response_format unsupported"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err_body}",
+                err_body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+        // 2nd & 3rd requests: return chunked SSE response
+        for _ in 0..2 {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                captured_ref
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_body}",
+                    sse_body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let key_calls = Arc::new(AtomicUsize::new(0));
+    let cfg = IntelligenceConfig {
+        base_url: format!("http://{addr}/v1"),
+        model: "gemini-3.5-flash-lite".to_string(),
+        timeout_ms: 2000,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let provider = OpenAiProvider::new(
+        cfg,
+        Arc::new(CountingKey {
+            key: "sk-cached-test".to_string(),
+            calls: Arc::clone(&key_calls),
+        }),
+    )
+    .expect("provider");
+
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("inspect", &obs, &[], 4, None);
+
+    // Call 1 triggers 400 strict schema rejection -> immediate auto-fallback to json_object + SSE
+    let r1 = provider
+        .interpret(&ctx, &CancelToken::new())
+        .await
+        .expect("fallback SSE call succeeds");
+    assert_eq!(r1.summary, "Notepad visible");
+
+    // Call 2 skips strict json_schema and reuses cached API key
+    let r2 = provider
+        .interpret(&ctx, &CancelToken::new())
+        .await
+        .expect("second SSE call succeeds");
+    assert_eq!(r2.summary, "Notepad visible");
+    assert_eq!(
+        key_calls.load(Ordering::SeqCst),
+        1,
+        "API key must be cached"
+    );
+
+    let bodies = captured_bodies.lock().await;
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies[0].contains("\"json_schema\""));
+    assert!(bodies[0].contains("\"reasoning_effort\":\"minimal\""));
+    assert!(bodies[1].contains("\"json_object\""));
+    assert!(bodies[2].contains("\"json_object\""));
+}
+
+#[tokio::test]
+async fn openai_provider_recovers_truncated_sse_and_reassembles_split_utf8() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let valid_json =
+        r#"{"summary":"Cafe — ready ✓","needs_vision":false,"target_candidates":["Btn"]}"#;
+    let truncated_sse_chunk = serde_json::json!({
+        "choices": [{ "delta": { "content": "{\"summary\":\"Trun" }, "finish_reason": "length" }]
+    })
+    .to_string();
+    let sse_truncated_body = format!("data: {truncated_sse_chunk}\n\ndata: [DONE]\n\n");
+
+    // Split a 3-byte UTF-8 checkmark `✓` (E2 9C 93) right across HTTP/2 / TCP writes in SSE mode!
+    let full_sse_line = format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({
+            "choices": [{ "delta": { "content": valid_json } }]
+        })
+    );
+    let check_pos = full_sse_line.find('✓').expect("utf8 checkmark present") + 1;
+
+    let non_stream_ok = serde_json::json!({
+        "choices": [{ "message": { "content": valid_json } }]
+    })
+    .to_string();
+
+    tokio::spawn(async move {
+        // Call 1 attempt 1 (SSE): truncated output with finish_reason="length"
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_truncated_body}",
+                sse_truncated_body.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+        // Call 1 transparent retry: provider automatically sends non-streaming request
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(!req.contains("\"stream\":true"));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{non_stream_ok}",
+                non_stream_ok.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+        // Call 2: SSE chunked write splitting multi-byte UTF-8 sequence across TCP writes
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let _ = s.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                full_sse_line.len()
+            );
+            let bytes = full_sse_line.as_bytes();
+            let _ = s.write_all(header.as_bytes()).await;
+            let _ = s.write_all(&bytes[..check_pos]).await;
+            let _ = s.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let _ = s.write_all(&bytes[check_pos..]).await;
+        }
+    });
+
+    let cfg = IntelligenceConfig {
+        base_url: format!("http://{addr}/v1"),
+        model: "gpt-4o-mini".to_string(),
+        timeout_ms: 2000,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let provider =
+        OpenAiProvider::new(cfg, Arc::new(StaticKey("sk-sse-test".to_string()))).expect("provider");
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("inspect", &obs, &[], 4, None);
+
+    let r1 = provider
+        .interpret(&ctx, &CancelToken::new())
+        .await
+        .expect("truncated SSE automatically recovers via non-streaming retry");
+    assert_eq!(r1.summary, "Cafe — ready ✓");
+
+    let r2 = provider
+        .interpret(&ctx, &CancelToken::new())
+        .await
+        .expect("split multi-byte UTF-8 SSE stream decodes cleanly");
+    assert_eq!(r2.summary, "Cafe — ready ✓");
+}
+
+#[tokio::test]
+async fn provider_catalog_and_model_listing_support_openai_together_google_and_anthropic_formats() {
+    use seadive_intelligence::{
+        POPULAR_PROVIDERS, custom_credential_target, fetch_compatible_models, find_provider_preset,
+        parse_compatible_models_response, preset_for_base_url,
+    };
+
+    assert_eq!(POPULAR_PROVIDERS.len(), 10);
+    assert!(find_provider_preset("gemini").is_some_and(|p| p.id == "google"));
+    assert!(find_provider_preset("claude").is_some_and(|p| p.id == "anthropic"));
+    assert!(find_provider_preset("ollama").is_some_and(|p| p.auth_optional));
+    assert!(
+        preset_for_base_url("https://generativelanguage.googleapis.com/v1beta/openai/")
+            .is_some_and(|p| p.id == "google")
+    );
+    assert_eq!(
+        custom_credential_target("My Local LM Studio!"),
+        "Seadive/Custom/my-local-lm-studio/api_key"
+    );
+
+    // 1. Standard OpenAI list + non-chat filtering + OpenRouter modalities.
+    let openai_json = serde_json::json!({
+        "object": "list",
+        "data": [
+            { "id": "gpt-4o", "owned_by": "openai", "context_length": 128000, "architecture": { "input_modalities": ["text", "image"], "output_modalities": ["text"] } },
+            { "id": "text-embedding-3-small", "owned_by": "openai" },
+            { "id": "whisper-1", "owned_by": "openai" },
+            { "id": "dall-e-3", "owned_by": "openai" },
+            { "id": "inactive-model", "active": false },
+            { "id": "image-only-model", "architecture": { "input_modalities": ["text"], "output_modalities": ["image"] } }
+        ]
+    })
+    .to_string();
+    let parsed_openai = parse_compatible_models_response("https://api.openai.com/v1", &openai_json)
+        .expect("standard OpenAI list parses");
+    assert_eq!(parsed_openai.len(), 1);
+    assert_eq!(parsed_openai[0].id, "gpt-4o");
+    assert_eq!(parsed_openai[0].supports_vision, Some(true));
+    assert_eq!(parsed_openai[0].context_length, Some(128_000));
+
+    // 2. Together AI bare top-level JSON array + non-chat type filtering.
+    let together_json = serde_json::json!([
+        { "id": "meta-llama/Llama-3.3-70B-Instruct-Turbo", "type": "chat", "context_length": 131072 },
+        { "id": "black-forest-labs/FLUX.1-schnell", "type": "image" },
+        { "id": "BAAI/bge-large-en-v1.5", "type": "embedding" }
+    ])
+    .to_string();
+    let parsed_together =
+        parse_compatible_models_response("https://api.together.xyz/v1", &together_json)
+            .expect("Together bare array parses");
+    assert_eq!(parsed_together.len(), 1);
+    assert_eq!(
+        parsed_together[0].id,
+        "meta-llama/Llama-3.3-70B-Instruct-Turbo"
+    );
+
+    // 3. Google Gemini `models/` prefix normalization.
+    let google_json = serde_json::json!({
+        "object": "list",
+        "data": [
+            { "id": "models/gemini-2.5-flash", "owned_by": "google" },
+            { "id": "models/text-embedding-004", "owned_by": "google" }
+        ]
+    })
+    .to_string();
+    let parsed_google = parse_compatible_models_response(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        &google_json,
+    )
+    .expect("Google list parses");
+    assert_eq!(parsed_google.len(), 1);
+    assert_eq!(parsed_google[0].id, "gemini-2.5-flash");
+
+    // 4. Live loopback HTTP fetch without API key (local Ollama / LM Studio style).
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let req_capture = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let req_capture_bg = Arc::clone(&req_capture);
+    let local_models = serde_json::json!({
+        "object": "list",
+        "data": [
+            { "id": "qwen2.5:7b", "owned_by": "library" },
+            { "id": "nomic-embed-text:latest", "owned_by": "library" }
+        ]
+    })
+    .to_string();
+    tokio::spawn(async move {
+        if let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            *req_capture_bg.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{local_models}",
+                local_models.len()
+            );
+            let _ = s.write_all(resp.as_bytes()).await;
+        }
+    });
+    let fetched = fetch_compatible_models(
+        &format!("http://{addr}/v1"),
+        None,
+        std::time::Duration::from_secs(2),
+        &CancelToken::new(),
+    )
+    .await
+    .expect("local /models fetch succeeds without API key");
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0].id, "qwen2.5:7b");
+    let raw_req = req_capture.lock().await;
+    assert!(raw_req.starts_with("GET /v1/models "));
+    assert!(
+        !raw_req.to_ascii_lowercase().contains("authorization:"),
+        "optional auth without key must not send Authorization header"
+    );
+}
+
+#[tokio::test]
+async fn openai_provider_allows_no_key_on_loopback_downgrades_json_object_and_strips_think() {
+    struct MissingKey;
+    impl CredentialSource for MissingKey {
+        fn resolve_api_key(&self, target: &str) -> Result<String, IntelligenceError> {
+            Err(IntelligenceError::ProviderUnavailable {
+                detail: format!("missing {target}"),
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen);
+
+    tokio::spawn(async move {
+        // 1st: reject json_schema
+        // 2nd: reject json_object
+        // 3rd: succeed with <think>...</think> prefix when response_format is omitted
+        for step in 0..3 {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                seen_bg
+                    .lock()
+                    .await
+                    .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let (status, body) = match step {
+                    0 => (
+                        400,
+                        r#"{"error":{"message":"json_schema unsupported"}}"#.to_string(),
+                    ),
+                    1 => (
+                        400,
+                        r#"{"error":{"message":"response_format json_object is not supported"}}"#
+                            .to_string(),
+                    ),
+                    _ => (
+                        200,
+                        serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "<think>checking window</think>\n{\"summary\":\"Local ok\",\"needs_vision\":false,\"target_candidates\":[]}"
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let cfg = IntelligenceConfig {
+        base_url: format!("http://{addr}/v1"),
+        model: "qwen3:8b".to_string(),
+        auth_optional: true,
+        timeout_ms: 2000,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let provider = OpenAiProvider::new(cfg, Arc::new(MissingKey)).expect("provider");
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("inspect", &obs, &[], 4, None);
+    let interp = provider
+        .interpret(&ctx, &CancelToken::new())
+        .await
+        .expect("provider degrades past json_schema and json_object and strips <think>");
+    assert_eq!(interp.summary, "Local ok");
+
+    let reqs = seen.lock().await;
+    assert_eq!(reqs.len(), 3);
+    assert!(!reqs[0].to_ascii_lowercase().contains("authorization:"));
+    assert!(reqs[0].contains("\"json_schema\""));
+    assert!(reqs[1].contains("\"json_object\""));
+    assert!(!reqs[2].contains("response_format"));
+}
+
+#[test]
+fn downscales_large_frames_preserving_aspect_and_leaves_compact_frames_untouched() {
+    let small = CapturedFrame {
+        width: 800,
+        height: 600,
+        bgra_pixels: vec![0xFF; CapturedFrame::expected_len(800, 600)],
+    };
+    let (same, sx, sy) = downscale_frame_for_vlm(&small, 1568);
+    assert_eq!(same.width, 800);
+    assert_eq!(same.height, 600);
+    assert!((sx - 1.0).abs() < f64::EPSILON);
+    assert!((sy - 1.0).abs() < f64::EPSILON);
+
+    let big_w = 3840u32;
+    let big_h = 2160u32;
+    let mut big_bgra = vec![0xEA; CapturedFrame::expected_len(big_w, big_h)];
+    for px in big_bgra.chunks_exact_mut(4) {
+        px[3] = 0xFF;
+    }
+    let big = CapturedFrame {
+        width: big_w,
+        height: big_h,
+        bgra_pixels: big_bgra,
+    };
+    let (scaled, scale_x, scale_y) = downscale_frame_for_vlm(&big, 1568);
+    assert_eq!(scaled.width, 1568);
+    assert!(scaled.height <= 900 && scaled.height >= 870);
+    assert!(scale_x > 2.4 && scale_y > 2.4);
+}
+
+#[test]
+fn benchmark_vlm_downscale_and_png_encoding_realistic_ui() {
+    use std::time::Instant;
+
+    // 1. Verify fixed-point LUT downscaling matches exact integer box averaging on an odd ratio.
+    let ref_w = 19usize;
+    let ref_h = 13usize;
+    let mut ref_bgra = Vec::with_capacity(ref_w * ref_h * 4);
+    for y in 0..ref_h {
+        for x in 0..ref_w {
+            ref_bgra.push(((x * 17 + y * 31) & 0xFF) as u8);
+            ref_bgra.push(((x * 29 + y * 11) & 0xFF) as u8);
+            ref_bgra.push(((x * 7 + y * 53) & 0xFF) as u8);
+            ref_bgra.push(0xFF);
+        }
+    }
+    let ref_frame = CapturedFrame {
+        width: ref_w as u32,
+        height: ref_h as u32,
+        bgra_pixels: ref_bgra,
+    };
+    let (ref_scaled, _, _) = downscale_frame_for_vlm(&ref_frame, 7);
+    assert_eq!(ref_scaled.width, 7);
+    assert_eq!(ref_scaled.height, 5);
+    for dy in 0..5usize {
+        let sy0 = (dy * ref_h) / 5;
+        let sy1 = ((dy + 1) * ref_h).div_ceil(5).max(sy0 + 1).min(ref_h);
+        for dx in 0..7usize {
+            let sx0 = (dx * ref_w) / 7;
+            let sx1 = ((dx + 1) * ref_w).div_ceil(7).max(sx0 + 1).min(ref_w);
+            let mut sums = [0u64; 4];
+            let mut cnt = 0u64;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let p = (sy * ref_w + sx) * 4;
+                    for c in 0..4 {
+                        sums[c] += u64::from(ref_frame.bgra_pixels[p + c]);
+                    }
+                    cnt += 1;
+                }
+            }
+            let out_p = (dy * 7 + dx) * 4;
+            for c in 0..4 {
+                assert_eq!(ref_scaled.bgra_pixels[out_p + c], (sums[c] / cnt) as u8);
+            }
+        }
+    }
+
+    // 2. Benchmark 1920x1200 UI downscale + streaming lossless PNG encoding & verify valid RGB output.
+    let w = 1920usize;
+    let h = 1200usize;
+    let mut bgra = vec![0xFFu8; w * h * 4];
+    for y in 0..h {
+        let row = &mut bgra[y * w * 4..(y + 1) * w * 4];
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            if y < 64 {
+                px[0] = 48;
+                px[1] = 42;
+                px[2] = 38;
+            } else if x < 240 {
+                px[0] = if (y / 32) % 2 == 0 { 242 } else { 232 };
+                px[1] = 242;
+                px[2] = 245;
+            } else if y % 48 > 14 && y % 48 < 30 && x % 120 > 12 && x % 120 < 96 {
+                px[0] = ((x + y) & 0x1F) as u8;
+                px[1] = 80;
+                px[2] = 200;
+            } else {
+                px[0] = 250;
+                px[1] = 250;
+                px[2] = 250;
+            }
+            px[3] = 0xFF;
+        }
+    }
+    let raw = CapturedFrame {
+        width: w as u32,
+        height: h as u32,
+        bgra_pixels: bgra,
+    };
+
+    let t_down = Instant::now();
+    let (scaled, _, _) = downscale_frame_for_vlm(&raw, 1568);
+    let down_ms = t_down.elapsed().as_secs_f64() * 1000.0;
+
+    let t_enc = Instant::now();
+    let url = encode_frame_png_data_url(&scaled).expect("encode_frame_png_data_url succeeds");
+    let png_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+    assert!(url.starts_with("data:image/png;base64,"));
+    assert!(url.len() < 220 * 1024);
+    eprintln!(
+        "vlm_pipeline fast: downscale_1920x1200={down_ms:.2}ms png_b64={png_ms:.2}ms url_kb={:.1}",
+        url.len() as f64 / 1024.0
+    );
+
+    // 3. Verify compact JSON omits empty default fields while round-tripping losslessly.
+    let el = seadive_intelligence::CompactElement {
+        name: "Submit".to_string(),
+        automation_id: String::new(),
+        control_type: 50000,
+        control_type_name: "Button".to_string(),
+        rect: seadive_core::Rect {
+            left: 1,
+            top: 2,
+            right: 50,
+            bottom: 30,
+        },
+        is_enabled: true,
+        has_focus: false,
+    };
+    let el_json = serde_json::to_string(&el).unwrap();
+    assert!(!el_json.contains("automation_id"));
+    assert!(!el_json.contains("is_enabled"));
+    assert!(!el_json.contains("has_focus"));
+    let restored: seadive_intelligence::CompactElement = serde_json::from_str(&el_json).unwrap();
+    assert_eq!(restored, el);
+}
+
+#[test]
+fn strip_think_block_handles_mixed_case_unicode_and_element_scoring_scales() {
+    let raw = "<THINK>Reasoning with 日本語 & café — ignore me</ThInK>\n{\"done\":true,\"summary\":\"完成 ✅\",\"steps\":[]}";
+    let parsed =
+        parse_and_validate_turn_plan(raw).expect("mixed-case unicode think block stripped");
+    assert!(parsed.done);
+    assert_eq!(parsed.summary, "完成 ✅");
+    assert!(parsed.steps.is_empty());
+
+    // Long (>128 chars) labels test stack->heap fallback cleanly while keeping interactive base bias.
+    let long_a = "Save ".repeat(40);
+    let long_b = "Save ".repeat(38) + "Document";
+    let score = score_element_relevance("Click the Save Document button", &[long_a], &long_b, true);
+    assert!(score >= 60);
+    assert_eq!(score_element_relevance("click", &[], "   ", true), 10);
+}
+
+#[test]
+fn turn_plan_display_text_parses_normalizes_and_appears_in_strict_schema() {
+    use seadive_intelligence::StructuredSchemaKind;
+
+    let with_text = parse_and_validate_turn_plan(
+        r#"{"done":false,"summary":"Launching browser","display_text":"  Opening\nChrome   now!  ","needs_vision":false,"steps":[{"action":"wait","duration_ms":100}]}"#,
+    );
+    let err_or_ok = with_text.expect("turn plan with display_text must parse");
+    assert_eq!(
+        err_or_ok.display_text.as_deref(),
+        Some("Opening Chrome now!")
+    );
+
+    let omitted = parse_and_validate_turn_plan(r#"{"done":true,"summary":"Done","steps":[]}"#)
+        .expect("omitted display_text defaults to None");
+    assert_eq!(omitted.display_text, None);
+
+    let blank = parse_and_validate_turn_plan(
+        r#"{"done":true,"summary":"Done","display_text":"   \n\t ","steps":[]}"#,
+    )
+    .expect("blank display_text normalizes to None");
+    assert_eq!(blank.display_text, None);
+
+    let null_val = parse_and_validate_turn_plan(
+        r#"{"done":true,"summary":"Done","display_text":null,"steps":[]}"#,
+    )
+    .expect("null display_text normalizes to None");
+    assert_eq!(null_val.display_text, None);
+
+    let long_utf8 = "café ".repeat(60);
+    let long_json = serde_json::json!({
+        "done": true,
+        "summary": "Finished",
+        "display_text": long_utf8,
+        "steps": []
+    })
+    .to_string();
+    let long_plan = parse_and_validate_turn_plan(&long_json)
+        .expect("overly long display_text truncates cleanly without rejecting turn plan");
+    let clamped = long_plan.display_text.as_deref().expect("present");
+    assert!(clamped.chars().count() <= 200);
+    assert!(clamped.ends_with("..."));
+
+    let schema = StructuredSchemaKind::TurnPlan.response_format_value();
+    let required = schema["json_schema"]["schema"]["required"]
+        .as_array()
+        .expect("required array");
+    assert!(required.iter().any(|v| v == "display_text"));
+    assert!(schema["json_schema"]["schema"]["properties"]["display_text"].is_object());
+}

@@ -1,0 +1,3049 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::error::AgentError;
+use crate::executor::ActionExecutor;
+use crate::helpers::*;
+use crate::observer::{
+    LoopObserver, default_chrome_profile_dir, enrich_context_with_som_shared, to_compact_browser,
+};
+use crate::overlay::{
+    AgentEvent, AgentEventSink, UiOverlaySink, apply_annotate_steps_to_overlay, guide_step_message,
+    is_guide_advance_command, resolve_guide_target_rect,
+};
+use seadive_core::{
+    ActionId, ActionKind, ActionStep, ActionTarget, FailureClass, MouseButtonKind, Rect,
+    ScreenPoint, TaskId, TaskState, VerificationSpec,
+};
+use seadive_intelligence::{
+    AnnotationStyle, CompactSomMark, FastPathIntent, IconDetectSession, IntelligenceError,
+    IntelligenceProvider, ObservationPlan, PreResolvedApp, PreResolvedBrowser, SteeringCommand,
+    UiSection, WindowControlKind, analyze_prompt, build_compact_context_with_analysis,
+    compute_icon_dhash, compute_ink_change_summary, downscale_frame_for_vlm, ground_prompt,
+    paint_som_marks_scaled_in_place, paint_vision_telemetry_grid_scaled_in_place,
+    parse_steering_command, verify_strokes_against_pixels,
+};
+use seadive_memory::MemoryStore;
+use seadive_perception::compute_frame_diff_bbox;
+use seadive_runtime::{CancelToken, RuntimeError, TaskControl};
+use seadive_safety::{ApprovalHandler, AuditEntry};
+use seadive_windows::{
+    DesktopIconInfo, OverlayCue, OverlayIntent, OverlayTarget, choose_highlight_shape,
+    cursor_position, enumerate_windows, focus_window, is_uri_scheme_registered,
+    match_installed_start_app, poll_left_click_inside_rect, resolve_browser_executable,
+    resolve_known_folder_executable,
+};
+
+/// Configuration for iterative observe -> plan -> execute runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLoopConfig {
+    /// Optional safety ceiling for tests/explicit user overrides. `0` = unlimited (default).
+    pub max_turns: usize,
+    pub max_uia_elements: usize,
+    pub cdp_port: Option<u16>,
+    pub chrome_profile_dir: Option<PathBuf>,
+    pub user_paths_hint: Option<String>,
+    pub som_enabled: bool,
+    pub data_dir: Option<PathBuf>,
+    pub guide_mode: bool,
+    /// Allows synchronously prompting the terminal stdin for model clarification/guide advancing.
+    pub stdin_prompts: bool,
+    /// When false, the loop never waits for external steering controls (headless `seadive ask`).
+    pub interactive_steering: bool,
+}
+
+impl Default for AgentLoopConfig {
+    fn default() -> Self {
+        Self {
+            max_turns: 0,
+            max_uia_elements: 72,
+            cdp_port: Some(9222),
+            chrome_profile_dir: default_chrome_profile_dir(),
+            user_paths_hint: None,
+            som_enabled: true,
+            data_dir: None,
+            guide_mode: false,
+            stdin_prompts: false,
+            interactive_steering: true,
+        }
+    }
+}
+
+/// Final summary across all turns of [`Orchestrator::execute_interactive_task`].
+#[derive(Debug, Clone)]
+pub struct AgentLoopReport {
+    pub task_id: TaskId,
+    pub final_state: TaskState,
+    pub summary: String,
+    pub turns_executed: usize,
+    pub steps: Vec<ActionStep>,
+    pub audit: Vec<AuditEntry>,
+    pub error: Option<String>,
+}
+
+impl crate::orchestrator::Orchestrator {
+    /// Runs an iterative observe -> plan -> authorize -> execute -> re-observe loop.
+    ///
+    /// `config.max_turns == 0` means unlimited execution: the model decides when it is done,
+    /// while no-progress/failure/vision-request detectors stop genuine stuck loops.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_interactive_task(
+        &self,
+        task_id: TaskId,
+        instruction: &str,
+        initial_history: &[String],
+        config: &AgentLoopConfig,
+        observer: &dyn LoopObserver,
+        provider: &dyn IntelligenceProvider,
+        executor: &dyn ActionExecutor,
+        approver: Option<&dyn ApprovalHandler>,
+        cancel: &CancelToken,
+    ) -> AgentLoopReport {
+        self.execute_interactive_task_with_sink(
+            task_id,
+            instruction,
+            initial_history,
+            config,
+            observer,
+            provider,
+            executor,
+            approver,
+            None,
+            cancel,
+        )
+        .await
+    }
+
+    /// Runs [`Self::execute_interactive_task`] while streaming real-time progress events to `sink`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_interactive_task_with_sink(
+        &self,
+        task_id: TaskId,
+        instruction: &str,
+        initial_history: &[String],
+        config: &AgentLoopConfig,
+        observer: &dyn LoopObserver,
+        provider: &dyn IntelligenceProvider,
+        executor: &dyn ActionExecutor,
+        approver: Option<&dyn ApprovalHandler>,
+        sink: Option<&dyn AgentEventSink>,
+        cancel: &CancelToken,
+    ) -> AgentLoopReport {
+        let control = TaskControl::new(cancel.clone());
+        self.execute_interactive_task_with_control(
+            task_id,
+            instruction,
+            initial_history,
+            config,
+            observer,
+            provider,
+            executor,
+            approver,
+            sink,
+            &control,
+        )
+        .await
+    }
+
+    /// Executes an interactive task loop honoring mid-flight pause, resume, and context steering on `control`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_interactive_task_with_control(
+        &self,
+        task_id: TaskId,
+        instruction: &str,
+        initial_history: &[String],
+        config: &AgentLoopConfig,
+        observer: &dyn LoopObserver,
+        provider: &dyn IntelligenceProvider,
+        executor: &dyn ActionExecutor,
+        approver: Option<&dyn ApprovalHandler>,
+        sink: Option<&dyn AgentEventSink>,
+        control: &TaskControl,
+    ) -> AgentLoopReport {
+        self.execute_interactive_task_with_overlay(
+            task_id,
+            instruction,
+            initial_history,
+            config,
+            observer,
+            provider,
+            executor,
+            approver,
+            sink,
+            control,
+            None,
+        )
+        .await
+    }
+
+    /// Executes an interactive task loop with live click-through overlay presentation (Guide + Questioning).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_interactive_task_with_overlay(
+        &self,
+        task_id: TaskId,
+        instruction: &str,
+        initial_history: &[String],
+        config: &AgentLoopConfig,
+        observer: &dyn LoopObserver,
+        provider: &dyn IntelligenceProvider,
+        executor: &dyn ActionExecutor,
+        approver: Option<&dyn ApprovalHandler>,
+        sink: Option<&dyn AgentEventSink>,
+        control: &TaskControl,
+        overlay: Option<&dyn UiOverlaySink>,
+    ) -> AgentLoopReport {
+        struct OverlayClearGuard<'a> {
+            sink: Option<&'a dyn UiOverlaySink>,
+            clear_on_drop: bool,
+        }
+        impl Drop for OverlayClearGuard<'_> {
+            fn drop(&mut self) {
+                if self.clear_on_drop
+                    && let Some(sink) = self.sink
+                {
+                    sink.clear();
+                }
+            }
+        }
+        let mut overlay_guard = OverlayClearGuard {
+            sink: overlay,
+            clear_on_drop: true,
+        };
+
+        let cancel = control.cancel_token();
+        let emit = |event: AgentEvent| {
+            if let Some(s) = sink {
+                s.on_event(event);
+            }
+        };
+        // `max_turns == 0` means unlimited execution; the model decides when the task is done.
+        // Stuck detection below is a no-progress safety net, not an arbitrary turn cap.
+        let max_turns = config.max_turns;
+        let max_turn_budget_extensions = MAX_EXPLICIT_TURN_BUDGET_EXTENSIONS;
+        let mut turn_budget = if max_turns == 0 {
+            usize::MAX
+        } else {
+            max_turns
+        };
+        let mut turn = 1usize;
+        let mut all_steps = Vec::new();
+        let mut all_audit = Vec::new();
+        let mut turn_notes: Vec<String> = initial_history.to_vec();
+        let mut summary = String::new();
+        let mut icon_session: Option<IconDetectSession> = None;
+        let mut next_turn_needs_vision = false;
+        let mut prefer_dom_over_vision = false;
+        let mut invalid_plan_retries = 0usize;
+        let mut consecutive_failed_turns = 0usize;
+        let mut consecutive_vision_requests = 0usize;
+        let mut previous_plan_sig: Option<u64> = None;
+        let mut previous_context_sig: Option<u64> = None;
+        let mut repeated_plan_runs = 0usize;
+        let mut visual_verification_required = false;
+        let mut visual_verification_confirmed = false;
+        let mut overlay_verification_pending = false;
+        let mut ink_verification_blocked = false;
+        let mut visual_verification_requests = 0usize;
+        let mut missing_outcome_rejections = 0usize;
+        let mut close_confirmation_requests = 0usize;
+        let mut pending_close_state: Option<u64> = None;
+        let mut close_guard = CloseGuard::new(instruction);
+        let mut tool_guard_rejections = 0usize;
+        let mut pre_draw_frame: Option<PreDrawSnapshot> = None;
+        let mut prev_frame_cache: Option<PrevFrameCache> = None;
+        let mut icon_memory: Option<Option<MemoryStore>> = None;
+        let mut suppress_next_vision = false;
+        let mut cached_desktop_icons: Option<Vec<DesktopIconInfo>> = None;
+        let mut cached_taskbar_items: Option<Vec<(String, Rect)>> = None;
+        // Parse prompt intent ONCE per task (zero OS calls, reused across Turn 0 and all turns).
+        let analysis = analyze_prompt(instruction);
+        let drawing_app_query = if analysis.app_intent.is_none()
+            && analysis.browser_intent.is_none()
+            && analysis.requires_drawing
+        {
+            extract_drawing_app_query(instruction)
+        } else {
+            None
+        };
+        let prelaunch_app_query = analysis
+            .app_intent
+            .as_ref()
+            .map(|a| a.app_query.as_str())
+            .or(drawing_app_query);
+
+        // Turn-0 zero-observe deterministic fast paths (no UIA, no CDP, no WGC, no LLM).
+        if !config.guide_mode
+            && let Some(fp) = &analysis.fast_path
+        {
+            let zero_observe_step: Option<(ActionStep, String)> = match fp {
+                FastPathIntent::ClearOverlay => {
+                    if let Some(ui) = overlay {
+                        ui.clear();
+                    }
+                    overlay_guard.clear_on_drop = true;
+                    emit(AgentEvent::OverlayUpdated { active: false });
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Completed,
+                        summary: "Cleared screen annotations".to_string(),
+                        turns_executed: 0,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: None,
+                    };
+                }
+                FastPathIntent::OpenSettings { page, uri }
+                    if is_uri_scheme_registered("ms-settings") =>
+                {
+                    Some((
+                        ActionStep {
+                            id: ActionId(1),
+                            action: ActionKind::LaunchApp {
+                                executable: "explorer.exe".to_string(),
+                                args: vec![uri.clone()],
+                                working_dir: None,
+                            },
+                            timeout_ms: 4_000,
+                            verification: VerificationSpec::None,
+                        },
+                        format!("Opened Windows {page} settings"),
+                    ))
+                }
+                FastPathIntent::OpenFolder { name, shell_target } => Some((
+                    ActionStep {
+                        id: ActionId(1),
+                        action: ActionKind::LaunchApp {
+                            executable: "explorer.exe".to_string(),
+                            args: vec![shell_target.clone()],
+                            working_dir: None,
+                        },
+                        timeout_ms: 4_000,
+                        verification: VerificationSpec::None,
+                    },
+                    format!("Opened {name} folder"),
+                )),
+                FastPathIntent::WindowControl { kind } => {
+                    let (keys, label): (&[&str], &str) = match kind {
+                        WindowControlKind::ShowDesktop => (&["win", "d"], "Toggled desktop"),
+                        WindowControlKind::MinimizeAll => (&["win", "m"], "Minimized all windows"),
+                        WindowControlKind::RestoreAll => {
+                            (&["win", "shift", "m"], "Restored minimized windows")
+                        }
+                        WindowControlKind::MaximizeActive => {
+                            (&["win", "up"], "Maximized active window")
+                        }
+                        WindowControlKind::MinimizeActive => {
+                            (&["win", "down"], "Minimized/restored active window")
+                        }
+                        WindowControlKind::SnapLeft => (&["win", "left"], "Snapped window left"),
+                        WindowControlKind::SnapRight => (&["win", "right"], "Snapped window right"),
+                        WindowControlKind::SwitchPrevious => {
+                            (&["alt", "tab"], "Switched to previous window")
+                        }
+                    };
+                    Some((
+                        ActionStep {
+                            id: ActionId(1),
+                            action: ActionKind::PressKey {
+                                keys: keys.iter().map(|k| (*k).to_string()).collect(),
+                            },
+                            timeout_ms: 2_000,
+                            verification: VerificationSpec::None,
+                        },
+                        label.to_string(),
+                    ))
+                }
+                FastPathIntent::SystemKey { keys, label } => Some((
+                    ActionStep {
+                        id: ActionId(1),
+                        action: ActionKind::PressKey { keys: keys.clone() },
+                        timeout_ms: 2_000,
+                        verification: VerificationSpec::None,
+                    },
+                    label.clone(),
+                )),
+                _ => None,
+            };
+
+            if let Some((step, fast_summary)) = zero_observe_step {
+                let report = self
+                    .execute_plan_with_control(
+                        task_id,
+                        vec![step.clone()],
+                        executor,
+                        approver,
+                        control,
+                    )
+                    .await;
+                all_steps.push(step);
+                let denied = report
+                    .audit
+                    .iter()
+                    .any(|entry| entry.authorization_result == "denied");
+                emit(AgentEvent::TurnExecuted {
+                    turn: 0,
+                    final_state: report.final_state,
+                    audit: report.audit.clone(),
+                    error: report.error.clone(),
+                });
+                all_audit.extend(report.audit);
+                match report.final_state {
+                    TaskState::Completed => {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Completed,
+                            summary: fast_summary,
+                            turns_executed: 0,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: None,
+                        };
+                    }
+                    TaskState::Cancelled => {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Cancelled,
+                            summary: fast_summary,
+                            turns_executed: 0,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: report.error,
+                        };
+                    }
+                    _ => {
+                        if denied {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Failed,
+                                summary: fast_summary,
+                                turns_executed: 0,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: report.error,
+                            };
+                        }
+                        if let Some(err) = report.error {
+                            turn_notes.push(format!("preprocess fast-path fallback: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        macro_rules! request_final_visual_verification {
+            () => {{
+                visual_verification_requests += 1;
+                if visual_verification_requests > MAX_FINAL_VISUAL_VERIFICATION_REQUESTS {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary: summary.clone(),
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(
+                            "could not obtain final visual verification for draw/annotation task"
+                                .to_string(),
+                        ),
+                    };
+                }
+                if !observer.vision_enabled() {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary: summary.clone(),
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(
+                            "final visual verification is required for draw/annotation tasks but Vision capture is OFF — press [F4] in Seadive to enable screenshots and retry".to_string(),
+                        ),
+                    };
+                }
+                turn_notes.push(format!(
+                    "turn {turn}: final_visual_verification_required — draw/annotation steps were executed; capture a fresh screenshot and visually verify the result before reporting done:true"
+                ));
+                next_turn_needs_vision = true;
+                if max_turns > 0
+                    && turn >= turn_budget
+                    && turn_budget < max_turns + max_turn_budget_extensions
+                {
+                    turn_budget += 1;
+                }
+                turn += 1;
+                continue;
+            }};
+        }
+
+        while turn <= turn_budget {
+            if let Err(RuntimeError::Cancelled) = control.wait_if_paused_or_steered().await {
+                return AgentLoopReport {
+                    task_id,
+                    final_state: TaskState::Cancelled,
+                    summary,
+                    turns_executed: turn.saturating_sub(1),
+                    steps: all_steps,
+                    audit: all_audit,
+                    error: Some("task cancelled".to_string()),
+                };
+            }
+            if let Err(err_msg) = self
+                .consume_pending_steering(
+                    task_id,
+                    &mut turn_notes,
+                    executor,
+                    approver,
+                    control,
+                    &mut all_steps,
+                    &mut all_audit,
+                    sink,
+                )
+                .await
+            {
+                return AgentLoopReport {
+                    task_id,
+                    final_state: TaskState::Cancelled,
+                    summary,
+                    turns_executed: turn.saturating_sub(1),
+                    steps: all_steps,
+                    audit: all_audit,
+                    error: Some(err_msg),
+                };
+            }
+            if control.is_paused() {
+                continue;
+            }
+
+            emit(AgentEvent::Observing { turn });
+            let force_vision_this_turn = next_turn_needs_vision;
+            let prefer_full_monitor_this_turn = overlay_verification_pending
+                || (turn == 1
+                    && (analysis.observation_plan.need_full_monitor
+                        || prompt_needs_desktop_capture(instruction)));
+            next_turn_needs_vision = false;
+            let effective_prefer_dom = prefer_dom_over_vision;
+            let suppress_uia_vision = suppress_next_vision;
+            suppress_next_vision = false;
+            let turn_obs_plan = if turn == 1 {
+                let mut p = analysis.observation_plan.clone();
+                if p.skip_observe {
+                    // Reached only when a Turn-0 zero-observe fast path fell back.
+                    p = ObservationPlan {
+                        need_uia: true,
+                        need_cdp: true,
+                        need_vision: true,
+                        ..Default::default()
+                    };
+                } else if !config.guide_mode && prelaunch_app_query.is_some() {
+                    // Check open windows first (~0.06ms) so we can launch/focus the target app
+                    // immediately before capturing/sending a useless terminal screenshot to the LLM.
+                    p.windows_only = true;
+                    p.need_uia = false;
+                    p.need_vision = false;
+                    if analysis.browser_intent.is_none() {
+                        p.need_cdp = false;
+                    }
+                }
+                p
+            } else {
+                ObservationPlan {
+                    need_uia: true,
+                    need_cdp: true,
+                    need_vision: force_vision_this_turn || !suppress_uia_vision,
+                    need_full_monitor: prefer_full_monitor_this_turn,
+                    need_desktop_icons: analysis.observation_plan.need_desktop_icons,
+                    need_start_apps: analysis.observation_plan.need_start_apps,
+                    ..Default::default()
+                }
+            };
+            let mut snapshot = match observer
+                .observe_with_plan(
+                    turn,
+                    &turn_obs_plan,
+                    force_vision_this_turn,
+                    effective_prefer_dom,
+                    prefer_full_monitor_this_turn,
+                    cancel,
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    let final_state = if err.failure_class() == FailureClass::Cancelled {
+                        TaskState::Cancelled
+                    } else {
+                        TaskState::Failed
+                    };
+                    return AgentLoopReport {
+                        task_id,
+                        final_state,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(err.to_string()),
+                    };
+                }
+            };
+
+            // Resolve app/browser candidates ONCE per turn using zero-copy cached shell indexes.
+            let mut resolved_browser_info = None;
+            if let Some(br_int) = &analysis.browser_intent
+                && br_int.requires_browser
+            {
+                resolved_browser_info =
+                    resolve_browser_executable(br_int.mentioned_browser.as_deref());
+            } else if let Some(FastPathIntent::WebSearch {
+                mentioned_browser, ..
+            }) = &analysis.fast_path
+            {
+                resolved_browser_info = resolve_browser_executable(mentioned_browser.as_deref());
+            }
+            let mut resolved_app_open_win: Option<(seadive_core::WindowId, String, bool)> = None;
+            let mut resolved_app_start_entry = None;
+            if let Some(app_q) = prelaunch_app_query {
+                if let Some(w) = resolve_open_window_for_query(&snapshot.observation.windows, app_q)
+                {
+                    resolved_app_open_win = Some((w.id, w.title.clone(), w.is_foreground));
+                } else {
+                    let q = app_q.to_string();
+                    resolved_app_start_entry = tokio::task::spawn_blocking(move || {
+                        match_installed_start_app(&q).ok().flatten()
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                }
+            }
+
+            // Turn-1 windows-only deterministic fast path for explicit "open <app>", "open <url>", "search <q> on <site>",
+            // plus immediate Turn-0 pre-launch for multi-step app prompts ("Open Steam, go to...", "Draw a sun in MS Paint").
+            if turn == 1 && !config.guide_mode {
+                let mut fast_step: Option<(ActionStep, String)> = None;
+                let mut prelaunch_only_step: Option<(ActionStep, String, bool)> = None;
+                if !analysis.requires_annotation
+                    && !analysis.requires_drawing
+                    && let Some(FastPathIntent::WebSearch {
+                        url, query, engine, ..
+                    }) = &analysis.fast_path
+                {
+                    if let Some(br) = &snapshot.browser {
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::BrowserNavigate {
+                                    endpoint_port: br.port,
+                                    target_id: Some(br.target_id.clone()),
+                                    url: url.clone(),
+                                },
+                                timeout_ms: 8_000,
+                                verification: VerificationSpec::None,
+                            },
+                            format!("Searched {engine} for `{query}`"),
+                        ));
+                    } else if let Some(browser) = &resolved_browser_info {
+                        let args = build_browser_launch_args(
+                            browser.supports_cdp,
+                            config,
+                            Some(url.as_str()),
+                        );
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::LaunchApp {
+                                    executable: browser.executable.to_string_lossy().into_owned(),
+                                    args,
+                                    working_dir: None,
+                                },
+                                timeout_ms: 5_000,
+                                verification: VerificationSpec::None,
+                            },
+                            format!("Searched {engine} for `{query}` in {}", browser.name),
+                        ));
+                    }
+                } else if !analysis.requires_annotation
+                    && !analysis.requires_drawing
+                    && let Some(app_int) = &analysis.app_intent
+                    && app_int.pure_open_only
+                {
+                    if let Some((win_id, ref win_title, _)) = resolved_app_open_win {
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::FocusWindow { window: win_id },
+                                timeout_ms: 3_000,
+                                verification: VerificationSpec::WindowActive { window: win_id },
+                            },
+                            format!("Focused `{win_title}`"),
+                        ));
+                    } else if let Some(entry) = &resolved_app_start_entry {
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::LaunchApp {
+                                    executable: format_start_app_launch_target(entry),
+                                    args: Vec::new(),
+                                    working_dir: None,
+                                },
+                                timeout_ms: 5_000,
+                                verification: VerificationSpec::None,
+                            },
+                            format!("Launched `{}`", entry.name),
+                        ));
+                    }
+                } else if !analysis.requires_annotation
+                    && !analysis.requires_drawing
+                    && let Some(br_int) = &analysis.browser_intent
+                    && br_int.direct_open_only
+                {
+                    if let (Some(br), Some(url)) = (&snapshot.browser, &br_int.url_hint) {
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::BrowserNavigate {
+                                    endpoint_port: br.port,
+                                    target_id: Some(br.target_id.clone()),
+                                    url: url.clone(),
+                                },
+                                timeout_ms: 8_000,
+                                verification: VerificationSpec::None,
+                            },
+                            format!("Navigated browser to {url}"),
+                        ));
+                    } else if br_int.url_hint.is_none()
+                        && let Some(br_name) = &br_int.mentioned_browser
+                        && let Some(win) =
+                            resolve_open_window_for_query(&snapshot.observation.windows, br_name)
+                    {
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::FocusWindow { window: win.id },
+                                timeout_ms: 3_000,
+                                verification: VerificationSpec::WindowActive { window: win.id },
+                            },
+                            format!("Focused `{}`", win.title),
+                        ));
+                    } else if let Some(browser) = &resolved_browser_info {
+                        let args = build_browser_launch_args(
+                            browser.supports_cdp,
+                            config,
+                            br_int.url_hint.as_deref(),
+                        );
+                        let desc = match &br_int.url_hint {
+                            Some(url) => format!("Opened {url} in {}", browser.name),
+                            None => format!("Opened {}", browser.name),
+                        };
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::LaunchApp {
+                                    executable: browser.executable.to_string_lossy().into_owned(),
+                                    args,
+                                    working_dir: None,
+                                },
+                                timeout_ms: 5_000,
+                                verification: VerificationSpec::None,
+                            },
+                            desc,
+                        ));
+                    }
+                } else if prelaunch_app_query.is_some() {
+                    if let Some((win_id, ref win_title, is_fg)) = resolved_app_open_win {
+                        if !is_fg {
+                            prelaunch_only_step = Some((
+                                ActionStep {
+                                    id: ActionId(1),
+                                    action: ActionKind::FocusWindow { window: win_id },
+                                    timeout_ms: 3_000,
+                                    verification: VerificationSpec::WindowActive { window: win_id },
+                                },
+                                format!("pre-focused `{win_title}` ({win_id})"),
+                                false,
+                            ));
+                        }
+                    } else if let Some(entry) = &resolved_app_start_entry {
+                        prelaunch_only_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::LaunchApp {
+                                    executable: format_start_app_launch_target(entry),
+                                    args: Vec::new(),
+                                    working_dir: None,
+                                },
+                                timeout_ms: 5_000,
+                                verification: VerificationSpec::None,
+                            },
+                            format!("pre-launched `{}`", entry.name),
+                            true,
+                        ));
+                    }
+                }
+
+                if let Some((step, fast_summary)) = fast_step {
+                    let report = self
+                        .execute_plan_with_control(
+                            task_id,
+                            vec![step.clone()],
+                            executor,
+                            approver,
+                            control,
+                        )
+                        .await;
+                    all_steps.push(step);
+                    let denied = report
+                        .audit
+                        .iter()
+                        .any(|entry| entry.authorization_result == "denied");
+                    emit(AgentEvent::TurnExecuted {
+                        turn: 0,
+                        final_state: report.final_state,
+                        audit: report.audit.clone(),
+                        error: report.error.clone(),
+                    });
+                    all_audit.extend(report.audit);
+                    match report.final_state {
+                        TaskState::Completed => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Completed,
+                                summary: fast_summary,
+                                turns_executed: 0,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: None,
+                            };
+                        }
+                        TaskState::Cancelled => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary: fast_summary,
+                                turns_executed: 0,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: report.error,
+                            };
+                        }
+                        _ => {
+                            if denied {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Failed,
+                                    summary: fast_summary,
+                                    turns_executed: 0,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: report.error,
+                                };
+                            }
+                            if let Some(err) = report.error {
+                                turn_notes.push(format!("preprocess fast-path fallback: {err}"));
+                            }
+                        }
+                    }
+                } else if let Some((step, pre_note, is_launch)) = prelaunch_only_step {
+                    let existing_ids: Vec<seadive_core::WindowId> =
+                        snapshot.observation.windows.iter().map(|w| w.id).collect();
+                    let report = self
+                        .execute_plan_with_control(
+                            task_id,
+                            vec![step.clone()],
+                            executor,
+                            approver,
+                            control,
+                        )
+                        .await;
+                    all_steps.push(step);
+                    let denied = report
+                        .audit
+                        .iter()
+                        .any(|entry| entry.authorization_result == "denied");
+                    emit(AgentEvent::TurnExecuted {
+                        turn: 0,
+                        final_state: report.final_state,
+                        audit: report.audit.clone(),
+                        error: report.error.clone(),
+                    });
+                    all_audit.extend(report.audit);
+                    match report.final_state {
+                        TaskState::Cancelled => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary: pre_note,
+                                turns_executed: 0,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: report.error,
+                            };
+                        }
+                        TaskState::Completed => {
+                            let mut window_note = String::new();
+                            if is_launch
+                                && let Some(crate::executor::ActionOutput::Launched(app)) =
+                                    report.outputs.first()
+                                && app.pid > 0
+                                && let Some(q) = prelaunch_app_query
+                            {
+                                if let Some(win_id) = wait_for_launched_app_window(
+                                    app.pid,
+                                    q,
+                                    &existing_ids,
+                                    Duration::from_millis(1_500),
+                                    cancel,
+                                )
+                                .await
+                                {
+                                    window_note = format!(" (window {win_id} ready)");
+                                    if let Some(entry) = &resolved_app_start_entry {
+                                        resolved_app_open_win =
+                                            Some((win_id, entry.name.clone(), true));
+                                    }
+                                }
+                            }
+                            turn_notes.push(format!(
+                                "turn 0 {pre_note}{window_note}; do NOT relaunch it—continue directly with the remaining goal"
+                            ));
+                        }
+                        _ => {
+                            if denied {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Failed,
+                                    summary: pre_note,
+                                    turns_executed: 0,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: report.error,
+                                };
+                            }
+                            if let Some(err) = report.error {
+                                turn_notes.push(format!("turn 0 prelaunch fallback: {err}"));
+                            }
+                        }
+                    }
+                }
+
+                // If Turn 1 used windows-only observation and did not complete via fast path,
+                // upgrade to a full observation before invoking the LLM.
+                if turn_obs_plan.windows_only {
+                    let full_plan = ObservationPlan {
+                        need_uia: true,
+                        need_cdp: true,
+                        need_vision: true,
+                        need_full_monitor: prefer_full_monitor_this_turn,
+                        need_desktop_icons: analysis.observation_plan.need_desktop_icons,
+                        need_start_apps: analysis.observation_plan.need_start_apps,
+                        ..Default::default()
+                    };
+                    snapshot = match observer
+                        .observe_with_plan(
+                            turn,
+                            &full_plan,
+                            force_vision_this_turn,
+                            effective_prefer_dom,
+                            prefer_full_monitor_this_turn,
+                            cancel,
+                        )
+                        .await
+                    {
+                        Ok(full_snap) => full_snap,
+                        Err(err) => {
+                            let final_state = if err.failure_class() == FailureClass::Cancelled {
+                                TaskState::Cancelled
+                            } else {
+                                TaskState::Failed
+                            };
+                            return AgentLoopReport {
+                                task_id,
+                                final_state,
+                                summary,
+                                turns_executed: turn.saturating_sub(1),
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(err.to_string()),
+                            };
+                        }
+                    };
+                }
+            }
+
+            if snapshot.screenshot.is_some() {
+                overlay_verification_pending = false;
+            }
+            let verification_screenshot_available =
+                force_vision_this_turn && snapshot.screenshot.is_some();
+            let context_sig =
+                observation_signature(&snapshot.observation, snapshot.browser.as_ref());
+
+            let active_win = snapshot
+                .observation
+                .target_window
+                .as_ref()
+                .map(|w| format!("{} ({})", w.id, w.title));
+            let browser_url = snapshot.browser.as_ref().map(|b| b.url.clone());
+            emit(AgentEvent::Observed {
+                turn,
+                window_title: active_win,
+                browser_url,
+                has_screenshot: snapshot.screenshot.is_some(),
+            });
+
+            // Keep latest `user_steering:` notes pinned at the front so neither the 12-item tail
+            // window nor context.rs's 16-entry cap can evict live mid-flight overrides.
+            let pinned_steering: Vec<String> = turn_notes
+                .iter()
+                .filter(|n| n.starts_with("user_steering:"))
+                .rev()
+                .take(4)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let mut recent_window: Vec<String> = pinned_steering.clone();
+            recent_window.extend(
+                turn_notes
+                    .iter()
+                    .rev()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .filter(|n| !pinned_steering.contains(n)),
+            );
+            if !observer.vision_enabled() && snapshot.screenshot.is_none() {
+                recent_window.push(
+                    "vision_capture: OFF ([F4] toggles Vision; only UIA elements, window rects, and CDP DOM are visible)"
+                        .to_string(),
+                );
+            }
+            if visual_verification_required && !visual_verification_confirmed {
+                recent_window.push(
+                    "final_visual_verification_required: draw/annotation steps were executed; capture and visually verify a fresh screenshot before reporting done:true"
+                        .to_string(),
+                );
+            }
+            let (desktop_hints, desktop_icon_pairs) = build_desktop_icons_hint(
+                &snapshot.observation,
+                instruction,
+                analysis.observation_plan.need_desktop_icons,
+                &mut cached_desktop_icons,
+                &mut cached_taskbar_items,
+                observer.uia_client(),
+            )
+            .await;
+            recent_window.extend(desktop_hints);
+            let pre_resolved_browser =
+                resolved_browser_info
+                    .as_ref()
+                    .map(|browser| PreResolvedBrowser {
+                        name: browser.name.clone(),
+                        executable: browser.executable.to_string_lossy().into_owned(),
+                        supports_cdp: browser.supports_cdp,
+                        is_default: browser.is_default,
+                    });
+            if let Some(browser) = &resolved_browser_info {
+                recent_window.push(format!(
+                    "resolved_browser: name=\"{}\" executable=\"{}\" supports_cdp={} is_default={}",
+                    browser.name,
+                    browser.executable.display(),
+                    browser.supports_cdp,
+                    browser.is_default
+                ));
+            }
+            let pre_resolved_app = if let Some((win_id, ref win_title, _)) = resolved_app_open_win {
+                recent_window.push(format!(
+                    "resolved_app: already_open window_id={win_id} title=\"{win_title}\""
+                ));
+                Some(PreResolvedApp {
+                    name: win_title.clone(),
+                    aumid: None,
+                    window_id: Some(win_id.0 as i64),
+                    already_open: true,
+                })
+            } else if let Some(entry) = &resolved_app_start_entry {
+                recent_window.push(format!(
+                    "resolved_app: installed name=\"{}\" aumid=\"{}\"",
+                    entry.name, entry.aumid
+                ));
+                Some(PreResolvedApp {
+                    name: entry.name.clone(),
+                    aumid: Some(entry.aumid.clone()),
+                    window_id: None,
+                    already_open: false,
+                })
+            } else {
+                None
+            };
+            if analysis.requires_annotation {
+                let style_tag = match analysis.annotation_style {
+                    AnnotationStyle::NumberedSteps => "numbered_steps",
+                    AnnotationStyle::CalloutText => "callout_text",
+                    _ => "highlight_target",
+                };
+                recent_window.push(format!(
+                    "required_tool: MUST call annotate_screen (clear:false, style={style_tag})"
+                ));
+            }
+            if let Some(paths_hint) = &config.user_paths_hint
+                && !paths_hint.trim().is_empty()
+            {
+                recent_window.push(format!("user_paths_hint: {paths_hint}"));
+            }
+            if snapshot.browser.is_none()
+                && let Some(cdp_port) = config.cdp_port
+                && cdp_port > 0
+                && let Some(profile) = &config.chrome_profile_dir
+            {
+                recent_window.push(format!(
+                    "optional_browser_launch_args: --remote-debugging-port={cdp_port} --user-data-dir={}",
+                    profile.display()
+                ));
+            }
+
+            let raw_snapshot_for_diff = snapshot
+                .screenshot
+                .take()
+                .map(|f| (Arc::new(f), snapshot.frame_origin));
+            let uia_canvas_surface = detect_uia_canvas_surface(&snapshot.observation);
+            let detected_canvas_roi = resolve_canvas_candidate_rect(
+                &snapshot.observation,
+                snapshot.browser.as_ref(),
+                raw_snapshot_for_diff.as_ref().map(|(f, _)| &**f),
+                snapshot.frame_origin,
+            );
+            let live_cursor = cursor_position().ok();
+
+            if let Some((after_frame, _)) = raw_snapshot_for_diff.as_ref()
+                && let Some(prev) = pre_draw_frame.take()
+            {
+                let roi = prev.roi.or(detected_canvas_roi);
+                let diff = compute_ink_change_summary(
+                    &prev.frame,
+                    prev.origin,
+                    after_frame,
+                    snapshot.frame_origin,
+                    roi,
+                );
+                let stroke_rep = verify_strokes_against_pixels(
+                    &prev.frame,
+                    prev.origin,
+                    after_frame,
+                    snapshot.frame_origin,
+                    &prev.compiled_strokes,
+                );
+                let low_ink = diff.changed_pixels < 48;
+                let missing_interiors = stroke_rep.total_strokes >= 2
+                    && stroke_rep.strokes_with_interior_ink * 2 < stroke_rep.total_strokes;
+                if low_ink || missing_interiors {
+                    ink_verification_blocked = true;
+                    let surface_hint = uia_canvas_surface
+                        .as_ref()
+                        .and_then(|(lbl, _)| lbl.as_deref())
+                        .unwrap_or("none");
+                    recent_window.push(format!(
+                        "ink_diff_warning: changed_pixels={} strokes_inked={}/{} surface='{}' missing={:?} roi={roi:?}! Curves did NOT render cleanly onto the canvas (wrong non-freehand/select/shape tool or popup/focus issue). Do NOT claim done=true; verify the active freehand drawing tool, clear/undo, and redraw.",
+                        diff.changed_pixels,
+                        stroke_rep.strokes_with_interior_ink,
+                        stroke_rep.total_strokes,
+                        surface_hint,
+                        stroke_rep.missing_labels,
+                    ));
+                } else {
+                    ink_verification_blocked = false;
+                    if let Some(bbox) = diff.changed_bbox {
+                        recent_window.push(format!(
+                            "ink_diff_verified: {} pixels changed, {}/{} stroke curves inked at screen_bbox=[{},{}..{},{}]. Visually inspect completeness & recognition before setting done=true.",
+                            diff.changed_pixels,
+                            stroke_rep.strokes_with_interior_ink,
+                            stroke_rep.total_strokes,
+                            bbox.left,
+                            bbox.top,
+                            bbox.right,
+                            bbox.bottom
+                        ));
+                    }
+                }
+            }
+            if let Some((Some(label), rect)) = &uia_canvas_surface {
+                let rect_txt = rect
+                    .map(|r| format!("[{},{}..{},{}]", r.left, r.top, r.right, r.bottom))
+                    .unwrap_or_else(|| "none".to_string());
+                recent_window.push(format!(
+                    "active_canvas_info: label=\"{label}\" rect={rect_txt}"
+                ));
+            }
+            if let Some(pt) = live_cursor {
+                recent_window.push(format!("mouse_cursor: ({},{})", pt.x, pt.y));
+            }
+            if let Some((frame, origin)) = raw_snapshot_for_diff.as_ref() {
+                recent_window.push(format!(
+                    "screen_frame: origin=({},{}) size={}x{}",
+                    origin.x, origin.y, frame.width, frame.height
+                ));
+            }
+            if let Some(roi) = detected_canvas_roi {
+                recent_window.push(format!(
+                    "canvas_candidate: [{},{}..{},{}]",
+                    roi.left, roi.top, roi.right, roi.bottom
+                ));
+            }
+            let active_proc_name = snapshot
+                .observation
+                .target_window
+                .as_ref()
+                .or(snapshot.observation.active_window.as_ref())
+                .and_then(|w| w.process_name.clone());
+
+            let mut reused_cached_som: Option<(Vec<CompactSomMark>, Vec<UiSection>)> = None;
+            if let Some((raw_f, raw_origin)) = &raw_snapshot_for_diff {
+                if let Some(prev) = prev_frame_cache.as_ref() {
+                    let (diff, diff_bbox) = compute_frame_diff_bbox(&prev.frame, raw_f);
+                    if !diff.dimension_changed
+                        && *raw_origin == prev.origin
+                        && diff.change_ratio < 0.0005
+                    {
+                        recent_window.push("screen_delta: unchanged_since_last_turn".to_string());
+                        reused_cached_som = Some((prev.som_marks.clone(), prev.sections.clone()));
+                    } else if let Some(bbox) = diff_bbox {
+                        let abs_l = raw_origin.x.saturating_add(bbox.left);
+                        let abs_t = raw_origin.y.saturating_add(bbox.top);
+                        let abs_r = raw_origin.x.saturating_add(bbox.right);
+                        let abs_b = raw_origin.y.saturating_add(bbox.bottom);
+                        recent_window.push(format!(
+                            "screen_delta: changed_rect=[{abs_l},{abs_t}..{abs_r},{abs_b}] ({:.1}%)",
+                            diff.change_ratio * 100.0
+                        ));
+                    }
+                }
+            }
+
+            let mut ctx = build_compact_context_with_analysis(
+                instruction,
+                &analysis,
+                &snapshot.observation,
+                &recent_window,
+                config.max_uia_elements,
+                None,
+            );
+            if let Some(br) = &snapshot.browser {
+                ctx = ctx.with_browser(to_compact_browser(br));
+            }
+            let cached_icon_labels = match (
+                raw_snapshot_for_diff.is_some() && config.som_enabled,
+                active_proc_name.as_deref(),
+            ) {
+                (true, Some(proc_name)) => {
+                    let mem_opt = icon_memory.get_or_insert_with(|| {
+                        config
+                            .data_dir
+                            .as_deref()
+                            .and_then(|dir| MemoryStore::open(&dir.join("seadive.db")).ok())
+                    });
+                    mem_opt
+                        .as_ref()
+                        .and_then(|mem| mem.lookup_icon_labels(proc_name, 48).ok())
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let mut vlm_scale = (1.0f64, 1.0f64);
+            if let Some((raw_f, raw_orig)) = raw_snapshot_for_diff.as_ref() {
+                if config.som_enabled {
+                    if let Some((cached_marks, cached_sections)) = reused_cached_som {
+                        if !cached_marks.is_empty() {
+                            ctx.som_marks = cached_marks;
+                        }
+                        if !cached_sections.is_empty() {
+                            ctx.sections = cached_sections;
+                        }
+                    } else {
+                        let frame_shared = Arc::clone(raw_f);
+                        let origin = *raw_orig;
+                        let data_dir = config.data_dir.clone();
+                        let mut sess_slot = icon_session.take();
+                        let labels_for_som = cached_icon_labels.clone();
+                        let enriched = tokio::task::spawn_blocking(move || {
+                            let _ = enrich_context_with_som_shared(
+                                &mut ctx,
+                                &frame_shared,
+                                origin,
+                                data_dir.as_deref(),
+                                &mut sess_slot,
+                                &labels_for_som,
+                            );
+                            (ctx, sess_slot)
+                        })
+                        .await
+                        .map_err(|e| AgentError::Failure {
+                            class: FailureClass::Fatal,
+                            detail: format!("SoM grounding task panicked: {e}"),
+                        });
+                        match enriched {
+                            Ok((updated_ctx, updated_sess)) => {
+                                ctx = updated_ctx;
+                                icon_session = updated_sess;
+                            }
+                            Err(err) => {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Failed,
+                                    summary,
+                                    turns_executed: turn.saturating_sub(1),
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some(err.to_string()),
+                                };
+                            }
+                        }
+                    }
+                }
+                prev_frame_cache = Some(PrevFrameCache {
+                    frame: Arc::clone(raw_f),
+                    origin: *raw_orig,
+                    som_marks: ctx.som_marks.clone(),
+                    sections: ctx.sections.clone(),
+                });
+                let (mut scaled, sx, sy) = downscale_frame_for_vlm(raw_f, 1568);
+                vlm_scale = (sx, sy);
+                if !ctx.som_marks.is_empty() {
+                    paint_som_marks_scaled_in_place(&mut scaled, *raw_orig, &ctx.som_marks, sx, sy);
+                }
+                paint_vision_telemetry_grid_scaled_in_place(
+                    &mut scaled,
+                    *raw_orig,
+                    live_cursor,
+                    detected_canvas_roi,
+                    sx,
+                    sy,
+                );
+                ctx.screenshot = Some(scaled);
+            }
+            if vlm_scale.0 > 1.001 || vlm_scale.1 > 1.001 {
+                ctx.recent_results.push(format!(
+                    "vlm_image_downscaled: scale=({:.2}x,{:.2}y); coordinates in som_marks/sections/rulers remain 1:1 physical virtual-screen pixels",
+                    vlm_scale.0, vlm_scale.1
+                ));
+            }
+            let desktop_icon_refs: Vec<(&str, Rect)> = desktop_icon_pairs
+                .iter()
+                .map(|(n, r)| (n.as_str(), *r))
+                .collect();
+            let mut final_pre = ground_prompt(
+                &analysis,
+                &ctx.windows,
+                &ctx.elements,
+                &ctx.som_marks,
+                ctx.browser.as_ref(),
+                &desktop_icon_refs,
+                &ctx.sections,
+            );
+            final_pre.resolved_app = pre_resolved_app;
+            final_pre.resolved_browser = pre_resolved_browser;
+            if final_pre.suppress_vision_for_confident_uia {
+                suppress_next_vision = true;
+            }
+            ctx = ctx.with_preprocess(final_pre.clone());
+
+            // Re-check pause/steering that arrived during observation/SoM before calling the LLM.
+            match control.wait_if_paused_or_steered().await {
+                Ok(true) => {
+                    if let Err(err_msg) = self
+                        .consume_pending_steering(
+                            task_id,
+                            &mut turn_notes,
+                            executor,
+                            approver,
+                            control,
+                            &mut all_steps,
+                            &mut all_audit,
+                            sink,
+                        )
+                        .await
+                    {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Cancelled,
+                            summary,
+                            turns_executed: turn.saturating_sub(1),
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(err_msg),
+                        };
+                    }
+                    if max_turns > 0
+                        && turn >= turn_budget
+                        && turn_budget < max_turns + max_turn_budget_extensions
+                    {
+                        turn_budget += 1;
+                    }
+                    turn += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(RuntimeError::Cancelled) => {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Cancelled,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some("task cancelled".to_string()),
+                    };
+                }
+                Err(err) => {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(err.to_string()),
+                    };
+                }
+            }
+
+            emit(AgentEvent::Planning { turn });
+            let plan_start = Instant::now();
+            let plan_res = tokio::select! {
+                biased;
+                res = provider.plan_turn(&ctx, cancel) => Some(res),
+                () = async {
+                    while !control.has_pending_steering() && !control.is_cancelled() {
+                        control.wait_for_interrupt().await;
+                        if control.is_paused() && !control.has_pending_steering() && !control.is_cancelled() {
+                            // Yield briefly instead of cancelling on transient speech onset / pause.
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                } => None,
+            };
+            let mut turn_plan = match plan_res {
+                None => {
+                    if control.is_cancelled() {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Cancelled,
+                            summary,
+                            turns_executed: turn.saturating_sub(1),
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some("task cancelled".to_string()),
+                        };
+                    }
+                    if let Err(err_msg) = self
+                        .consume_pending_steering(
+                            task_id,
+                            &mut turn_notes,
+                            executor,
+                            approver,
+                            control,
+                            &mut all_steps,
+                            &mut all_audit,
+                            sink,
+                        )
+                        .await
+                    {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Cancelled,
+                            summary,
+                            turns_executed: turn.saturating_sub(1),
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(err_msg),
+                        };
+                    }
+                    if max_turns > 0
+                        && turn >= turn_budget
+                        && turn_budget < max_turns + max_turn_budget_extensions
+                    {
+                        turn_budget += 1;
+                    }
+                    turn += 1;
+                    continue;
+                }
+                Some(Ok(p)) => {
+                    invalid_plan_retries = 0;
+                    p
+                }
+                Some(Err(err @ IntelligenceError::InvalidModelResponse { .. }))
+                    if invalid_plan_retries < 2 && !cancel.is_cancelled() =>
+                {
+                    invalid_plan_retries += 1;
+                    let reason = err.to_string();
+                    tracing::warn!(%task_id, turn, retry = invalid_plan_retries, %reason, "retrying after invalid model response");
+                    emit(AgentEvent::Retrying {
+                        turn,
+                        reason: reason.clone(),
+                    });
+                    turn_notes.push(format!(
+                        "turn {turn} invalid plan rejected ({reason}); return ONLY valid JSON matching the schema with exact action names and valid JSON escaping"
+                    ));
+                    if max_turns > 0
+                        && turn >= turn_budget
+                        && turn_budget < max_turns + max_turn_budget_extensions
+                    {
+                        turn_budget += 1;
+                    }
+                    turn += 1;
+                    continue;
+                }
+                Some(Err(err)) => {
+                    let final_state = if matches!(err, IntelligenceError::Cancelled) {
+                        TaskState::Cancelled
+                    } else {
+                        TaskState::Failed
+                    };
+                    return AgentLoopReport {
+                        task_id,
+                        final_state,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(err.to_string()),
+                    };
+                }
+            };
+            let model_latency_ms = plan_start.elapsed().as_millis() as u64;
+
+            // Check if the user paused or steered while waiting for the model response.
+            match control.wait_if_paused_or_steered().await {
+                Ok(true) => {
+                    if let Err(err_msg) = self
+                        .consume_pending_steering(
+                            task_id,
+                            &mut turn_notes,
+                            executor,
+                            approver,
+                            control,
+                            &mut all_steps,
+                            &mut all_audit,
+                            sink,
+                        )
+                        .await
+                    {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Cancelled,
+                            summary,
+                            turns_executed: turn.saturating_sub(1),
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(err_msg),
+                        };
+                    }
+                    turn += 1;
+                    if max_turns > 0 && turn_budget < max_turns + max_turn_budget_extensions {
+                        turn_budget += 1;
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(RuntimeError::Cancelled) => {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Cancelled,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some("task cancelled".to_string()),
+                    };
+                }
+                Err(err) => {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(err.to_string()),
+                    };
+                }
+            }
+
+            summary = turn_plan.summary.clone();
+            emit(AgentEvent::Planned {
+                turn,
+                done: turn_plan.done,
+                summary: summary.clone(),
+                display_text: turn_plan.display_text.clone(),
+                step_count: turn_plan.steps.len(),
+                model_latency_ms,
+            });
+
+            let plan_sig = plan_signature(&turn_plan.steps);
+            let same_plan_and_context =
+                previous_plan_sig == Some(plan_sig) && previous_context_sig == Some(context_sig);
+            repeated_plan_runs = if same_plan_and_context {
+                repeated_plan_runs.saturating_add(1)
+            } else {
+                0
+            };
+            previous_plan_sig = Some(plan_sig);
+            previous_context_sig = Some(context_sig);
+            if repeated_plan_runs.saturating_add(1) >= STUCK_PLAN_REPEAT_TURNS
+                && !turn_plan.done
+                && !turn_plan.blocked
+                && !turn_plan.steps.is_empty()
+            {
+                return AgentLoopReport {
+                    task_id,
+                    final_state: TaskState::Failed,
+                    summary,
+                    turns_executed: turn,
+                    steps: all_steps,
+                    audit: all_audit,
+                    error: Some(format!(
+                        "stopped after {} identical plans with unchanged context and no progress",
+                        repeated_plan_runs + 1
+                    )),
+                };
+            }
+            if turn_plan.done || !turn_plan.steps.is_empty() {
+                consecutive_vision_requests = 0;
+            }
+            if !plan_has_visual_annotation(&turn_plan.steps)
+                && verification_screenshot_available
+                && !ink_verification_blocked
+            {
+                visual_verification_confirmed = true;
+            }
+
+            if turn_plan.blocked {
+                let reason = summary.trim();
+                return AgentLoopReport {
+                    task_id,
+                    final_state: TaskState::Failed,
+                    summary: summary.clone(),
+                    turns_executed: turn,
+                    steps: all_steps,
+                    audit: all_audit,
+                    error: Some(if reason.is_empty() {
+                        "model reported the task is blocked without a reason".to_string()
+                    } else {
+                        format!("model reported the task is blocked: {reason}")
+                    }),
+                };
+            }
+
+            if let Some(question) = turn_plan
+                .question
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+            {
+                emit(AgentEvent::Question {
+                    text: question.to_string(),
+                });
+                if config.stdin_prompts {
+                    let prompt =
+                        format!("Seadive question: {question}\nYour answer (empty to skip): ");
+                    let stdin_res = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary,
+                                turns_executed: turn,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some("task cancelled".to_string()),
+                            };
+                        }
+                        res = tokio::task::spawn_blocking(move || read_stdin_answer(&prompt)) => {
+                            res.unwrap_or_else(|e| Err(format!("stdin prompt task failed: {e}")))
+                        }
+                    };
+                    match stdin_res {
+                        Ok(answer) => {
+                            if cancel.is_cancelled() {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Cancelled,
+                                    summary,
+                                    turns_executed: turn,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some("task cancelled".to_string()),
+                                };
+                            }
+                            turn_notes.push(format!("asked_user: {question}"));
+                            if answer.is_empty() {
+                                turn_notes.push("asked_user: (no answer provided)".to_string());
+                            } else {
+                                turn_notes.push(format!("user_answer: {answer}"));
+                            }
+                            turn += 1;
+                            if max_turns > 0 && turn_budget < max_turns + max_turn_budget_extensions
+                            {
+                                turn_budget += 1;
+                            }
+                            continue;
+                        }
+                        Err(err) => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Failed,
+                                summary,
+                                turns_executed: turn,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(format!(
+                                    "AI requested clarification: {question} ({err})"
+                                )),
+                            };
+                        }
+                    }
+                }
+                if !config.interactive_steering {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary,
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(format!(
+                            "AI requested clarification: {question} (re-run with a more specific prompt or use the interactive UI)"
+                        )),
+                    };
+                }
+                control.pause();
+                if let Some(ui) = overlay {
+                    ui.show(OverlayCue {
+                        title: "Question".to_string(),
+                        message: question.to_string(),
+                        hint: Some(
+                            "Type or speak your answer, then Enter | Esc x2 abort".to_string(),
+                        ),
+                        intent: OverlayIntent::UserQuestion,
+                        step_progress: Some((
+                            u32::try_from(turn).unwrap_or(u32::MAX),
+                            u32::try_from(turn_budget).unwrap_or(u32::MAX),
+                        )),
+                        targets: Vec::new(),
+                        arrows: Vec::new(),
+                        animate_typing: true,
+                    });
+                    emit(AgentEvent::OverlayUpdated { active: true });
+                }
+                let wait_res = control.wait_if_paused_or_steered().await;
+                if let Some(ui) = overlay {
+                    ui.clear();
+                    overlay_guard.clear_on_drop = true;
+                    emit(AgentEvent::OverlayUpdated { active: false });
+                }
+                match wait_res {
+                    Ok(true) => {
+                        turn_notes.push(format!("asked_user: {question}"));
+                        if let Err(err_msg) = self
+                            .consume_pending_steering(
+                                task_id,
+                                &mut turn_notes,
+                                executor,
+                                approver,
+                                control,
+                                &mut all_steps,
+                                &mut all_audit,
+                                sink,
+                            )
+                            .await
+                        {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary,
+                                turns_executed: turn,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(err_msg),
+                            };
+                        }
+                        turn += 1;
+                        if turn_budget < max_turns + max_turn_budget_extensions {
+                            turn_budget += 1;
+                        }
+                        continue;
+                    }
+                    Ok(false) => {
+                        turn_notes.push(format!("asked_user: {question} (resumed)"));
+                        if turn_plan.steps.is_empty() && !turn_plan.done {
+                            turn += 1;
+                            continue;
+                        }
+                    }
+                    Err(RuntimeError::Cancelled) => {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Cancelled,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some("task cancelled".to_string()),
+                        };
+                    }
+                    Err(err) => {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Failed,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(err.to_string()),
+                        };
+                    }
+                }
+            }
+            if turn_plan.needs_vision && !turn_plan.done && observer.vision_enabled() {
+                next_turn_needs_vision = true;
+            }
+            let has_annotate_action = all_steps
+                .iter()
+                .chain(turn_plan.steps.iter())
+                .any(|s| matches!(s.action, ActionKind::AnnotateScreen { clear: false, .. }));
+            let has_draw_action = all_steps.iter().chain(turn_plan.steps.iter()).any(|s| {
+                matches!(
+                    s.action,
+                    ActionKind::Drag { .. } | ActionKind::DrawCanvas { .. }
+                )
+            });
+            if turn_plan.done
+                && !turn_plan.blocked
+                && ((final_pre.requires_annotation && !has_annotate_action)
+                    || (final_pre.requires_drawing && !has_draw_action))
+            {
+                missing_outcome_rejections += 1;
+                if missing_outcome_rejections > 2 {
+                    let msg = if final_pre.requires_annotation {
+                        "model reported completion without executing required screen annotation"
+                    } else {
+                        "model reported completion without executing required canvas drag strokes"
+                    };
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary: summary.clone(),
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(msg.to_string()),
+                    };
+                }
+                let reason = if final_pre.requires_annotation {
+                    format!(
+                        "turn {turn} rejected: goal requires an on-screen annotation (annotate_screen clear:false) — use `context.preprocess.pre_matched_targets`, `context.som_marks`, `context.sections`, or `desktop_icons` / reveal desktop ([\"win\",\"d\"] + wait 450ms) and emit `annotate_screen`, or set `blocked:true` if absent"
+                    )
+                } else {
+                    format!(
+                        "turn {turn} rejected: goal requires drawing on canvas (`draw_canvas`) — inspect screenshot, ensure a freehand drawing tool is selected, and draw cleanly, or set `blocked:true`"
+                    )
+                };
+                turn_notes.push(reason);
+                next_turn_needs_vision = observer.vision_enabled();
+                if max_turns > 0
+                    && turn >= turn_budget
+                    && turn_budget < max_turns + max_turn_budget_extensions
+                {
+                    turn_budget += 1;
+                }
+                turn += 1;
+                continue;
+            }
+            if turn_plan.steps.is_empty() {
+                if turn_plan.done
+                    && !turn_plan.blocked
+                    && final_pre.requires_drawing
+                    && ink_verification_blocked
+                {
+                    tool_guard_rejections += 1;
+                    if tool_guard_rejections > 3 {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Failed,
+                            summary: summary.clone(),
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(
+                                "canvas drawing failed visual ink verification (strokes did not render properly)"
+                                    .to_string(),
+                            ),
+                        };
+                    }
+                    turn_notes.push(format!(
+                        "turn {turn} rejected: previous drawing failed ink stroke verification — clear/undo (`ctrl+z` or `ctrl+n`), ensure a freehand pen/pencil/brush tool is active, and redraw cleanly before setting `done:true`"
+                    ));
+                    next_turn_needs_vision = observer.vision_enabled();
+                    if max_turns > 0
+                        && turn >= turn_budget
+                        && turn_budget < max_turns + max_turn_budget_extensions
+                    {
+                        turn_budget += 1;
+                    }
+                    turn += 1;
+                    continue;
+                }
+                if visual_verification_required
+                    && !visual_verification_confirmed
+                    && (turn_plan.done || !turn_plan.needs_vision)
+                {
+                    request_final_visual_verification!();
+                }
+                if turn_plan.needs_vision && !turn_plan.done {
+                    consecutive_vision_requests = consecutive_vision_requests.saturating_add(1);
+                    if consecutive_vision_requests >= STUCK_VISION_REQUEST_TURNS {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Failed,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(format!(
+                                "stopped after {consecutive_vision_requests} consecutive vision requests without progress"
+                            )),
+                        };
+                    }
+                    if !observer.vision_enabled() {
+                        let msg = format!(
+                            "{} (Vision capture is OFF — press [F4] in Seadive to enable screenshots and retry)",
+                            summary.trim()
+                        );
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Failed,
+                            summary: summary.clone(),
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(msg),
+                        };
+                    }
+                    turn_notes.push(format!(
+                        "turn {turn}: model flagged needs_vision ({summary}); re-observing with screenshot"
+                    ));
+                    if max_turns > 0
+                        && turn >= turn_budget
+                        && turn_budget < max_turns + max_turn_budget_extensions
+                    {
+                        turn_budget += 1;
+                    }
+                    turn += 1;
+                    continue;
+                }
+                if turn_plan.done
+                    && !turn_plan.blocked
+                    && pending_close_state
+                        == Some(close_state_signature(
+                            &snapshot.observation,
+                            snapshot.browser.as_ref(),
+                        ))
+                {
+                    close_confirmation_requests += 1;
+                    if close_confirmation_requests > MAX_CLOSE_CONFIRMATION_REQUESTS {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Failed,
+                            summary: summary.clone(),
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(format!(
+                                "closing action could not be confirmed after {close_confirmation_requests} re-observations (desktop/browser state unchanged)"
+                            )),
+                        };
+                    }
+                    turn_notes.push(format!(
+                        "turn {turn} needs confirmation: no desktop/browser change was observed after the previous close action, so the target window/tab still appears open. Focus the intended target and retry the close; do not report done:true until the window/tab is actually gone."
+                    ));
+                    if max_turns > 0
+                        && turn >= turn_budget
+                        && turn_budget < max_turns + max_turn_budget_extensions
+                    {
+                        turn_budget += 1;
+                    }
+                    turn += 1;
+                    continue;
+                }
+                if config.guide_mode
+                    && overlay_guard.clear_on_drop
+                    && let Some(ui) = overlay
+                {
+                    ui.show(OverlayCue {
+                        title: "Guide Complete".to_string(),
+                        message: summary.clone(),
+                        hint: None,
+                        intent: OverlayIntent::Completed,
+                        step_progress: None,
+                        targets: Vec::new(),
+                        arrows: Vec::new(),
+                        animate_typing: false,
+                    });
+                    emit(AgentEvent::OverlayUpdated { active: true });
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {}
+                        () = tokio::time::sleep(Duration::from_millis(120)) => {}
+                    }
+                }
+                return AgentLoopReport {
+                    task_id,
+                    final_state: TaskState::Completed,
+                    summary,
+                    turns_executed: turn,
+                    steps: all_steps,
+                    audit: all_audit,
+                    error: None,
+                };
+            }
+
+            if config.guide_mode {
+                apply_annotate_steps_to_overlay(
+                    &turn_plan.steps,
+                    overlay,
+                    &mut overlay_guard.clear_on_drop,
+                    &emit,
+                );
+                let mut annotate_visual = false;
+                for s in &turn_plan.steps {
+                    if matches!(s.action, ActionKind::AnnotateScreen { .. }) {
+                        all_steps.push(s.clone());
+                        if plan_has_visual_annotation(std::slice::from_ref(s)) {
+                            annotate_visual = true;
+                        }
+                    }
+                }
+                if annotate_visual {
+                    visual_verification_required = true;
+                    visual_verification_confirmed = false;
+                    if plan_has_overlay_annotation(&turn_plan.steps) {
+                        overlay_verification_pending = true;
+                    }
+                }
+                let guided_steps: Vec<&ActionStep> = turn_plan
+                    .steps
+                    .iter()
+                    .filter(|s| {
+                        !matches!(
+                            s.action,
+                            ActionKind::Wait { .. }
+                                | ActionKind::Observe { .. }
+                                | ActionKind::AnnotateScreen { .. }
+                        )
+                    })
+                    .collect();
+                if guided_steps.is_empty() {
+                    emit(AgentEvent::TurnExecuted {
+                        turn,
+                        final_state: TaskState::Completed,
+                        audit: Vec::new(),
+                        error: None,
+                    });
+                    if turn_plan.done {
+                        if visual_verification_required && !visual_verification_confirmed {
+                            request_final_visual_verification!();
+                        }
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Completed,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: None,
+                        };
+                    }
+                    turn += 1;
+                    continue;
+                }
+                let total_guided = u32::try_from(guided_steps.len().max(1)).unwrap_or(u32::MAX);
+                let mut requested_replan = false;
+
+                for (idx, step) in guided_steps.into_iter().enumerate() {
+                    if let Err(RuntimeError::Cancelled) = control.wait_if_paused_or_steered().await
+                    {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Cancelled,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some("task cancelled".to_string()),
+                        };
+                    }
+                    let step_num = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+                    let target_rect = resolve_guide_target_rect(
+                        &step.action,
+                        &snapshot.observation,
+                        &ctx,
+                        config.cdp_port,
+                        cancel,
+                    )
+                    .await;
+                    let targets = target_rect
+                        .map(|rect| {
+                            vec![OverlayTarget {
+                                rect,
+                                shape: choose_highlight_shape(rect),
+                                intent: OverlayIntent::GuideInstruction,
+                                step_number: Some(step_num),
+                                label: None,
+                            }]
+                        })
+                        .unwrap_or_default();
+
+                    let step_message = guide_step_message(&summary, step);
+                    if let Some(ui) = overlay {
+                        ui.show(OverlayCue {
+                            title: format!("Step {step_num} of {total_guided}"),
+                            message: step_message.clone(),
+                            hint: Some(
+                                "Click highlight or press Next / Enter | Esc x2 abort".to_string(),
+                            ),
+                            intent: OverlayIntent::GuideInstruction,
+                            step_progress: Some((step_num, total_guided)),
+                            targets,
+                            arrows: Vec::new(),
+                            animate_typing: true,
+                        });
+                        emit(AgentEvent::OverlayUpdated { active: true });
+                    }
+
+                    if config.stdin_prompts {
+                        let prompt = format!(
+                            "Guide step {step_num}/{total_guided}: {step_message}\nPress Enter to continue (or type 'stop' to cancel): "
+                        );
+                        let stdin_res = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Cancelled,
+                                    summary,
+                                    turns_executed: turn,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some("task cancelled".to_string()),
+                                };
+                            }
+                            res = tokio::task::spawn_blocking(move || read_stdin_answer(&prompt)) => {
+                                res.unwrap_or_else(|e| Err(format!("stdin prompt task failed: {e}")))
+                            }
+                        };
+                        match stdin_res {
+                            Ok(answer) => {
+                                if cancel.is_cancelled()
+                                    || matches!(
+                                        answer.trim().to_ascii_lowercase().as_str(),
+                                        "stop" | "cancel" | "abort" | "quit"
+                                    )
+                                {
+                                    control.cancel();
+                                    return AgentLoopReport {
+                                        task_id,
+                                        final_state: TaskState::Cancelled,
+                                        summary,
+                                        turns_executed: turn,
+                                        steps: all_steps,
+                                        audit: all_audit,
+                                        error: Some("task cancelled".to_string()),
+                                    };
+                                }
+                                turn_notes.push(format!(
+                                    "guide step {step_num} acknowledged: {}",
+                                    step.action.target_summary()
+                                ));
+                            }
+                            Err(err) => {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Failed,
+                                    summary,
+                                    turns_executed: turn,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some(format!("guide step {step_num}: {err}")),
+                                };
+                            }
+                        }
+                        if let Some(ui) = overlay {
+                            ui.clear();
+                            overlay_guard.clear_on_drop = true;
+                            emit(AgentEvent::OverlayUpdated { active: false });
+                        }
+                        all_steps.push(step.clone());
+                        continue;
+                    }
+                    if !config.interactive_steering {
+                        turn_notes.push(format!(
+                            "guide step {step_num} displayed: {}",
+                            step.action.target_summary()
+                        ));
+                        if let Some(ui) = overlay {
+                            ui.clear();
+                            overlay_guard.clear_on_drop = true;
+                            emit(AgentEvent::OverlayUpdated { active: false });
+                        }
+                        all_steps.push(step.clone());
+                        continue;
+                    }
+
+                    let mut was_mouse_down = false;
+                    let mut verify_tick = 0u8;
+                    loop {
+                        if let Err(RuntimeError::Cancelled) =
+                            control.wait_if_paused_or_steered().await
+                        {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary,
+                                turns_executed: turn,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some("task cancelled".to_string()),
+                            };
+                        }
+                        if control.has_pending_steering() {
+                            let notes = control.drain_steering();
+                            let mut advanced = false;
+                            let mut replan_notes = Vec::new();
+                            for note in notes {
+                                let trimmed = note.trim();
+                                if trimmed.is_empty() {
+                                    continue;
+                                }
+                                if !advanced
+                                    && replan_notes.is_empty()
+                                    && is_guide_advance_command(trimmed)
+                                {
+                                    advanced = true;
+                                    turn_notes.push(format!(
+                                        "guide step {step_num} acknowledged ({trimmed}): {}",
+                                        step.action.target_summary()
+                                    ));
+                                    emit(AgentEvent::Steered {
+                                        note: format!("guide step {step_num}: {trimmed}"),
+                                    });
+                                } else {
+                                    replan_notes.push(trimmed.to_string());
+                                }
+                            }
+                            if !replan_notes.is_empty() {
+                                for note in replan_notes {
+                                    turn_notes.push(format!("user_steering: {note}"));
+                                    emit(AgentEvent::Steered { note });
+                                }
+                                requested_replan = true;
+                            }
+                            if advanced || requested_replan {
+                                break;
+                            }
+                        }
+                        if let Some(rect) = target_rect
+                            && poll_left_click_inside_rect(rect, &mut was_mouse_down)
+                        {
+                            turn_notes.push(format!(
+                                "user clicked highlighted target for step {step_num}: {}",
+                                step.action.target_summary()
+                            ));
+                            break;
+                        }
+                        if !matches!(step.verification, VerificationSpec::None) {
+                            verify_tick = verify_tick.wrapping_add(1);
+                            if verify_tick % 8 == 0 {
+                                match run_with_cancel_deadline(
+                                    cancel,
+                                    Duration::from_millis(250),
+                                    executor.verify(&step.verification, Duration::from_millis(250)),
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        turn_notes.push(format!(
+                                            "guide step {step_num} verified: {}",
+                                            step.action.target_summary()
+                                        ));
+                                        break;
+                                    }
+                                    Err(err) if err.failure_class() == FailureClass::Cancelled => {
+                                        return AgentLoopReport {
+                                            task_id,
+                                            final_state: TaskState::Cancelled,
+                                            summary,
+                                            turns_executed: turn,
+                                            steps: all_steps,
+                                            audit: all_audit,
+                                            error: Some("task cancelled".to_string()),
+                                        };
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Cancelled,
+                                    summary,
+                                    turns_executed: turn,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some("task cancelled".to_string()),
+                                };
+                            }
+                            () = tokio::time::sleep(Duration::from_millis(30)) => {}
+                        }
+                    }
+
+                    if let Some(ui) = overlay {
+                        ui.clear();
+                        overlay_guard.clear_on_drop = true;
+                        emit(AgentEvent::OverlayUpdated { active: false });
+                    }
+                    all_steps.push(step.clone());
+                    if requested_replan {
+                        break;
+                    }
+                }
+
+                emit(AgentEvent::TurnExecuted {
+                    turn,
+                    final_state: TaskState::Completed,
+                    audit: Vec::new(),
+                    error: None,
+                });
+                if turn_plan.done && !requested_replan {
+                    if visual_verification_required && !visual_verification_confirmed {
+                        request_final_visual_verification!();
+                    }
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Completed,
+                        summary,
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: None,
+                    };
+                }
+                if requested_replan
+                    && max_turns > 0
+                    && turn_budget < max_turns + max_turn_budget_extensions
+                {
+                    turn_budget += 1;
+                }
+                turn += 1;
+                continue;
+            }
+
+            let had_browser_step = turn_plan.steps.iter().any(|s| {
+                matches!(
+                    s.action,
+                    ActionKind::BrowserNavigate { .. }
+                        | ActionKind::BrowserExtract { .. }
+                        | ActionKind::BrowserClick { .. }
+                        | ActionKind::BrowserType { .. }
+                )
+            });
+            let had_explicit_capture = turn_plan
+                .steps
+                .iter()
+                .any(|s| matches!(s.action, ActionKind::Observe { capture: true, .. }));
+            if final_pre
+                .forbidden_tools
+                .iter()
+                .any(|t| t == "launch_browser")
+                && tool_guard_rejections < 2
+                && turn_plan.steps.iter().any(|s| {
+                    if let ActionKind::LaunchApp { executable, .. } = &s.action {
+                        let name = std::path::Path::new(executable)
+                            .file_name()
+                            .and_then(|st| st.to_str())
+                            .unwrap_or(executable);
+                        crate::system::is_browser_hint(name)
+                    } else {
+                        false
+                    }
+                })
+            {
+                tool_guard_rejections += 1;
+                let app_hint = final_pre
+                    .resolved_app
+                    .as_ref()
+                    .map(|a| a.name.as_str())
+                    .or_else(|| final_pre.app_intent.as_ref().map(|a| a.app_query.as_str()))
+                    .unwrap_or("the local application");
+                turn_notes.push(format!(
+                    "turn {turn} rejected BEFORE execution: forbidden_tools includes `launch_browser` for local app prompt; pass the plain local app name (`{app_hint}`) to `launch_app` with `args: []` instead of launching a web browser"
+                ));
+                if max_turns > 0
+                    && turn >= turn_budget
+                    && turn_budget < max_turns + max_turn_budget_extensions
+                {
+                    turn_budget += 1;
+                }
+                turn += 1;
+                continue;
+            }
+            if plan_has_canvas_draw(&turn_plan.steps) {
+                if snapshot.observation.target_window.is_some()
+                    && snapshot.browser.is_none()
+                    && plan_mixes_modal_shortcut_with_draw(&turn_plan.steps)
+                    && tool_guard_rejections < 3
+                {
+                    tool_guard_rejections += 1;
+                    turn_notes.push(format!(
+                        "turn {turn} rejected BEFORE execution: do not combine a document shortcut (`Ctrl+N`/`Ctrl+O`/`Ctrl+W`) and `draw_canvas` in the same turn; emit the shortcut + Wait(500ms) with done=false first so any save/confirmation dialog can be observed and dismissed."
+                    ));
+                    next_turn_needs_vision = observer.vision_enabled();
+                    if max_turns > 0
+                        && turn >= turn_budget
+                        && turn_budget < max_turns + max_turn_budget_extensions
+                    {
+                        turn_budget += 1;
+                    }
+                    turn += 1;
+                    continue;
+                }
+                sanitize_draw_canvas_step_rects(&mut turn_plan.steps, detected_canvas_roi);
+            }
+            auto_attach_close_verifications(
+                &mut turn_plan.steps,
+                snapshot
+                    .observation
+                    .target_window
+                    .as_ref()
+                    .or(snapshot.observation.active_window.as_ref()),
+                &snapshot.observation.windows,
+                snapshot.browser.as_ref(),
+            );
+            if let Err(reason) = guard_close_plan(
+                &turn_plan.steps,
+                &snapshot.observation,
+                snapshot.browser.as_ref(),
+                instruction,
+                &close_guard,
+            ) {
+                tool_guard_rejections += 1;
+                if tool_guard_rejections > 3 {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary,
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(reason),
+                    };
+                }
+                turn_notes.push(format!("turn {turn} rejected BEFORE execution: {reason}"));
+                next_turn_needs_vision = observer.vision_enabled();
+                if max_turns > 0
+                    && turn >= turn_budget
+                    && turn_budget < max_turns + max_turn_budget_extensions
+                {
+                    turn_budget += 1;
+                }
+                turn += 1;
+                continue;
+            }
+            let step_summaries: Vec<String> = turn_plan
+                .steps
+                .iter()
+                .map(|s| s.action.target_summary())
+                .collect();
+            let pending_pre_draw = if plan_has_canvas_draw(&turn_plan.steps)
+                && let Some((raw_f, raw_orig)) = raw_snapshot_for_diff.as_ref()
+            {
+                let step_roi =
+                    extract_canvas_roi_from_steps(&turn_plan.steps).or(detected_canvas_roi);
+                let compiled_strokes = collect_compiled_strokes_from_steps(&turn_plan.steps);
+                Some(PreDrawSnapshot {
+                    frame: Arc::clone(raw_f),
+                    origin: *raw_orig,
+                    roi: step_roi,
+                    compiled_strokes,
+                })
+            } else {
+                None
+            };
+            let report = self
+                .execute_plan_with_control(
+                    task_id,
+                    turn_plan.steps.clone(),
+                    executor,
+                    approver,
+                    control,
+                )
+                .await;
+
+            all_steps.extend(turn_plan.steps);
+            let denied = report
+                .audit
+                .iter()
+                .any(|entry| entry.authorization_result == "denied");
+            emit(AgentEvent::TurnExecuted {
+                turn,
+                final_state: report.final_state,
+                audit: report.audit.clone(),
+                error: report.error.clone(),
+            });
+            let turn_audit_start = all_audit.len();
+            all_audit.extend(report.audit);
+
+            match report.final_state {
+                TaskState::Cancelled => {
+                    overlay_guard.clear_on_drop = true;
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Cancelled,
+                        summary,
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: report.error,
+                    };
+                }
+                TaskState::Completed => {
+                    consecutive_failed_turns = 0;
+                    if pending_pre_draw.is_some() {
+                        pre_draw_frame = pending_pre_draw;
+                    }
+                    let executed_slice_start = all_steps.len().saturating_sub(step_summaries.len());
+                    let executed_slice = &all_steps[executed_slice_start..];
+                    if executed_slice.len() == 1
+                        && let (Some(Some(mem)), Some(proc_name), Some((raw_f, raw_orig))) = (
+                            icon_memory.as_ref(),
+                            active_proc_name.as_deref(),
+                            raw_snapshot_for_diff.as_ref(),
+                        )
+                    {
+                        let step = &executed_slice[0];
+                        if let ActionKind::Click {
+                            target: ActionTarget::ScreenPoint(pt),
+                            button: MouseButtonKind::Left,
+                        }
+                        | ActionKind::DoubleClick {
+                            target: ActionTarget::ScreenPoint(pt),
+                        } = &step.action
+                            && let Some(mark) = ctx
+                                .som_marks
+                                .iter()
+                                .find(|m| m.source == "icon" && m.rect.contains(pt.x, pt.y))
+                            && let Some(phrase) = final_pre.target_phrases.first()
+                            && let Some(dhash) = compute_icon_dhash(raw_f, *raw_orig, mark.rect)
+                        {
+                            let _ = mem.remember_icon_label(proc_name, dhash, phrase);
+                        }
+                    }
+                    if executed_slice.iter().any(|s| {
+                        matches!(
+                            s.action,
+                            ActionKind::LaunchApp { .. }
+                                | ActionKind::RunProcess { .. }
+                                | ActionKind::PressKey { .. }
+                                | ActionKind::FocusWindow { .. }
+                        )
+                    }) {
+                        cached_taskbar_items = None;
+                    }
+                    let executed_visual = plan_has_visual_annotation(executed_slice);
+                    if executed_visual {
+                        visual_verification_required = true;
+                        visual_verification_confirmed = false;
+                        if plan_has_overlay_annotation(executed_slice) {
+                            overlay_verification_pending = true;
+                        }
+                    }
+                    apply_annotate_steps_to_overlay(
+                        executed_slice,
+                        overlay,
+                        &mut overlay_guard.clear_on_drop,
+                        &emit,
+                    );
+                    if plan_has_overlay_annotation(executed_slice) {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {}
+                            () = tokio::time::sleep(Duration::from_millis(150)) => {}
+                        }
+                    }
+                    let output_preview = summarize_outputs_for_planner(&report.outputs);
+                    let note = if output_preview.is_empty() {
+                        format!(
+                            "turn {turn} ok ({}): {}",
+                            step_summaries.join(", "),
+                            summary
+                        )
+                    } else {
+                        format!(
+                            "turn {turn} ok ({}): {} | results: {output_preview}",
+                            step_summaries.join(", "),
+                            summary
+                        )
+                    };
+                    turn_notes.push(note);
+                    if had_browser_step {
+                        prefer_dom_over_vision = true;
+                    }
+                    if had_explicit_capture {
+                        next_turn_needs_vision = true;
+                    }
+                    let close_request = instruction_has_close_intent(instruction);
+                    let close_state =
+                        close_state_signature(&snapshot.observation, snapshot.browser.as_ref());
+                    close_guard.record_executed(
+                        executed_slice,
+                        &all_audit[turn_audit_start..],
+                        &snapshot.observation,
+                        instruction,
+                        close_state,
+                    );
+                    if control.has_pending_steering() || control.is_paused() {
+                        if max_turns > 0 && turn_budget < max_turns + max_turn_budget_extensions {
+                            turn_budget += 1;
+                        }
+                        turn += 1;
+                        continue;
+                    }
+                    let turn_had_steps = !executed_slice.is_empty();
+                    let unverified_close = executed_slice
+                        .iter()
+                        .find(|step| step_is_unverified_close_action(step, close_request))
+                        .map(|step| step.action.target_summary());
+                    if turn_plan.done
+                        && !turn_plan.blocked
+                        && !turn_had_steps
+                        && pending_close_state == Some(close_state)
+                    {
+                        close_confirmation_requests += 1;
+                        if close_confirmation_requests > MAX_CLOSE_CONFIRMATION_REQUESTS {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Failed,
+                                summary,
+                                turns_executed: turn,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(format!(
+                                    "closing action could not be confirmed after {close_confirmation_requests} re-observations (desktop/browser state unchanged)"
+                                )),
+                            };
+                        }
+                        turn_notes.push(format!(
+                            "turn {turn} needs confirmation: no desktop/browser change was observed after the previous close action, so the target window/tab still appears open. Focus the intended target and retry the close; if it is already closed, return steps:[] and done:true (NEVER close a different window or tab)."
+                        ));
+                        if max_turns > 0
+                            && turn >= turn_budget
+                            && turn_budget < max_turns + max_turn_budget_extensions
+                        {
+                            turn_budget += 1;
+                        }
+                        turn += 1;
+                        continue;
+                    }
+                    if turn_plan.done
+                        && !turn_plan.blocked
+                        && let Some(close_summary) = unverified_close
+                    {
+                        close_confirmation_requests += 1;
+                        if close_confirmation_requests > MAX_CLOSE_CONFIRMATION_REQUESTS {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Failed,
+                                summary,
+                                turns_executed: turn,
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(format!(
+                                    "closing action `{close_summary}` could not be confirmed after {close_confirmation_requests} re-observations"
+                                )),
+                            };
+                        }
+                        pending_close_state = Some(close_state);
+                        turn_notes.push(format!(
+                            "turn {turn} needs confirmation: closing step `{close_summary}` ran without declarative verification; re-observe the updated desktop/browser context and confirm the target window/tab is actually closed before setting done:true. If it is already closed, return steps:[] and done:true (NEVER close a different window or tab)."
+                        ));
+                        if max_turns > 0
+                            && turn >= turn_budget
+                            && turn_budget < max_turns + max_turn_budget_extensions
+                        {
+                            turn_budget += 1;
+                        }
+                        turn += 1;
+                        continue;
+                    }
+                    if turn_plan.done {
+                        if visual_verification_required && !visual_verification_confirmed {
+                            request_final_visual_verification!();
+                        }
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Completed,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: None,
+                        };
+                    }
+                }
+                TaskState::Failed => {
+                    let executed_slice_start = all_steps.len().saturating_sub(step_summaries.len());
+                    let executed_slice = &all_steps[executed_slice_start..];
+                    let close_state =
+                        close_state_signature(&snapshot.observation, snapshot.browser.as_ref());
+                    close_guard.record_executed(
+                        executed_slice,
+                        &all_audit[turn_audit_start..],
+                        &snapshot.observation,
+                        instruction,
+                        close_state,
+                    );
+                    let verified_steps: Vec<ActionStep> = executed_slice
+                        .iter()
+                        .filter(|step| {
+                            all_audit[turn_audit_start..]
+                                .iter()
+                                .any(|entry| entry.action_id == step.id && entry.verified)
+                        })
+                        .cloned()
+                        .collect();
+                    if !verified_steps.is_empty() {
+                        if pending_pre_draw.is_some() && plan_has_canvas_draw(&verified_steps) {
+                            pre_draw_frame = pending_pre_draw;
+                        }
+                        if plan_has_visual_annotation(&verified_steps) {
+                            visual_verification_required = true;
+                            visual_verification_confirmed = false;
+                            if plan_has_overlay_annotation(&verified_steps) {
+                                overlay_verification_pending = true;
+                            }
+                        }
+                        apply_annotate_steps_to_overlay(
+                            &verified_steps,
+                            overlay,
+                            &mut overlay_guard.clear_on_drop,
+                            &emit,
+                        );
+                        if plan_has_overlay_annotation(&verified_steps) {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {}
+                                () = tokio::time::sleep(Duration::from_millis(150)) => {}
+                            }
+                        }
+                    }
+                    let err_msg = report
+                        .error
+                        .unwrap_or_else(|| "turn execution failed".to_string());
+                    if denied || turn >= turn_budget {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Failed,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(err_msg),
+                        };
+                    }
+                    consecutive_failed_turns = consecutive_failed_turns.saturating_add(1);
+                    if consecutive_failed_turns >= STUCK_FAILURE_TURNS {
+                        return AgentLoopReport {
+                            task_id,
+                            final_state: TaskState::Failed,
+                            summary,
+                            turns_executed: turn,
+                            steps: all_steps,
+                            audit: all_audit,
+                            error: Some(format!(
+                                "stopped after {consecutive_failed_turns} consecutive failed turns without progress: {err_msg}"
+                            )),
+                        };
+                    }
+                    turn_notes.push(format!(
+                        "turn {turn} failed ({}): {err_msg}; re-observing updated screen",
+                        step_summaries.join(", ")
+                    ));
+                }
+                _ => {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: report.final_state,
+                        summary,
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: report.error,
+                    };
+                }
+            }
+            turn += 1;
+        }
+
+        AgentLoopReport {
+            task_id,
+            final_state: TaskState::Failed,
+            summary,
+            turns_executed: turn.saturating_sub(1),
+            steps: all_steps,
+            audit: all_audit,
+            error: Some(if max_turns == 0 {
+                "task stopped without completion".to_string()
+            } else {
+                format!("task exceeded configured max_turns ({max_turns}) without completing")
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn consume_pending_steering(
+        &self,
+        task_id: TaskId,
+        turn_notes: &mut Vec<String>,
+        executor: &dyn ActionExecutor,
+        approver: Option<&dyn ApprovalHandler>,
+        control: &TaskControl,
+        all_steps: &mut Vec<ActionStep>,
+        all_audit: &mut Vec<AuditEntry>,
+        sink: Option<&dyn AgentEventSink>,
+    ) -> Result<(), String> {
+        let emit = |event: AgentEvent| {
+            if let Some(s) = sink {
+                s.on_event(event);
+            }
+        };
+        for raw in control.drain_steering() {
+            match parse_steering_command(&raw) {
+                SteeringCommand::Abort => {
+                    control.cancel();
+                    return Err("task cancelled by user steering".to_string());
+                }
+                SteeringCommand::Pause => {
+                    control.pause();
+                    emit(AgentEvent::Steered {
+                        note: "paused by user".to_string(),
+                    });
+                }
+                SteeringCommand::Resume => {
+                    control.resume();
+                    emit(AgentEvent::Steered {
+                        note: "resumed by user".to_string(),
+                    });
+                }
+                SteeringCommand::NudgeCursor { dx, dy } => {
+                    if let Ok(pos) = cursor_position() {
+                        let next = ScreenPoint {
+                            x: pos.x.saturating_add(dx),
+                            y: pos.y.saturating_add(dy),
+                        };
+                        let move_step = ActionStep {
+                            id: ActionId(all_steps.len() as u64 + 1),
+                            action: ActionKind::MoveMouse {
+                                target: ActionTarget::ScreenPoint(next),
+                            },
+                            timeout_ms: 2_000,
+                            verification: VerificationSpec::None,
+                        };
+                        let move_report = self
+                            .execute_plan_with_control(
+                                task_id,
+                                vec![move_step.clone()],
+                                executor,
+                                approver,
+                                control,
+                            )
+                            .await;
+                        all_steps.push(move_step);
+                        all_audit.extend(move_report.audit);
+                        match move_report.final_state {
+                            TaskState::Completed => {
+                                let msg = format!(
+                                    "nudged cursor ({dx:+}, {dy:+}) to ({}, {})",
+                                    next.x, next.y
+                                );
+                                turn_notes.push(format!("user_steering: {msg}"));
+                                emit(AgentEvent::Steered { note: msg });
+                            }
+                            TaskState::Cancelled => {
+                                return Err("task cancelled during cursor nudge".to_string());
+                            }
+                            _ => {
+                                let err = move_report
+                                    .error
+                                    .unwrap_or_else(|| "cursor nudge failed".to_string());
+                                let msg = format!("nudge cursor ({dx:+}, {dy:+}) failed: {err}");
+                                turn_notes.push(format!("user_steering: {msg}"));
+                                emit(AgentEvent::Steered { note: msg });
+                            }
+                        }
+                    }
+                }
+                SteeringCommand::ClickHere => {
+                    if let Ok(pos) = cursor_position() {
+                        let click_step = ActionStep {
+                            id: ActionId(all_steps.len() as u64 + 1),
+                            action: ActionKind::Click {
+                                target: ActionTarget::ScreenPoint(pos),
+                                button: MouseButtonKind::Left,
+                            },
+                            timeout_ms: 2_000,
+                            verification: VerificationSpec::None,
+                        };
+                        let click_report = self
+                            .execute_plan_with_control(
+                                task_id,
+                                vec![click_step.clone()],
+                                executor,
+                                approver,
+                                control,
+                            )
+                            .await;
+                        all_steps.push(click_step);
+                        all_audit.extend(click_report.audit);
+                        match click_report.final_state {
+                            TaskState::Completed => {
+                                let msg = format!("clicked at ({}, {})", pos.x, pos.y);
+                                turn_notes.push(format!("user_steering: {msg}"));
+                                emit(AgentEvent::Steered { note: msg });
+                            }
+                            TaskState::Cancelled => {
+                                return Err("task cancelled during click-here steering".to_string());
+                            }
+                            _ => {
+                                let err = click_report
+                                    .error
+                                    .unwrap_or_else(|| "click failed".to_string());
+                                let msg = format!("click at ({}, {}) failed: {err}", pos.x, pos.y);
+                                turn_notes.push(format!("user_steering: {msg}"));
+                                emit(AgentEvent::Steered { note: msg });
+                            }
+                        }
+                    }
+                }
+                SteeringCommand::ContextSteer(prompt) => {
+                    if !prompt.is_empty() {
+                        turn_notes.push(format!("user_steering: {prompt}"));
+                        emit(AgentEvent::Steered { note: prompt });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn format_start_app_launch_target(entry: &seadive_windows::StartAppEntry) -> String {
+    if let Some(exe) = resolve_known_folder_executable(&entry.aumid) {
+        return exe.to_string_lossy().into_owned();
+    }
+    format!("shell:AppsFolder\\{}", entry.aumid)
+}
+
+fn extract_drawing_app_query(instruction: &str) -> Option<&str> {
+    let trimmed = instruction
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', ';']);
+    let lower = trimmed.to_ascii_lowercase();
+    let idx = match (lower.rfind(" in "), lower.rfind(" on ")) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let mut candidate = trimmed.get(idx + 4..)?.trim();
+    for sep in [" with ", " using ", " and ", " then ", " to ", " for "] {
+        let cand_l = candidate.to_ascii_lowercase();
+        if let Some(pos) = cand_l.find(sep) {
+            candidate = candidate[..pos].trim();
+        }
+    }
+    for pfx in ["the ", "my ", "a ", "an "] {
+        if let Some(rest) = candidate.to_ascii_lowercase().strip_prefix(pfx) {
+            candidate = candidate[candidate.len() - rest.len()..].trim();
+        }
+    }
+    let cand_l = candidate.to_ascii_lowercase();
+    if candidate.is_empty()
+        || candidate.len() > 40
+        || matches!(
+            cand_l.as_str(),
+            "canvas"
+                | "the canvas"
+                | "screen"
+                | "window"
+                | "page"
+                | "browser"
+                | "background"
+                | "foreground"
+                | "app"
+        )
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+async fn wait_for_launched_app_window(
+    pid: u32,
+    query: &str,
+    existing_ids: &[seadive_core::WindowId],
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Option<seadive_core::WindowId> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let wins = tokio::task::spawn_blocking(|| enumerate_windows().unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        let found = wins
+            .iter()
+            .find(|w| {
+                !existing_ids.contains(&w.id)
+                    && !is_host_terminal_or_desktop(w)
+                    && !w.title.trim().is_empty()
+                    && w.pid == pid
+            })
+            .or_else(|| {
+                let matched = resolve_open_window_for_query(&wins, query)?;
+                (!existing_ids.contains(&matched.id)).then_some(matched)
+            });
+        if let Some(win) = found {
+            let id = win.id;
+            if !win.is_foreground {
+                let _ = tokio::task::spawn_blocking(move || focus_window(id)).await;
+            }
+            return Some(id);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return None,
+            () = tokio::time::sleep(Duration::from_millis(25).min(remaining)) => {}
+        }
+    }
+}

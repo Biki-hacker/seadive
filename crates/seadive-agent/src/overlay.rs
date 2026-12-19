@@ -1,0 +1,546 @@
+use std::time::Duration;
+
+use crate::error::AgentError;
+use seadive_browser::locate_active_browser_element_screen_rect;
+use seadive_core::{
+    ActionKind, ActionStep, ActionTarget, AnnotationColor, AnnotationShape, MouseButtonKind, Rect,
+    ScreenAnnotation, TaskState,
+};
+use seadive_intelligence::CompactContext;
+use seadive_perception::DesktopObservation;
+use seadive_runtime::CancelToken;
+use seadive_safety::AuditEntry;
+use seadive_windows::{
+    HighlightShape, OverlayArrow, OverlayCue, OverlayHandle, OverlayIntent, OverlayTarget,
+    enable_per_monitor_v2_dpi,
+};
+
+/// Progress event emitted during [`Orchestrator::execute_interactive_task_with_sink`].
+#[derive(Debug, Clone)]
+pub enum AgentEvent {
+    Observing {
+        turn: usize,
+    },
+    Observed {
+        turn: usize,
+        window_title: Option<String>,
+        browser_url: Option<String>,
+        has_screenshot: bool,
+    },
+    Planning {
+        turn: usize,
+    },
+    Planned {
+        turn: usize,
+        done: bool,
+        summary: String,
+        display_text: Option<String>,
+        step_count: usize,
+        model_latency_ms: u64,
+    },
+    TurnExecuted {
+        turn: usize,
+        final_state: TaskState,
+        audit: Vec<AuditEntry>,
+        error: Option<String>,
+    },
+    Steered {
+        note: String,
+    },
+    Retrying {
+        turn: usize,
+        reason: String,
+    },
+    Question {
+        text: String,
+    },
+    OverlayUpdated {
+        active: bool,
+    },
+}
+
+const fn annotation_intent(color: AnnotationColor) -> OverlayIntent {
+    match color {
+        AnnotationColor::Cyan => OverlayIntent::GuideInstruction,
+        AnnotationColor::Amber => OverlayIntent::UserQuestion,
+        AnnotationColor::Green => OverlayIntent::Completed,
+        AnnotationColor::Red => OverlayIntent::Warning,
+    }
+}
+
+fn build_overlay_cue_from_annotation(
+    title: Option<&str>,
+    message: Option<&str>,
+    annotations: &[ScreenAnnotation],
+) -> OverlayCue {
+    let mut targets = Vec::new();
+    let mut arrows = Vec::new();
+    let mut primary_intent = None;
+
+    for item in annotations {
+        let intent = annotation_intent(item.color);
+        if primary_intent.is_none() {
+            primary_intent = Some(intent);
+        }
+        match item.shape {
+            AnnotationShape::Box => {
+                if let Some(rect) = item.resolved_rect() {
+                    targets.push(OverlayTarget {
+                        rect,
+                        shape: HighlightShape::RoundedBox,
+                        intent,
+                        step_number: item.step,
+                        label: item.label.clone(),
+                    });
+                }
+            }
+            AnnotationShape::Circle => {
+                if let Some(rect) = item.resolved_rect() {
+                    targets.push(OverlayTarget {
+                        rect,
+                        shape: HighlightShape::Circle,
+                        intent,
+                        step_number: item.step,
+                        label: item.label.clone(),
+                    });
+                }
+            }
+            AnnotationShape::Text => {
+                if let Some(rect) = item.resolved_rect() {
+                    targets.push(OverlayTarget {
+                        rect,
+                        shape: HighlightShape::Text,
+                        intent,
+                        step_number: item.step,
+                        label: item.label.clone(),
+                    });
+                }
+            }
+            AnnotationShape::Arrow => {
+                if let (Some(from), Some(to)) = (item.from, item.to) {
+                    arrows.push(OverlayArrow {
+                        from,
+                        to,
+                        intent,
+                        label: item.label.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let title_str = title.unwrap_or("").trim().to_string();
+    let message_str = message.unwrap_or("").trim().to_string();
+    let has_card = !title_str.is_empty() || !message_str.is_empty();
+    OverlayCue {
+        title: title_str,
+        message: message_str.clone(),
+        hint: has_card.then(|| "Overlay active · [F8] / [Esc] in Seadive to clear".to_string()),
+        intent: primary_intent.unwrap_or(OverlayIntent::GuideInstruction),
+        step_progress: None,
+        targets,
+        arrows,
+        animate_typing: !message_str.is_empty(),
+    }
+}
+
+pub(crate) fn apply_annotate_steps_to_overlay(
+    steps: &[ActionStep],
+    overlay: Option<&dyn UiOverlaySink>,
+    clear_on_drop: &mut bool,
+    emit: &dyn Fn(AgentEvent),
+) {
+    for step in steps {
+        if let ActionKind::AnnotateScreen {
+            title,
+            message,
+            annotations,
+            clear,
+        } = &step.action
+        {
+            let has_text = title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || message.as_deref().is_some_and(|m| !m.trim().is_empty());
+            if *clear && annotations.is_empty() && !has_text {
+                if let Some(ui) = overlay {
+                    ui.clear();
+                }
+                *clear_on_drop = true;
+                emit(AgentEvent::OverlayUpdated { active: false });
+            } else {
+                let cue = build_overlay_cue_from_annotation(
+                    title.as_deref(),
+                    message.as_deref(),
+                    annotations,
+                );
+                if let Some(ui) = overlay {
+                    ui.show(cue);
+                    *clear_on_drop = false;
+                    emit(AgentEvent::OverlayUpdated { active: true });
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn is_valid_rect(r: Rect) -> bool {
+    r.right > r.left && r.bottom > r.top
+}
+
+fn point_to_target_rect(x: i32, y: i32) -> Rect {
+    Rect {
+        left: x.saturating_sub(22),
+        top: y.saturating_sub(22),
+        right: x.saturating_add(22),
+        bottom: y.saturating_add(22),
+    }
+}
+
+fn find_window_rect(observation: &DesktopObservation, id: seadive_core::WindowId) -> Option<Rect> {
+    observation
+        .target_window
+        .iter()
+        .chain(observation.active_window.iter())
+        .chain(observation.windows.iter())
+        .find(|w| w.id == id && !w.is_minimized && is_valid_rect(w.rect))
+        .map(|w| w.rect)
+}
+
+fn resolve_uia_rect(
+    observation: &DesktopObservation,
+    ctx: &CompactContext,
+    ui_ref: &seadive_core::UiTargetRef,
+) -> Option<Rect> {
+    if let Some(node) =
+        observation.tree.iter().find(|n| {
+            (!ui_ref.runtime_id.is_empty() && n.element.runtime_id == ui_ref.runtime_id)
+                || ui_ref
+                    .fallback_query
+                    .automation_id
+                    .as_deref()
+                    .is_some_and(|aid| !aid.is_empty() && n.element.automation_id == aid)
+                || ui_ref.fallback_query.name.as_deref().is_some_and(|name| {
+                    !name.is_empty() && n.element.name.eq_ignore_ascii_case(name)
+                })
+        })
+        && is_valid_rect(node.element.bounding_rect)
+    {
+        return Some(node.element.bounding_rect);
+    }
+
+    if let Some(el) = ctx.elements.iter().find(|el| {
+        ui_ref
+            .fallback_query
+            .automation_id
+            .as_deref()
+            .is_some_and(|aid| !aid.is_empty() && el.automation_id == aid)
+            || ui_ref
+                .fallback_query
+                .name
+                .as_deref()
+                .is_some_and(|name| !name.is_empty() && el.name.eq_ignore_ascii_case(name))
+    }) && is_valid_rect(el.rect)
+    {
+        return Some(el.rect);
+    }
+
+    let wanted = ui_ref
+        .fallback_query
+        .name
+        .as_deref()
+        .or(ui_ref.fallback_query.automation_id.as_deref())?
+        .trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let wanted_lower = wanted.to_ascii_lowercase();
+    ctx.som_marks
+        .iter()
+        .find(|m| m.label.to_ascii_lowercase().contains(&wanted_lower) && is_valid_rect(m.rect))
+        .map(|m| m.rect)
+}
+
+pub(crate) async fn resolve_guide_target_rect(
+    action: &ActionKind,
+    observation: &DesktopObservation,
+    ctx: &CompactContext,
+    cdp_port: Option<u16>,
+    cancel: &CancelToken,
+) -> Option<Rect> {
+    match action {
+        ActionKind::MoveMouse { target }
+        | ActionKind::Click { target, .. }
+        | ActionKind::DoubleClick { target }
+        | ActionKind::Scroll {
+            target: Some(target),
+            ..
+        }
+        | ActionKind::MouseHold {
+            target: Some(target),
+            ..
+        }
+        | ActionKind::TypeText {
+            target: Some(target),
+            ..
+        } => match target {
+            ActionTarget::ScreenPoint(pt) => Some(point_to_target_rect(pt.x, pt.y)),
+            ActionTarget::WindowPoint(pt) => find_window_rect(observation, pt.window).map(|w| {
+                point_to_target_rect(w.left.saturating_add(pt.x), w.top.saturating_add(pt.y))
+            }),
+            ActionTarget::WindowHandle(id) => find_window_rect(observation, *id),
+            ActionTarget::UiaElement(ui_ref) => resolve_uia_rect(observation, ctx, ui_ref),
+            ActionTarget::BrowserDom { selector, .. } => {
+                if let Some(port) = cdp_port
+                    && port > 0
+                {
+                    locate_active_browser_element_screen_rect(
+                        port,
+                        selector,
+                        Duration::from_millis(900),
+                        cancel,
+                    )
+                    .await
+                    .ok()
+                    .filter(|r| is_valid_rect(*r))
+                } else {
+                    None
+                }
+            }
+        },
+        ActionKind::InvokeControl { target }
+        | ActionKind::SetControlValue { target, .. }
+        | ActionKind::SelectControlItem { target } => resolve_uia_rect(observation, ctx, target),
+        ActionKind::Drag { points, .. } if !points.is_empty() => {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for pt in points {
+                min_x = min_x.min(pt.x);
+                min_y = min_y.min(pt.y);
+                max_x = max_x.max(pt.x);
+                max_y = max_y.max(pt.y);
+            }
+            Some(Rect {
+                left: min_x.saturating_sub(8),
+                top: min_y.saturating_sub(8),
+                right: max_x.saturating_add(8),
+                bottom: max_y.saturating_add(8),
+            })
+        }
+        ActionKind::DrawCanvas { canvas_rect, .. } if is_valid_rect(*canvas_rect) => {
+            Some(*canvas_rect)
+        }
+        ActionKind::FocusWindow { window } => find_window_rect(observation, *window),
+        ActionKind::BrowserClick {
+            endpoint_port,
+            selector,
+            ..
+        }
+        | ActionKind::BrowserType {
+            endpoint_port,
+            selector,
+            ..
+        } => {
+            if let Ok(rect) = locate_active_browser_element_screen_rect(
+                *endpoint_port,
+                selector,
+                Duration::from_millis(900),
+                cancel,
+            )
+            .await
+                && is_valid_rect(rect)
+            {
+                return Some(rect);
+            }
+            let sel_lower = selector.to_ascii_lowercase();
+            ctx.som_marks
+                .iter()
+                .find(|m| {
+                    m.label.to_ascii_lowercase().contains(&sel_lower) && is_valid_rect(m.rect)
+                })
+                .map(|m| m.rect)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_guide_advance_command(input: &str) -> bool {
+    matches!(
+        input.trim().to_ascii_lowercase().as_str(),
+        "next"
+            | "done"
+            | "continue"
+            | "skip"
+            | "ok"
+            | "okay"
+            | "got it"
+            | "advance"
+            | "yes"
+            | "step done"
+    )
+}
+
+pub(crate) fn guide_step_message(plan_summary: &str, step: &ActionStep) -> String {
+    let truncate = |s: &str, max: usize| -> String {
+        if s.chars().count() <= max {
+            s.to_string()
+        } else {
+            let cut: String = s.chars().take(max.saturating_sub(3)).collect();
+            format!("{cut}...")
+        }
+    };
+    let text = match &step.action {
+        ActionKind::MoveMouse { target } => {
+            format!("Move pointer to ({}) — {plan_summary}", target.summary())
+        }
+        ActionKind::Click { button, target } => {
+            let verb = match button {
+                MouseButtonKind::Right => "Right-click",
+                MouseButtonKind::Middle => "Middle-click",
+                MouseButtonKind::Left => "Click",
+            };
+            format!(
+                "{verb} highlighted target ({}) — {plan_summary}",
+                target.summary()
+            )
+        }
+        ActionKind::DoubleClick { target } => {
+            format!(
+                "Double-click highlighted target ({}) — {plan_summary}",
+                target.summary()
+            )
+        }
+        ActionKind::Drag { points, .. } => match (points.first(), points.last()) {
+            (Some(a), Some(b)) => format!(
+                "Drag across highlighted area ({},{}) -> ({},{}) — {plan_summary}",
+                a.x, a.y, b.x, b.y
+            ),
+            _ => format!("Drag along path — {plan_summary}"),
+        },
+        ActionKind::Scroll {
+            delta_x, delta_y, ..
+        } => format!("Scroll (dx={delta_x}, dy={delta_y}) — {plan_summary}"),
+        ActionKind::MouseHold { button, down, .. } => {
+            let verb = if *down { "Hold" } else { "Release" };
+            format!("{verb} {button:?} mouse button — {plan_summary}")
+        }
+        ActionKind::TypeText { text, .. } => {
+            let safe = seadive_safety::redact_secrets(text);
+            format!("Type \"{}\" — {plan_summary}", truncate(&safe, 48))
+        }
+        ActionKind::PressKey { keys } => {
+            format!("Press {} — {plan_summary}", keys.join(" + "))
+        }
+        ActionKind::KeyHold { keys, down } => {
+            let verb = if *down { "Hold" } else { "Release" };
+            format!("{verb} {} — {plan_summary}", keys.join(" + "))
+        }
+        ActionKind::BrowserClick { selector, .. } => {
+            format!(
+                "Click browser element `{}` — {plan_summary}",
+                truncate(selector, 48)
+            )
+        }
+        ActionKind::BrowserType { selector, text, .. } => {
+            let safe = seadive_safety::redact_secrets(text);
+            format!(
+                "Type \"{}\" into `{}` — {plan_summary}",
+                truncate(&safe, 40),
+                truncate(selector, 40)
+            )
+        }
+        ActionKind::InvokeControl { target } => {
+            let label = target.fallback_query.name.as_deref().unwrap_or("control");
+            format!("Click \"{label}\" — {plan_summary}")
+        }
+        ActionKind::SetControlValue { target, value } => {
+            let label = target.fallback_query.name.as_deref().unwrap_or("field");
+            let safe = seadive_safety::redact_secrets(value);
+            format!(
+                "Enter \"{}\" in \"{label}\" — {plan_summary}",
+                truncate(&safe, 40)
+            )
+        }
+        _ => format!("{plan_summary} ({})", step.action.target_summary()),
+    };
+    truncate(&text, 260)
+}
+
+/// Real-time receiver for [`AgentEvent`] notifications.
+pub trait AgentEventSink: Send + Sync {
+    fn on_event(&self, event: AgentEvent);
+}
+
+/// Presenter displaying on-screen Guide instructions and clarifying questions (`#![forbid(unsafe_code)]`).
+pub trait UiOverlaySink: Send + Sync {
+    fn show(&self, cue: OverlayCue);
+    fn clear(&self);
+}
+
+/// Live Win32 Direct2D click-through overlay adapter backing [`UiOverlaySink`].
+#[derive(Debug)]
+pub struct WindowsUiOverlaySink {
+    handle: OverlayHandle,
+}
+
+impl WindowsUiOverlaySink {
+    /// Spawns a live click-through overlay window on its own Win32 thread.
+    pub fn spawn() -> Result<Self, AgentError> {
+        enable_per_monitor_v2_dpi();
+        Ok(Self {
+            handle: OverlayHandle::spawn()?,
+        })
+    }
+}
+
+impl UiOverlaySink for WindowsUiOverlaySink {
+    fn show(&self, cue: OverlayCue) {
+        if let Err(err) = self.handle.show(cue) {
+            tracing::warn!("overlay show failed: {err}");
+        }
+    }
+
+    fn clear(&self) {
+        if let Err(err) = self.handle.clear() {
+            tracing::warn!("overlay clear failed: {err}");
+        }
+    }
+}
+
+/// Defers spawning the Direct2D/DirectWrite overlay window thread until the first `show()` cue,
+/// keeping fast app launches and CLI actions free of overlay initialization latency.
+#[derive(Debug, Default)]
+pub struct LazyWindowsUiOverlaySink {
+    inner: std::sync::Mutex<Option<WindowsUiOverlaySink>>,
+}
+
+impl LazyWindowsUiOverlaySink {
+    /// Creates an uninitialized lazy overlay handle (zero threads, zero COM/D2D allocations).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl UiOverlaySink for LazyWindowsUiOverlaySink {
+    fn show(&self, cue: OverlayCue) {
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if guard.is_none() {
+            *guard = WindowsUiOverlaySink::spawn().ok();
+        }
+        if let Some(sink) = guard.as_ref() {
+            sink.show(cue);
+        }
+    }
+
+    fn clear(&self) {
+        let Ok(guard) = self.inner.lock() else {
+            return;
+        };
+        if let Some(sink) = guard.as_ref() {
+            sink.clear();
+        }
+    }
+}

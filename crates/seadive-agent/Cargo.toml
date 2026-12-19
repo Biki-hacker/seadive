@@ -1,0 +1,35 @@
+[package]
+name = "seadive-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+seadive-actuation.workspace = true
+seadive-browser.workspace = true
+seadive-capture.workspace = true
+seadive-core.workspace = true
+seadive-intelligence.workspace = true
+seadive-memory.workspace = true
+seadive-perception.workspace = true
+seadive-runtime.workspace = true
+seadive-safety.workspace = true
+seadive-windows.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+serde_json.workspace = true
+tokio-tungstenite.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }

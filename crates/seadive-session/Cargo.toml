@@ -1,0 +1,25 @@
+[package]
+name = "seadive-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+seadive-agent.workspace = true
+seadive-capture.workspace = true
+seadive-core.workspace = true
+seadive-intelligence.workspace = true
+seadive-memory.workspace = true
+seadive-perception.workspace = true
+seadive-runtime.workspace = true
+seadive-safety.workspace = true
+seadive-windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

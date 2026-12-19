@@ -1,0 +1,476 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use seadive_browser::{
+    BrowserError, CdpSession, PooledBrowserCommand, PooledCommandOutput, discover_targets,
+    execute_pooled_target_command, inspect_active_browser_dom, is_cdp_fallback_eligible,
+    validate_loopback_ws_url,
+};
+use seadive_runtime::CancelToken;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
+
+#[test]
+fn rejects_non_loopback_cdp_endpoints_and_unsafe_urls() {
+    assert!(validate_loopback_ws_url("ws://127.0.0.1:9222/devtools/page/1").is_ok());
+    assert!(validate_loopback_ws_url("ws://localhost:9222/devtools/page/1").is_ok());
+    assert!(matches!(
+        validate_loopback_ws_url("ws://192.168.1.50:9222/devtools/page/1"),
+        Err(BrowserError::UntrustedEndpoint { .. })
+    ));
+    assert!(matches!(
+        validate_loopback_ws_url("wss://example.com/devtools/page/1"),
+        Err(BrowserError::UntrustedEndpoint { .. })
+    ));
+}
+
+#[tokio::test]
+async fn cdp_unavailable_port_is_eligible_for_uia_fallback() {
+    // Bind and immediately close to pick a guaranteed closed local port.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let err = discover_targets(port, Duration::from_secs(3), &CancelToken::new())
+        .await
+        .expect_err("closed port must fail");
+    assert!(matches!(
+        err,
+        BrowserError::CdpUnavailable { .. } | BrowserError::Timeout { .. }
+    ));
+    assert!(is_cdp_fallback_eligible(&err));
+}
+
+#[tokio::test]
+async fn cdp_discovers_targets_navigates_extracts_clicks_and_types_over_websocket() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = http_listener.accept().await {
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let body = serde_json::json!([
+                {
+                    "id": "page-1",
+                    "type": "page",
+                    "title": "Seadive Test Page",
+                    "url": "https://example.com/",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/page-1")
+                }
+            ])
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(txt) = msg else { continue };
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+
+                let result = match method {
+                    "Page.navigate" => serde_json::json!({ "frameId": "f1" }),
+                    "Runtime.evaluate" => {
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        if expr.contains("readyState") {
+                            serde_json::json!({ "result": { "value": "complete" } })
+                        } else if expr.contains("getBoundingClientRect") {
+                            serde_json::json!({ "result": { "value": { "x": 50.0, "y": 25.0 } } })
+                        } else if expr.contains("focus") {
+                            serde_json::json!({ "result": { "value": true } })
+                        } else {
+                            serde_json::json!({ "result": { "value": "Extracted DOM Text" } })
+                        }
+                    }
+                    "Input.dispatchMouseEvent" | "Input.insertText" => serde_json::json!({}),
+                    _ => serde_json::json!({}),
+                };
+
+                let reply = serde_json::json!({ "id": id, "result": result }).to_string();
+                let _ = ws.send(Message::Text(reply.into())).await;
+            }
+        }
+    });
+
+    let cancel = CancelToken::new();
+    let targets = discover_targets(http_port, Duration::from_secs(2), &cancel)
+        .await
+        .expect("discover targets");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].id, "page-1");
+
+    let mut session = CdpSession::connect(
+        &targets[0].web_socket_debugger_url,
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("cdp connect");
+
+    session
+        .navigate("https://example.com/app", Duration::from_secs(2), &cancel)
+        .await
+        .expect("navigate completes");
+    let text = session
+        .extract_text("#heading", Duration::from_secs(2), &cancel)
+        .await
+        .expect("extract text");
+    assert_eq!(text, "Extracted DOM Text");
+
+    session
+        .click_selector("#submit", Duration::from_secs(2), &cancel)
+        .await
+        .expect("click selector");
+    session
+        .type_selector("#search", "seadive query", Duration::from_secs(2), &cancel)
+        .await
+        .expect("type selector");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn navigate_surfaces_cdp_error_text_and_retries_destroyed_execution_context() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Case 1: Page.navigate reports errorText -> must fail instead of pretending success.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = serde_json::json!({
+                    "id": id,
+                    "result": { "frameId": "f1", "errorText": "net::ERR_NAME_NOT_RESOLVED" }
+                })
+                .to_string();
+                let _ = ws.send(Message::Text(reply.into())).await;
+            }
+        }
+    });
+    let mut session = CdpSession::connect(
+        &format!("ws://127.0.0.1:{ws_port}/devtools/page/1"),
+        Duration::from_secs(2),
+        &CancelToken::new(),
+    )
+    .await
+    .unwrap();
+    let err = session
+        .navigate(
+            "https://bad.invalid/",
+            Duration::from_secs(2),
+            &CancelToken::new(),
+        )
+        .await
+        .expect_err("navigation errorText must fail");
+    match err {
+        BrowserError::CdpUnavailable { detail } => {
+            assert!(detail.contains("ERR_NAME_NOT_RESOLVED"), "detail: {detail}");
+        }
+        other => panic!("expected CdpUnavailable, got {other:?}"),
+    }
+    session.close().await;
+
+    // Case 2: Runtime.evaluate hits destroyed execution context during navigation then succeeds.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let eval_calls = Arc::new(AtomicUsize::new(0));
+    let eval_calls_bg = Arc::clone(&eval_calls);
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            while let Some(Ok(msg)) = ws.next().await {
+                let Message::Text(txt) = msg else { continue };
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let frame = if method == "Page.navigate" {
+                    serde_json::json!({ "id": id, "result": { "frameId": "f1" } })
+                } else if method == "Runtime.evaluate" {
+                    let call = eval_calls_bg.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        serde_json::json!({
+                            "id": id,
+                            "error": { "code": -32000, "message": "Execution context was destroyed" }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "id": id,
+                            "result": { "result": { "value": "complete" } }
+                        })
+                    }
+                } else {
+                    serde_json::json!({ "id": id, "result": {} })
+                };
+                let _ = ws.send(Message::Text(frame.to_string().into())).await;
+            }
+        }
+    });
+    let mut session = CdpSession::connect(
+        &format!("ws://127.0.0.1:{ws_port}/devtools/page/1"),
+        Duration::from_secs(2),
+        &CancelToken::new(),
+    )
+    .await
+    .unwrap();
+    session
+        .navigate(
+            "https://example.com/app",
+            Duration::from_secs(2),
+            &CancelToken::new(),
+        )
+        .await
+        .expect("transient context destruction should be retried");
+    assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
+    session.close().await;
+}
+
+#[tokio::test]
+async fn inspect_active_browser_dom_extracts_interactive_elements_and_prefers_http_page() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = http_listener.accept().await {
+            let mut req = [0u8; 4096];
+            let _ = sock.read(&mut req).await;
+            let body = serde_json::json!([
+                {
+                    "id": "ext-1",
+                    "type": "background_page",
+                    "title": "Extension",
+                    "url": "chrome-extension://abc/bg.html",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/ext-1")
+                },
+                {
+                    "id": "tab-ntp",
+                    "type": "page",
+                    "title": "New Tab",
+                    "url": "chrome://newtab/",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/tab-ntp")
+                },
+                {
+                    "id": "tab-gmail",
+                    "type": "page",
+                    "title": "Inbox - Gmail",
+                    "url": "https://mail.google.com/mail/u/0/#inbox",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/tab-gmail")
+                }
+            ])
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = serde_json::json!({
+                    "id": id,
+                    "result": {
+                        "result": {
+                            "value": {
+                                "elements": [
+                                    {
+                                        "selector": "[aria-label=\"Compose\"]",
+                                        "tag": "div",
+                                        "role": "button",
+                                        "label": "Compose",
+                                        "text": "Compose",
+                                        "input_type": "",
+                                        "visible": true
+                                    }
+                                ],
+                                "page_state": "ready=complete | media: video paused t=0.0s | h1: Inbox"
+                            }
+                        }
+                    }
+                })
+                .to_string();
+                let _ = ws.send(Message::Text(reply.into())).await;
+            }
+        }
+    });
+
+    let snap =
+        inspect_active_browser_dom(http_port, 16, Duration::from_secs(2), &CancelToken::new())
+            .await
+            .expect("inspect_active_browser_dom succeeds");
+    assert_eq!(snap.target_id, "tab-gmail");
+    assert_eq!(snap.url, "https://mail.google.com/mail/u/0/#inbox");
+    assert_eq!(snap.elements.len(), 1);
+    assert_eq!(snap.elements[0].selector, "[aria-label=\"Compose\"]");
+    assert_eq!(
+        snap.page_state.as_deref(),
+        Some("ready=complete | media: video paused t=0.0s | h1: Inbox")
+    );
+}
+
+#[tokio::test]
+async fn pooled_cdp_session_reuses_socket_pipelines_click_and_reconnects_after_drop() {
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_hits = Arc::new(AtomicUsize::new(0));
+    let http_hits_srv = Arc::clone(&http_hits);
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            http_hits_srv.fetch_add(1, Ordering::SeqCst);
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let body = serde_json::json!([{
+                "id": "tab-pooled",
+                "type": "page",
+                "title": "Pooled",
+                "url": "https://example.com",
+                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{ws_port}/devtools/page/tab-pooled")
+            }])
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let dispatch_events = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let accept_count_srv = Arc::clone(&accept_count);
+    let dispatch_events_srv = Arc::clone(&dispatch_events);
+
+    tokio::spawn(async move {
+        // Connection #1 handles first extract + pipelined click (locate + 3 mouse events), then closes.
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws = accept_async(stream).await.expect("ws handshake 1");
+            let mut handled = 0usize;
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                if method == "Input.dispatchMouseEvent" {
+                    let ev_type = req["params"]["type"].as_str().unwrap_or("").to_string();
+                    dispatch_events_srv.lock().await.push(ev_type);
+                    let reply = serde_json::json!({ "id": id, "result": {} }).to_string();
+                    let _ = ws.send(Message::Text(reply.into())).await;
+                } else {
+                    let expr = req["params"]["expression"].as_str().unwrap_or("");
+                    let val = if expr.contains("getBoundingClientRect") {
+                        serde_json::json!({ "x": 120.0, "y": 240.0 })
+                    } else {
+                        serde_json::json!("hello-1")
+                    };
+                    let reply = serde_json::json!({
+                        "id": id,
+                        "result": { "result": { "value": val } }
+                    })
+                    .to_string();
+                    let _ = ws.send(Message::Text(reply.into())).await;
+                }
+                handled += 1;
+                if handled == 5 {
+                    let _ = ws.close(None).await;
+                    break;
+                }
+            }
+        }
+
+        // Connection #2 handles transparent reconnect after pooled socket drop.
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let mut ws = accept_async(stream).await.expect("ws handshake 2");
+            if let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let reply = serde_json::json!({
+                    "id": id,
+                    "result": { "result": { "value": "reconnected-ok" } }
+                })
+                .to_string();
+                let _ = ws.send(Message::Text(reply.into())).await;
+            }
+        }
+    });
+
+    let cancel = CancelToken::new();
+    let (_, out1) = execute_pooled_target_command(
+        http_port,
+        Some("tab-pooled"),
+        PooledBrowserCommand::ExtractText { selector: "#a" },
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("first pooled call succeeds");
+    assert_eq!(out1, PooledCommandOutput::Text("hello-1".to_string()));
+    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+    // Second call reuses the same WebSocket connection and pipelines click_selector's 3 mouse events
+    // with ZERO extra `/json/list` HTTP round-trips.
+    execute_pooled_target_command(
+        http_port,
+        Some("tab-pooled"),
+        PooledBrowserCommand::ClickSelector { selector: "#btn" },
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("second pooled click reuses connection");
+    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *dispatch_events.lock().await,
+        vec!["mouseMoved", "mousePressed", "mouseReleased"]
+    );
+
+    // Yield briefly so TCP FIN from server connection #1 settles, then verify auto-reconnect works.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (_, out2) = execute_pooled_target_command(
+        http_port,
+        Some("tab-pooled"),
+        PooledBrowserCommand::ExtractText { selector: "#b" },
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .expect("third call reconnects cleanly after stale socket close");
+    assert_eq!(
+        out2,
+        PooledCommandOutput::Text("reconnected-ok".to_string())
+    );
+    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+}

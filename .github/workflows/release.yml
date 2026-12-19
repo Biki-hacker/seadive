@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Build and publish Windows release
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable MSVC Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Verify tag matches workspace version
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $package = $metadata.packages | Where-Object { $_.name -eq "seadive-cli" } | Select-Object -First 1
+          if (-not $package -or $package.version -ne $version) {
+            throw "Release tag $env:GITHUB_REF_NAME does not match the workspace version."
+          }
+
+      - name: Run formatting, lint, and workspace checks
+        shell: pwsh
+        run: .\scripts\check.ps1
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: .\scripts\test.ps1
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build and package release
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          .\scripts\package.ps1 -Version $version
+
+          $versionedZip = "dist\seadive-v$version-windows-x86_64.zip"
+          $versionedInstaller = "dist\SeadiveSetup-$version-x64.exe"
+          Copy-Item target\release\seadive.exe dist\seadive.exe -Force
+          Copy-Item target\release\seadive-gui.exe dist\seadive-gui.exe -Force
+          Copy-Item $versionedZip dist\seadive-portable.zip -Force
+          Copy-Item $versionedInstaller dist\SeadiveSetup.exe -Force
+
+          $assets = @(
+            "dist\seadive.exe",
+            "dist\seadive-gui.exe",
+            "dist\seadive-portable.zip",
+            "dist\SeadiveSetup.exe"
+          )
+          $checksums = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -Path $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $([IO.Path]::GetFileName($asset))"
+          }
+          Set-Content -Path dist\SHA256SUMS.txt -Value $checksums -Encoding ascii
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $assets = @(
+            "dist\seadive.exe",
+            "dist\seadive-gui.exe",
+            "dist\seadive-portable.zip",
+            "dist\SeadiveSetup.exe",
+            "dist\SHA256SUMS.txt"
+          )
+          gh release create $env:GITHUB_REF_NAME @assets `
+            --verify-tag `
+            --title "Seadive $env:GITHUB_REF_NAME" `
+            --notes-file docs\RELEASE_NOTES.md

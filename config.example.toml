@@ -1,0 +1,45 @@
+# Sample Seadive configuration (`%APPDATA%\Seadive\config.toml`)
+# Do NOT put API keys or secrets in this file.
+#
+# Quick start:
+#   seadive provider list
+#   "<api-key>" | seadive credentials set-stdin --provider openai
+#   seadive provider use google --model gemini-2.5-flash
+#   seadive provider models google
+# Or press [F9] / Ctrl+P inside `seadive` TUI to switch providers, list models, or add custom endpoints.
+#
+# Env var fallback per provider:
+#   SEADIVE_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY / GOOGLE_API_KEY, ANTHROPIC_API_KEY,
+#   OPENROUTER_API_KEY, GROQ_API_KEY, DEEPSEEK_API_KEY, MISTRAL_API_KEY, XAI_API_KEY,
+#   TOGETHER_API_KEY, OLLAMA_API_KEY (optional for local loopback endpoints)
+
+[logging]
+level = "info"     # error | warn | info | debug | trace
+format = "compact" # compact | pretty | json
+
+[paths]
+# Optional directory for `seadive.db`. Defaults to `%APPDATA%\Seadive`.
+# data_dir = "C:\\Users\\<you>\\AppData\\Roaming\\Seadive"
+# Optional extra directories beyond user home, temp, and secondary local drives:
+# fs_roots = ["C:\\Projects", "E:\\Work"]
+
+[intelligence]
+# Built-in Top 10 presets: openai | google | anthropic | openrouter | groq | deepseek | mistral | xai | together | ollama
+preset = "openai"
+provider = "openai" # openai | mock
+model = "gpt-4o"
+base_url = "https://api.openai.com/v1"
+timeout_ms = 120000
+max_retries = 2
+vision_enabled = true
+credential_target = "Seadive/OpenAI/api_key"
+# Set auth_optional = true for local no-auth servers (loopback URLs automatically allow empty keys).
+auth_optional = false
+
+# Saved custom OpenAI-compatible providers (remote HTTPS or local loopback HTTP):
+# [[intelligence.custom_providers]]
+# name = "LM Studio"
+# base_url = "http://localhost:1234/v1"
+# credential_target = "Seadive/Custom/lm-studio/api_key"
+# auth_optional = true
+# default_model = "qwen2.5-coder-7b-instruct"
