@@ -219,8 +219,8 @@ pub fn ort_p_core_thread_config() -> (usize, Option<String>) {
         &topo.p_core_logical_ids
     };
     let n = pool.len().clamp(1, 8);
-    if n <= 1 {
-        return (1, None);
+    if n <= 1 || !topo.is_hybrid {
+        return (n, None);
     }
     // Pin worker threads 1..n-1 onto primary P-core logical IDs (leaving index 0 for caller).
     let affinities = pool[1..n]

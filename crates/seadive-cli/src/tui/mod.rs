@@ -23,7 +23,7 @@ use seadive_session::{
     toggle_hands_free_mode, toggle_voice_capture,
 };
 
-use modal::{handle_provider_modal_key, open_provider_modal};
+use modal::{handle_provider_modal_key, open_onboarding_modal, open_provider_modal};
 use render::draw_frame;
 #[cfg(test)]
 use render::wrap_text;
@@ -68,6 +68,17 @@ pub enum ProviderModalView {
         name: String,
         base_url: String,
         api_key: String,
+        active_field: usize,
+        error: Option<String>,
+    },
+    Onboarding {
+        step: usize,
+        selected_provider: usize,
+        summaries: Vec<crate::ProviderSummary>,
+        custom_name: String,
+        custom_base_url: String,
+        api_key: String,
+        model_id: String,
         active_field: usize,
         error: Option<String>,
     },
@@ -196,6 +207,7 @@ pub fn run_interactive_ui(
     cdp_port: u16,
     max_turns: usize,
     approval_mode: ApprovalMode,
+    open_setup_if_unconfigured: bool,
 ) -> anyhow::Result<()> {
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -224,6 +236,13 @@ pub fn run_interactive_ui(
     .with_runtime_env(config_path, env_keys);
     state.session.som_enabled = som_enabled;
     state.session.refresh_system_metrics();
+
+    if open_setup_if_unconfigured
+        && !state.session.credential_present
+        && !state.session.auth_optional
+    {
+        open_onboarding_modal(&mut state);
+    }
 
     let (ev_tx, ev_rx) = mpsc::channel::<UiEvent>();
     state.session.spawn_warmup(&rt, ev_tx.clone(), hands_free);
@@ -335,6 +354,9 @@ fn handle_key_event(
             if !state.session.is_busy() {
                 return true;
             }
+        }
+        KeyCode::F(1) => {
+            open_onboarding_modal(state);
         }
         KeyCode::F(8) => {
             state.session.clear_overlay();

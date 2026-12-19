@@ -26,6 +26,7 @@ pub enum PaletteCommand {
     PrepareStt,
     ClearOverlay,
     RunBenchmark,
+    OpenOnboarding,
 }
 
 struct PaletteEntry {
@@ -134,6 +135,13 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         label: "Run Native Runtime Benchmark",
         shortcut: "",
         group: "Diagnostics",
+    },
+    PaletteEntry {
+        cmd: PaletteCommand::OpenOnboarding,
+        icon: Icon::Sparkle,
+        label: "Open Setup Wizard",
+        shortcut: "",
+        group: "Help",
     },
 ];
 

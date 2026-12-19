@@ -14,6 +14,32 @@ use seadive_session::{
 use super::render::centered_rect;
 use super::{ProviderModalView, TuiState, UiEvent};
 
+pub(crate) fn open_onboarding_modal(state: &mut TuiState) {
+    if state.session.is_busy() || state.session.recording.is_some() {
+        state
+            .session
+            .push_log("Finish or stop the current task/recording before opening setup.");
+        return;
+    }
+    let summaries = build_provider_summaries(&state.session.active_config, &state.session.env_keys);
+    let selected_provider = summaries.iter().position(|s| s.active).unwrap_or(0);
+    let model_id = summaries
+        .get(selected_provider)
+        .and_then(|s| s.default_model.clone())
+        .unwrap_or_else(|| state.session.model.clone());
+    state.provider_modal = Some(ProviderModalView::Onboarding {
+        step: 0,
+        selected_provider,
+        summaries,
+        custom_name: String::new(),
+        custom_base_url: String::new(),
+        api_key: String::new(),
+        model_id,
+        active_field: 0,
+        error: None,
+    });
+}
+
 pub(crate) fn open_provider_modal(state: &mut TuiState) {
     if state.session.is_busy() || state.session.recording.is_some() {
         state
@@ -735,13 +761,409 @@ pub(crate) fn handle_provider_modal_key(
                 }
             }
         }
+        ProviderModalView::Onboarding {
+            mut step,
+            mut selected_provider,
+            summaries,
+            mut custom_name,
+            mut custom_base_url,
+            mut api_key,
+            mut model_id,
+            mut active_field,
+            mut error,
+        } => {
+            let modes = [
+                seadive_safety::ApprovalMode::Confirm,
+                seadive_safety::ApprovalMode::AutoUi,
+                seadive_safety::ApprovalMode::Guide,
+                seadive_safety::ApprovalMode::FullAuto,
+            ];
+            let total_rows = summaries.len() + 1;
+            let is_custom = selected_provider >= summaries.len();
+            match step {
+                0 => match code {
+                    KeyCode::Esc => {}
+                    KeyCode::Char('1') => {
+                        state.session.approval_mode = modes[0];
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Char('2') => {
+                        state.session.approval_mode = modes[1];
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Char('3') => {
+                        state.session.approval_mode = modes[2];
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Char('4') => {
+                        state.session.approval_mode = modes[3];
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        let _ = state.session.cycle_approval_mode();
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        step = 1;
+                        error = None;
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error,
+                        });
+                    }
+                    _ => {
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error,
+                        });
+                    }
+                },
+                1 => match code {
+                    KeyCode::Esc => {
+                        step = 0;
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Up => {
+                        selected_provider = selected_provider.saturating_sub(1);
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Down => {
+                        if selected_provider + 1 < total_rows {
+                            selected_provider += 1;
+                        }
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if let Some(item) = summaries.get(selected_provider) {
+                            model_id = item.default_model.clone().unwrap_or_default();
+                        } else {
+                            model_id.clear();
+                        }
+                        api_key.clear();
+                        active_field = 0;
+                        step = 2;
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error: None,
+                        });
+                    }
+                    _ => {
+                        state.provider_modal = Some(ProviderModalView::Onboarding {
+                            step,
+                            selected_provider,
+                            summaries,
+                            custom_name,
+                            custom_base_url,
+                            api_key,
+                            model_id,
+                            active_field,
+                            error,
+                        });
+                    }
+                },
+                _ => {
+                    let field_count = if is_custom { 4 } else { 2 };
+                    active_field %= field_count;
+                    match code {
+                        KeyCode::Esc => {
+                            step = 1;
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error: None,
+                            });
+                        }
+                        KeyCode::Tab | KeyCode::Down => {
+                            active_field = (active_field + 1) % field_count;
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error,
+                            });
+                        }
+                        KeyCode::Up => {
+                            active_field = (active_field + field_count - 1) % field_count;
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error,
+                            });
+                        }
+                        KeyCode::Backspace => {
+                            let target_buf = match (is_custom, active_field) {
+                                (true, 0) => &mut custom_name,
+                                (true, 1) => &mut custom_base_url,
+                                (true, 2) | (false, 0) => &mut api_key,
+                                _ => &mut model_id,
+                            };
+                            target_buf.pop();
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error: None,
+                            });
+                        }
+                        KeyCode::Char(c) if is_text_char(modifiers) => {
+                            let target_buf = match (is_custom, active_field) {
+                                (true, 0) => &mut custom_name,
+                                (true, 1) => &mut custom_base_url,
+                                (true, 2) | (false, 0) => &mut api_key,
+                                _ => &mut model_id,
+                            };
+                            target_buf.push(c);
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error: None,
+                            });
+                        }
+                        KeyCode::Enter => {
+                            let model = model_id.trim().to_string();
+                            if model.is_empty() {
+                                error = Some("Model ID must not be empty.".to_string());
+                                state.provider_modal = Some(ProviderModalView::Onboarding {
+                                    step,
+                                    selected_provider,
+                                    summaries,
+                                    custom_name,
+                                    custom_base_url,
+                                    api_key,
+                                    model_id,
+                                    active_field,
+                                    error,
+                                });
+                                return;
+                            }
+                            let save_res: anyhow::Result<()> = (|| {
+                                if is_custom {
+                                    let trimmed_key = api_key.trim();
+                                    let profile = state.session.add_custom_provider(
+                                        &custom_name,
+                                        &custom_base_url,
+                                        Some(&model),
+                                        (!trimmed_key.is_empty()).then_some(trimmed_key),
+                                        false,
+                                    )?;
+                                    state.session.activate_provider_and_model(
+                                        rt,
+                                        &ProviderTarget {
+                                            id: profile.name.clone(),
+                                            name: profile.name,
+                                            base_url: profile.base_url,
+                                            credential_target: profile.credential_target,
+                                            auth_optional: profile.auth_optional,
+                                        },
+                                        &model,
+                                    )
+                                } else {
+                                    let item = &summaries[selected_provider];
+                                    let trimmed_key = api_key.trim();
+                                    if !trimmed_key.is_empty() {
+                                        state.session.update_api_key(
+                                            rt,
+                                            &item.credential_target,
+                                            trimmed_key,
+                                        )?;
+                                    }
+                                    let key_ok = !trimmed_key.is_empty()
+                                        || item.credential_present
+                                        || item.auth_optional;
+                                    if !key_ok {
+                                        anyhow::bail!(
+                                            "Enter an API key for {} (or press Esc to skip).",
+                                            item.name
+                                        );
+                                    }
+                                    state.session.activate_provider_and_model(
+                                        rt,
+                                        &ProviderTarget {
+                                            id: item.id.clone(),
+                                            name: item.name.clone(),
+                                            base_url: item.base_url.clone(),
+                                            credential_target: item.credential_target.clone(),
+                                            auth_optional: item.auth_optional,
+                                        },
+                                        &model,
+                                    )
+                                }
+                            })();
+                            match save_res {
+                                Ok(()) => {
+                                    state.session.push_log(format!(
+                                        "Setup complete: {} ({}) ready.",
+                                        state.session.provider_label, state.session.model
+                                    ));
+                                }
+                                Err(err) => {
+                                    state.provider_modal = Some(ProviderModalView::Onboarding {
+                                        step,
+                                        selected_provider,
+                                        summaries,
+                                        custom_name,
+                                        custom_base_url,
+                                        api_key,
+                                        model_id,
+                                        active_field,
+                                        error: Some(err.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                        _ => {
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error,
+                            });
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 pub(crate) fn draw_provider_modal(
     f: &mut ratatui::Frame<'_>,
     area: Rect,
-    _state: &TuiState,
+    state: &TuiState,
     modal: &ProviderModalView,
 ) {
     let popup = centered_rect(86, 76, area);
@@ -1065,6 +1487,250 @@ pub(crate) fn draw_provider_modal(
                 .wrap(Wrap { trim: true }),
                 inner[2],
             );
+        }
+        ProviderModalView::Onboarding {
+            step,
+            selected_provider,
+            summaries,
+            custom_name,
+            custom_base_url,
+            api_key,
+            model_id,
+            active_field,
+            error,
+        } => {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(format!("Seadive First-Run Setup (Step {} of 3)", step + 1));
+            match *step {
+                0 => {
+                    let modes = [
+                        (
+                            "1",
+                            seadive_safety::ApprovalMode::Confirm,
+                            "Prompt on modifying actions (recommended)",
+                        ),
+                        (
+                            "2",
+                            seadive_safety::ApprovalMode::AutoUi,
+                            "Auto-approve UI clicks; prompt on files/processes",
+                        ),
+                        (
+                            "3",
+                            seadive_safety::ApprovalMode::Guide,
+                            "Show step-by-step overlays without clicking",
+                        ),
+                        (
+                            "4",
+                            seadive_safety::ApprovalMode::FullAuto,
+                            "Run validated actions without prompts",
+                        ),
+                    ];
+                    let mut lines = vec![
+                        Line::from(Span::styled(
+                            "Welcome to Seadive!",
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(
+                            "No API keys, credentials, or user data are bundled with Seadive.",
+                        ),
+                        Line::from(
+                            "Your keys stay encrypted in Windows Credential Manager (never in config.toml).",
+                        ),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "Choose default safety approval mode:",
+                            Style::default().fg(Color::Yellow),
+                        )),
+                    ];
+                    for (num, mode, desc) in modes {
+                        let active = state.session.approval_mode == mode;
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{} [{num}] {:<10} — {desc}",
+                                if active { ">" } else { " " },
+                                mode.label()
+                            ),
+                            if active {
+                                Style::default()
+                                    .fg(Color::Black)
+                                    .bg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::White)
+                            },
+                        )));
+                    }
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "[1-4 / Up/Down] Mode   [Enter] Next: Connect Provider   [Esc] Skip Setup",
+                        Style::default().fg(Color::Green),
+                    )));
+                    f.render_widget(
+                        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+                        popup,
+                    );
+                }
+                1 => {
+                    let inner = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(4), Constraint::Length(2)])
+                        .margin(1)
+                        .split(popup);
+                    f.render_widget(block, popup);
+                    let visible_rows = inner[0].height as usize;
+                    let total_rows = summaries.len() + 1;
+                    let sel = (*selected_provider).min(total_rows.saturating_sub(1));
+                    let offset = sel.saturating_sub(visible_rows.saturating_sub(1));
+                    let mut items: Vec<ListItem<'_>> = summaries
+                        .iter()
+                        .enumerate()
+                        .skip(offset)
+                        .take(visible_rows)
+                        .map(|(i, s)| {
+                            let status = if s.credential_present {
+                                "key OK"
+                            } else if s.auth_optional {
+                                "local/opt"
+                            } else {
+                                "needs key"
+                            };
+                            let text = format!("{:<16} | {:<9} | {}", s.name, status, s.base_url);
+                            let style = if i == sel {
+                                Style::default()
+                                    .fg(Color::Black)
+                                    .bg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::White)
+                            };
+                            ListItem::new(Line::from(Span::styled(text, style)))
+                        })
+                        .collect();
+                    if items.len() < visible_rows && offset <= summaries.len() {
+                        let style = if sel == summaries.len() {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Yellow)
+                        };
+                        items.push(ListItem::new(Line::from(Span::styled(
+                            "+ Custom OpenAI-compatible endpoint (LM Studio, vLLM, etc.)",
+                            style,
+                        ))));
+                    }
+                    f.render_widget(List::new(items), inner[0]);
+                    f.render_widget(
+                        Paragraph::new("[Up/Down] Select Provider   [Enter] Next   [Esc] Back")
+                            .style(Style::default().fg(Color::DarkGray)),
+                        inner[1],
+                    );
+                }
+                _ => {
+                    let is_custom = *selected_provider >= summaries.len();
+                    let f_style = |idx: usize| {
+                        if *active_field == idx {
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        }
+                    };
+                    let masked = "*".repeat(api_key.chars().count());
+                    let mut lines = Vec::new();
+                    if is_custom {
+                        lines.push(Line::from(
+                            "Configure custom OpenAI-compatible endpoint (API key optional for localhost):",
+                        ));
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{} Name:         {custom_name}",
+                                if *active_field == 0 { ">" } else { " " }
+                            ),
+                            f_style(0),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{} Base URL:     {custom_base_url}",
+                                if *active_field == 1 { ">" } else { " " }
+                            ),
+                            f_style(1),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{} API Key:      {masked}",
+                                if *active_field == 2 { ">" } else { " " }
+                            ),
+                            f_style(2),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{} Model ID:     {model_id}",
+                                if *active_field == 3 { ">" } else { " " }
+                            ),
+                            f_style(3),
+                        )));
+                    } else if let Some(item) = summaries.get(*selected_provider) {
+                        lines.push(Line::from(format!(
+                            "Provider: {} ({})",
+                            item.name, item.base_url
+                        )));
+                        let hint = if item.credential_present {
+                            "Key already configured — leave blank to keep."
+                        } else if item.auth_optional {
+                            "API key optional for local endpoint."
+                        } else {
+                            "Stored encrypted in Windows Credential Manager."
+                        };
+                        lines.push(Line::from(Span::styled(
+                            hint,
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{} API Key:      {masked}",
+                                if *active_field == 0 { ">" } else { " " }
+                            ),
+                            f_style(0),
+                        )));
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "{} Model ID:     {model_id}",
+                                if *active_field == 1 { ">" } else { " " }
+                            ),
+                            f_style(1),
+                        )));
+                    }
+                    if let Some(err) = error {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            err.as_str(),
+                            Style::default().fg(Color::LightRed),
+                        )));
+                    }
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "[Tab/Up/Down] Switch Field   [Enter] Save & Start   [Esc] Back",
+                        Style::default().fg(Color::Green),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "Optional later: [F3] Download Moonshine CPU voice STT (~192 MB).",
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                    f.render_widget(
+                        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+                        popup,
+                    );
+                }
+            }
         }
     }
 }

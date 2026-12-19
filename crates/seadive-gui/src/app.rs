@@ -30,6 +30,9 @@ use crate::components::{
 use crate::icons::{Icon, paint_icon};
 use crate::modals::{PaletteCommand, render_approval_modal, render_command_palette};
 use crate::motion::{DUR_MODAL_IN_S, DUR_MODAL_OUT_S, DUR_PANEL_S, DUR_THEME_S, MotionEngine};
+use crate::onboarding::{
+    OnboardingAction, OnboardingState, OnboardingStep, render_onboarding_modal,
+};
 use crate::prefs::{GuiPrefs, MotionMode, ThemeMode, save_gui_prefs};
 use crate::theme::{apply_palette, font_semibold, text_mono, text_page_title};
 use crate::timeline::ExecutionTimeline;
@@ -102,8 +105,11 @@ pub struct SeadiveGuiApp {
     system_dark: bool,
     system_reduced: bool,
     last_dwm_dark: bool,
+    last_theme_dark: Option<f32>,
     last_system_poll: Instant,
     mica_active: bool,
+    renderer_label: &'static str,
+    onboarding: Option<OnboardingState>,
     brand_logo: Option<egui::TextureHandle>,
     motion: MotionEngine,
     toasts: ToastManager,
@@ -178,6 +184,8 @@ impl SeadiveGuiApp {
         cdp_port: u16,
         max_turns: usize,
         approval_mode: ApprovalMode,
+        renderer_label: &'static str,
+        force_onboarding: bool,
     ) -> anyhow::Result<Self> {
         let rt = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
@@ -260,6 +268,22 @@ impl SeadiveGuiApp {
             )
         });
 
+        let show_onboarding = force_onboarding
+            || (!prefs.onboarding_completed
+                && !session.credential_present
+                && !session.auth_optional);
+        let onboarding = show_onboarding.then(|| {
+            OnboardingState::new(
+                session
+                    .active_config
+                    .intelligence
+                    .preset
+                    .as_deref()
+                    .unwrap_or("openai"),
+                &session.model,
+            )
+        });
+
         let mut app = Self {
             session,
             rt,
@@ -272,8 +296,11 @@ impl SeadiveGuiApp {
             system_dark,
             system_reduced,
             last_dwm_dark: initial_dark,
+            last_theme_dark: Some(if initial_dark { 1.0 } else { 0.0 }),
             last_system_poll: Instant::now(),
             mica_active,
+            renderer_label,
+            onboarding,
             brand_logo,
             motion: MotionEngine::new(initial_dark, initial_sidebar_w, initial_reduced),
             toasts: ToastManager::default(),
@@ -395,20 +422,42 @@ impl SeadiveGuiApp {
             self.timeline.record_event(&ev);
             match ev {
                 SessionEvent::ProviderModelsLoaded { request_id, models } => {
-                    if request_id == self.session.provider_fetch_seq
-                        && let Some(panel) = self.models_panel.as_mut()
-                    {
-                        panel.loading = false;
-                        match models {
-                            Ok(list) => {
-                                panel.error = list.is_empty().then(|| {
-                                    "Endpoint returned 0 listed models; enter a model ID manually below."
-                                        .to_string()
-                                });
-                                panel.models = list;
+                    if request_id == self.session.provider_fetch_seq {
+                        if let Some(panel) = self.models_panel.as_mut() {
+                            panel.loading = false;
+                            match &models {
+                                Ok(list) => {
+                                    panel.error = list.is_empty().then(|| {
+                                        "Endpoint returned 0 listed models; enter a model ID manually below."
+                                            .to_string()
+                                    });
+                                    panel.models = list.clone();
+                                }
+                                Err(err) => {
+                                    panel.error = Some(err.clone());
+                                }
                             }
-                            Err(err) => {
-                                panel.error = Some(err);
+                        }
+                        if let Some(ob) = self.onboarding.as_mut()
+                            && ob.models_loading
+                        {
+                            ob.models_loading = false;
+                            match models {
+                                Ok(list) => {
+                                    ob.models_error = list.is_empty().then(|| {
+                                        "Endpoint returned 0 listed models; enter a model ID manually."
+                                            .to_string()
+                                    });
+                                    if !list.is_empty()
+                                        && !list.iter().any(|m| m.id == ob.model_id.trim())
+                                    {
+                                        ob.model_id = list[0].id.clone();
+                                    }
+                                    ob.fetched_models = list;
+                                }
+                                Err(err) => {
+                                    ob.models_error = Some(err);
+                                }
                             }
                         }
                     }
@@ -651,6 +700,10 @@ impl SeadiveGuiApp {
             return;
         }
 
+        if self.onboarding.is_some() {
+            return;
+        }
+
         if self.session.pending_approval.is_some() {
             let approve = ctx.input(|i| i.key_pressed(Key::Y) || i.key_pressed(Key::Enter));
             let deny = ctx.input(|i| i.key_pressed(Key::N) || i.key_pressed(Key::Escape));
@@ -796,6 +849,236 @@ impl SeadiveGuiApp {
             PaletteCommand::RunBenchmark => {
                 self.switch_tab(AppTab::Settings);
                 self.run_benchmark();
+            }
+            PaletteCommand::OpenOnboarding => {
+                self.open_onboarding();
+            }
+        }
+    }
+
+    fn open_onboarding(&mut self) {
+        self.refresh_providers();
+        self.onboarding = Some(OnboardingState::new(
+            self.session
+                .active_config
+                .intelligence
+                .preset
+                .as_deref()
+                .unwrap_or("openai"),
+            &self.session.model,
+        ));
+    }
+
+    fn complete_onboarding(&mut self) {
+        self.onboarding = None;
+        self.prefs.onboarding_completed = true;
+        self.persist_prefs();
+        self.refresh_providers();
+        self.refresh_diagnostics();
+        self.switch_tab(AppTab::Console);
+        self.input_focus_requested = true;
+    }
+
+    fn handle_onboarding_actions(&mut self, actions: Vec<OnboardingAction>) {
+        for act in actions {
+            match act {
+                OnboardingAction::Skip | OnboardingAction::Finish => {
+                    self.complete_onboarding();
+                    return;
+                }
+                OnboardingAction::SetTheme(mode) => {
+                    self.prefs.theme_mode = mode;
+                    self.persist_prefs();
+                }
+                OnboardingAction::SetApprovalMode(mode) => {
+                    self.session.approval_mode = mode;
+                }
+                OnboardingAction::FetchModels => {
+                    let Some(mut ob) = self.onboarding.take() else {
+                        continue;
+                    };
+                    if let Some(target) = ob.selected_target(&self.provider_summaries) {
+                        if !seadive_core::is_allowed_provider_url(&target.base_url) {
+                            ob.models_error = Some(
+                                "Base URL must use https:// (or http:// for localhost / 127.0.0.1 / [::1])."
+                                    .to_string(),
+                            );
+                            self.onboarding = Some(ob);
+                            continue;
+                        }
+                        let typed_key = ob.api_key.trim().to_string();
+                        if !typed_key.is_empty() && !ob.use_custom {
+                            if let Err(err) = self.session.update_api_key(
+                                &self.rt,
+                                &target.credential_target,
+                                &typed_key,
+                            ) {
+                                ob.models_error = Some(err.to_string());
+                                self.onboarding = Some(ob);
+                                continue;
+                            }
+                            self.refresh_providers();
+                        }
+                        ob.models_loading = true;
+                        ob.models_error = None;
+                        ob.fetched_models.clear();
+                        if ob.use_custom && !typed_key.is_empty() {
+                            self.session.provider_fetch_seq =
+                                self.session.provider_fetch_seq.saturating_add(1);
+                            let request_id = self.session.provider_fetch_seq;
+                            let base_url = target.base_url.clone();
+                            let timeout = Duration::from_millis(
+                                self.session
+                                    .active_config
+                                    .intelligence
+                                    .timeout_ms
+                                    .max(8_000),
+                            );
+                            let tx = self.ev_tx.clone();
+                            self.rt.spawn(async move {
+                                let cancel = CancelToken::new();
+                                let models = seadive_intelligence::fetch_compatible_models(
+                                    &base_url,
+                                    Some(&typed_key),
+                                    timeout,
+                                    &cancel,
+                                )
+                                .await
+                                .map_err(|e| seadive_session::format_user_error(&e.to_string()));
+                                let _ = tx.send(SessionEvent::ProviderModelsLoaded {
+                                    request_id,
+                                    models,
+                                });
+                            });
+                        } else {
+                            let _ = self
+                                .session
+                                .start_models_fetch(&self.rt, &self.ev_tx, &target);
+                        }
+                    }
+                    self.onboarding = Some(ob);
+                }
+                OnboardingAction::SaveProviderAndContinue => {
+                    let Some(mut ob) = self.onboarding.take() else {
+                        continue;
+                    };
+                    ob.error = None;
+                    let model_id = ob.model_id.trim().to_string();
+                    if model_id.is_empty() {
+                        ob.error = Some("Enter a model ID (or click Fetch /models).".to_string());
+                        self.onboarding = Some(ob);
+                        continue;
+                    }
+                    if ob.use_custom {
+                        let name = ob.custom_name.trim().to_string();
+                        let base_url = ob.custom_base_url.trim().to_string();
+                        let api_key = ob.api_key.trim().to_string();
+                        if name.is_empty() || base_url.is_empty() {
+                            ob.error = Some("Enter both a custom name and base URL.".to_string());
+                            self.onboarding = Some(ob);
+                            continue;
+                        }
+                        match self.session.add_custom_provider(
+                            &name,
+                            &base_url,
+                            Some(&model_id),
+                            (!api_key.is_empty()).then_some(api_key.as_str()),
+                            false,
+                        ) {
+                            Ok(profile) => {
+                                let target = ProviderTarget {
+                                    id: profile.name.clone(),
+                                    name: profile.name,
+                                    base_url: profile.base_url,
+                                    credential_target: profile.credential_target,
+                                    auth_optional: profile.auth_optional,
+                                };
+                                match self
+                                    .session
+                                    .activate_provider_and_model(&self.rt, &target, &model_id)
+                                {
+                                    Ok(()) => {
+                                        self.refresh_providers();
+                                        self.refresh_diagnostics();
+                                        ob.step = OnboardingStep::Ready;
+                                        self.toasts.push(
+                                            ToastKind::Success,
+                                            format!("Connected {} · {model_id}", target.name),
+                                        );
+                                    }
+                                    Err(err) => ob.error = Some(err.to_string()),
+                                }
+                            }
+                            Err(err) => ob.error = Some(err.to_string()),
+                        }
+                    } else {
+                        let Some(target) = ob.selected_target(&self.provider_summaries) else {
+                            ob.error = Some("Select a provider preset.".to_string());
+                            self.onboarding = Some(ob);
+                            continue;
+                        };
+                        let typed_key = ob.api_key.trim().to_string();
+                        if !typed_key.is_empty()
+                            && let Err(err) = self.session.update_api_key(
+                                &self.rt,
+                                &target.credential_target,
+                                &typed_key,
+                            )
+                        {
+                            ob.error = Some(err.to_string());
+                            self.onboarding = Some(ob);
+                            continue;
+                        }
+                        self.refresh_providers();
+                        let has_key = self
+                            .provider_summaries
+                            .iter()
+                            .find(|s| s.id.eq_ignore_ascii_case(&target.id))
+                            .is_some_and(|s| s.credential_present);
+                        if !has_key && !target.auth_optional {
+                            ob.error = Some(format!(
+                                "Enter an API key for {} (or click Configure Later).",
+                                target.name
+                            ));
+                            self.onboarding = Some(ob);
+                            continue;
+                        }
+                        match self
+                            .session
+                            .activate_provider_and_model(&self.rt, &target, &model_id)
+                        {
+                            Ok(()) => {
+                                self.refresh_providers();
+                                self.refresh_diagnostics();
+                                ob.step = OnboardingStep::Ready;
+                                self.toasts.push(
+                                    ToastKind::Success,
+                                    format!("Connected {} · {model_id}", target.name),
+                                );
+                            }
+                            Err(err) => ob.error = Some(err.to_string()),
+                        }
+                    }
+                    self.onboarding = Some(ob);
+                }
+                OnboardingAction::PrepareStt => {
+                    prepare_moonshine_model(&self.rt, &mut self.session, self.ev_tx.clone());
+                }
+                OnboardingAction::DownloadIconDetect => {
+                    if !self.icon_downloading {
+                        self.icon_downloading = true;
+                        let dest = resolve_icon_detect_model_path(
+                            self.session.active_config.paths.data_dir.as_deref(),
+                        );
+                        let tx = self.extra_tx.clone();
+                        self.rt.spawn(async move {
+                            let res = download_icon_detect_model(&dest, &CancelToken::new())
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = tx.send(ExtraEvent::IconDetectFinished(res));
+                        });
+                    }
+                }
             }
         }
     }
@@ -1410,6 +1693,7 @@ impl SeadiveGuiApp {
                 }
                 SettingsAction::RunBenchmark => self.run_benchmark(),
                 SettingsAction::RefreshDiagnostics => self.refresh_diagnostics(),
+                SettingsAction::OpenOnboarding => self.open_onboarding(),
             }
         }
     }
@@ -1498,8 +1782,15 @@ impl eframe::App for SeadiveGuiApp {
             || self.session.pending_approval.is_some();
 
         let motion_busy = self.motion.step(active_pulse);
-        let p = ColorPalette::blend(self.motion.theme_dark.value());
-        apply_palette(&ctx, &p);
+        let theme_val = self.motion.theme_dark.value();
+        let p = ColorPalette::blend(theme_val);
+        if self
+            .last_theme_dark
+            .is_none_or(|prev| (prev - theme_val).abs() > 1e-4)
+        {
+            apply_palette(&ctx, &p);
+            self.last_theme_dark = Some(theme_val);
+        }
         self.sync_dwm_chrome(target_dark);
 
         let sidebar_fill = if self.mica_active {
@@ -1706,6 +1997,7 @@ impl eframe::App for SeadiveGuiApp {
                             self.benchmark_result.as_ref(),
                             &self.session.memory_label,
                             self.session.mic_devices,
+                            self.renderer_label,
                         );
                         self.handle_settings_actions(actions);
                     }
@@ -1755,6 +2047,25 @@ impl eframe::App for SeadiveGuiApp {
         }
         if let Some(cmd) = picked_cmd {
             self.execute_palette_command(cmd);
+        }
+
+        if let Some(ob) = self.onboarding.as_mut() {
+            let ob_actions = render_onboarding_modal(
+                &ctx,
+                &p,
+                ob,
+                &self.provider_summaries,
+                self.prefs.theme_mode,
+                self.session.approval_mode,
+                &self.session.provider_label,
+                &self.session.model,
+                self.session.credential_present,
+                self.session.auth_optional,
+                &self.voice_status,
+                &self.vision_status,
+                self.icon_downloading,
+            );
+            self.handle_onboarding_actions(ob_actions);
         }
 
         let toast_busy = self.toasts.render(&ctx, &p, reduced);

@@ -1,7 +1,7 @@
-# Seadive v0.1.0
+# Seadive v0.1.1
 
-The first public release of **Seadive**, a native Windows computer-use runtime
-built as a 15-crate Rust workspace.
+Release **v0.1.1** improves Windows GPU compatibility, adds first-run onboarding
+across GUI, TUI, and CLI, and hardens release packaging portability.
 
 ## Highlights
 
@@ -34,7 +34,9 @@ The GitHub Release publishes:
 
 ## Platform and notes
 
-- Target platform: Windows 11 x64.
+- Target platform: Windows 10 (1903+) / Windows 11 x64 with Microsoft Visual C++ 2015–2022 Redistributable (x64).
+- Desktop GUI uses `eframe/wgpu` (DirectX 12 native on Windows with Vulkan/GL/WARP fallback) and automatically falls back to `glow` (OpenGL) if needed (`SEADIVE_GUI_RENDERER=wgpu|glow` overrides).
+- Both `seadive-gui.exe` and `seadive.exe` (`seadive ui` / `seadive setup`) include a first-run onboarding wizard and ship with zero bundled API keys, credentials, or user data.
 - A compatible AI provider is required for model-assisted natural-language
   planning. Local deterministic commands do not require a cloud provider.
 - The Moonshine speech model is downloaded separately on first use; it is not

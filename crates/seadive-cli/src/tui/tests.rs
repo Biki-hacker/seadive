@@ -550,3 +550,44 @@ fn hands_free_notch_actions_control_mute_pause_stop_type_and_display_text() {
     assert!(!state.hands_free_muted);
     assert!(!state.hands_free_paused);
 }
+
+#[test]
+fn onboarding_modal_opens_with_f1_navigates_steps_and_skips()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let rt = Arc::new(rt);
+    let (tx, _rx) = mpsc::channel();
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, None, 9222, 0, true, ApprovalMode::Confirm);
+
+    assert!(state.provider_modal.is_none());
+    handle_key_event(KeyCode::F(1), KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Onboarding { step: 0, .. })
+    ));
+
+    // Pick Guide mode on step 0, advance to provider selection, then back and skip.
+    handle_key_event(KeyCode::Char('3'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert_eq!(state.session.approval_mode, ApprovalMode::Guide);
+
+    handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Onboarding { step: 1, .. })
+    ));
+
+    handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Onboarding { step: 2, .. })
+    ));
+
+    handle_key_event(KeyCode::Esc, KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Esc, KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Esc, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(state.provider_modal.is_none());
+    Ok(())
+}

@@ -6,13 +6,15 @@ mod components;
 mod icons;
 mod modals;
 mod motion;
+mod onboarding;
 mod prefs;
 mod theme;
 mod timeline;
 mod tokens;
 mod views;
 
-use std::io::Cursor;
+use std::io::{Cursor, Write};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use eframe::egui;
@@ -24,10 +26,63 @@ use seadive_session::collect_provider_env_keys;
 use seadive_telemetry::init_logging;
 use seadive_windows::{
     WindowBackdrop, WindowChromeOptions, apply_window_chrome, enable_per_monitor_v2_dpi,
-    ort_p_core_thread_config, system_prefers_reduced_motion, system_uses_dark_mode,
+    ort_p_core_thread_config, show_error_dialog, system_prefers_reduced_motion,
+    system_uses_dark_mode,
 };
 
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/seadive-icon.png");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RendererChoice {
+    Auto,
+    Wgpu,
+    Glow,
+}
+
+fn parse_renderer_choice(raw: Option<&str>) -> RendererChoice {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("glow" | "gl" | "opengl") => RendererChoice::Glow,
+        Some("wgpu" | "dx12" | "d3d12" | "vulkan") => RendererChoice::Wgpu,
+        _ => RendererChoice::Auto,
+    }
+}
+
+fn crash_log_path() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("Seadive").join("gui-crash.log");
+    }
+    std::env::temp_dir().join("seadive-gui-crash.log")
+}
+
+fn append_crash_log(line: &str) {
+    let path = crash_log_path();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("Seadive GUI panic: {info}");
+        append_crash_log(&msg);
+        show_error_dialog(
+            "Seadive encountered an error",
+            &format!(
+                "{msg}\n\nDetails were logged to:\n{}\n\nTip: try launching with SEADIVE_GUI_RENDERER=glow if this is a graphics driver issue.",
+                crash_log_path().display()
+            ),
+        );
+        default_hook(info);
+    }));
+}
 
 fn load_app_icon() -> Option<egui::IconData> {
     let decoder = png::Decoder::new(Cursor::new(ICON_PNG));
@@ -53,7 +108,123 @@ fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     }
 }
 
-fn main() -> anyhow::Result<()> {
+struct LaunchContext {
+    prefs: prefs::GuiPrefs,
+    system_dark: bool,
+    system_reduced: bool,
+    initial_dark: bool,
+    app_icon: Option<egui::IconData>,
+    config: seadive_core::AppConfig,
+    source: seadive_core::ConfigSource,
+    config_path: Option<PathBuf>,
+    env_keys: std::collections::HashMap<String, String>,
+    model_dir_override: Option<String>,
+    force_onboarding: bool,
+}
+
+fn run_with_renderer(
+    renderer: eframe::Renderer,
+    launch: LaunchContext,
+) -> Result<(), eframe::Error> {
+    let renderer_label = match renderer {
+        eframe::Renderer::Wgpu => "eframe/wgpu",
+        eframe::Renderer::Glow => "eframe/glow",
+    };
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Seadive")
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([860.0, 540.0])
+        .with_transparent(launch.prefs.use_mica);
+    if let Some(icon) = launch.app_icon.clone() {
+        viewport = viewport.with_icon(icon);
+    }
+
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer,
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Seadive",
+        options,
+        Box::new(move |cc| {
+            theme::configure_fonts(&cc.egui_ctx);
+            let initial_palette = if launch.initial_dark {
+                tokens::ColorPalette::DARK
+            } else {
+                tokens::ColorPalette::LIGHT
+            };
+            theme::apply_palette(&cc.egui_ctx, &initial_palette);
+
+            let hwnd = extract_win32_hwnd(cc);
+            let backdrop = if launch.prefs.use_mica {
+                WindowBackdrop::Mica
+            } else {
+                WindowBackdrop::None
+            };
+            let _ = apply_window_chrome(
+                hwnd,
+                &WindowChromeOptions {
+                    dark: launch.initial_dark,
+                    caption_rgb: Some(initial_palette.caption_rgb()),
+                    border_rgb: Some(initial_palette.border_rgb()),
+                    text_rgb: Some(initial_palette.text_rgb()),
+                    backdrop,
+                    round_corners: true,
+                    extend_frame: launch.prefs.use_mica,
+                },
+            );
+
+            let app = app::SeadiveGuiApp::new(
+                &cc.egui_ctx,
+                launch.app_icon.as_ref(),
+                hwnd,
+                launch.prefs,
+                launch.system_dark,
+                launch.system_reduced,
+                launch.config,
+                launch.source,
+                launch.config_path,
+                launch.env_keys,
+                launch.model_dir_override,
+                9222,
+                0,
+                ApprovalMode::Confirm,
+                renderer_label,
+                launch.force_onboarding,
+            )?;
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+fn run() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        let _ = writeln!(
+            std::io::stdout(),
+            "seadive-gui {}",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+    let force_onboarding = args.iter().any(|a| a == "--setup");
+    let mut cli_renderer: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--renderer" {
+            cli_renderer = args.get(i + 1).cloned();
+            i += 2;
+            continue;
+        }
+        if let Some(val) = args[i].strip_prefix("--renderer=") {
+            cli_renderer = Some(val.to_string());
+        }
+        i += 1;
+    }
+
     enable_per_monitor_v2_dpi();
 
     let config_path = default_config_path();
@@ -76,74 +247,76 @@ fn main() -> anyhow::Result<()> {
     let system_dark = system_uses_dark_mode();
     let system_reduced = system_prefers_reduced_motion();
     let initial_dark = prefs.theme_mode.resolves_dark(system_dark);
-
     let app_icon = load_app_icon();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Seadive")
-        .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([860.0, 540.0])
-        .with_transparent(prefs.use_mica);
-    if let Some(icon) = app_icon.clone() {
-        viewport = viewport.with_icon(icon);
-    }
 
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
+    let env_renderer = env_lookup("SEADIVE_GUI_RENDERER");
+    let choice = parse_renderer_choice(cli_renderer.as_deref().or(env_renderer.as_deref()));
+
+    let make_launch = || LaunchContext {
+        prefs: prefs.clone(),
+        system_dark,
+        system_reduced,
+        initial_dark,
+        app_icon: app_icon.clone(),
+        config: loaded.config.clone(),
+        source: loaded.source.clone(),
+        config_path: config_path.clone(),
+        env_keys: env_keys.clone(),
+        model_dir_override: model_dir_override.clone(),
+        force_onboarding,
     };
 
-    eframe::run_native(
-        "Seadive",
-        options,
-        Box::new(move |cc| {
-            theme::configure_fonts(&cc.egui_ctx);
-            let initial_palette = if initial_dark {
-                tokens::ColorPalette::DARK
-            } else {
-                tokens::ColorPalette::LIGHT
-            };
-            theme::apply_palette(&cc.egui_ctx, &initial_palette);
+    // Prefer wgpu (native DirectX 12 on Windows with Vulkan/GL/WARP fallback) to avoid
+    // legacy OpenGL/WGL blank screens and flicker across diverse GPU drivers.
+    match choice {
+        RendererChoice::Wgpu => run_with_renderer(eframe::Renderer::Wgpu, make_launch())
+            .map_err(|err| anyhow::anyhow!("failed running Seadive GUI (wgpu): {err}")),
+        RendererChoice::Glow => run_with_renderer(eframe::Renderer::Glow, make_launch())
+            .map_err(|err| anyhow::anyhow!("failed running Seadive GUI (glow): {err}")),
+        RendererChoice::Auto => match run_with_renderer(eframe::Renderer::Wgpu, make_launch()) {
+            Ok(()) => Ok(()),
+            Err(wgpu_err) => {
+                append_crash_log(&format!(
+                    "wgpu renderer initialization failed, falling back to glow: {wgpu_err}"
+                ));
+                run_with_renderer(eframe::Renderer::Glow, make_launch()).map_err(|glow_err| {
+                    anyhow::anyhow!(
+                        "failed running Seadive GUI (wgpu: {wgpu_err}; glow fallback: {glow_err})"
+                    )
+                })
+            }
+        },
+    }
+}
 
-            let hwnd = extract_win32_hwnd(cc);
-            let backdrop = if prefs.use_mica {
-                WindowBackdrop::Mica
-            } else {
-                WindowBackdrop::None
-            };
-            let _ = apply_window_chrome(
-                hwnd,
-                &WindowChromeOptions {
-                    dark: initial_dark,
-                    caption_rgb: Some(initial_palette.caption_rgb()),
-                    border_rgb: Some(initial_palette.border_rgb()),
-                    text_rgb: Some(initial_palette.text_rgb()),
-                    backdrop,
-                    round_corners: true,
-                    extend_frame: prefs.use_mica,
-                },
-            );
+fn main() {
+    install_panic_hook();
+    if let Err(err) = run() {
+        let msg = format!("{err:#}");
+        append_crash_log(&format!("Seadive GUI startup error: {msg}"));
+        show_error_dialog(
+            "Seadive failed to start",
+            &format!(
+                "{msg}\n\nDetails were logged to:\n{}\n\nTip: you can force a renderer with SEADIVE_GUI_RENDERER=wgpu or SEADIVE_GUI_RENDERER=glow.",
+                crash_log_path().display()
+            ),
+        );
+        std::process::exit(1);
+    }
+}
 
-            let app = app::SeadiveGuiApp::new(
-                &cc.egui_ctx,
-                app_icon.as_ref(),
-                hwnd,
-                prefs,
-                system_dark,
-                system_reduced,
-                loaded.config,
-                loaded.source,
-                config_path,
-                env_keys,
-                model_dir_override,
-                9222,
-                0,
-                ApprovalMode::Confirm,
-            )?;
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|err| anyhow::anyhow!("failed running Seadive GUI: {err}"))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    Ok(())
+    #[test]
+    fn renderer_choice_parses_aliases_and_defaults_to_auto() {
+        assert_eq!(parse_renderer_choice(None), RendererChoice::Auto);
+        assert_eq!(parse_renderer_choice(Some("")), RendererChoice::Auto);
+        assert_eq!(parse_renderer_choice(Some("auto")), RendererChoice::Auto);
+        assert_eq!(parse_renderer_choice(Some("wgpu")), RendererChoice::Wgpu);
+        assert_eq!(parse_renderer_choice(Some("DX12")), RendererChoice::Wgpu);
+        assert_eq!(parse_renderer_choice(Some("glow")), RendererChoice::Glow);
+        assert_eq!(parse_renderer_choice(Some("OpenGL")), RendererChoice::Glow);
+    }
 }

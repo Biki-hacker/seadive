@@ -2273,10 +2273,10 @@ mod tests {
         if !missing_moonshine_model_files(&model_dir).is_empty() {
             return Ok(());
         }
-        let wav_path = Path::new(
-            r"C:\Users\jharn\.gemini\antigravity\brain\8230e856-5dd5-453f-a81e-04b6c7100aff\scratch\bench_cmd.wav",
-        );
-        let Ok(wav) = fs::read(wav_path) else {
+        let Ok(wav_path) = std::env::var("SEADIVE_TEST_WAV") else {
+            return Ok(());
+        };
+        let Ok(wav) = fs::read(Path::new(&wav_path)) else {
             return Ok(());
         };
         let decoded = decode_pcm16_wav_to_f32(&wav)?;
@@ -2357,10 +2357,9 @@ mod tests {
         if !missing_moonshine_model_files(&model_dir).is_empty() {
             return Ok(());
         }
-        let wav_path = std::env::var("SEADIVE_TEST_WAV").unwrap_or_else(|_| {
-            r"C:\Users\jharn\.gemini\antigravity\brain\8230e856-5dd5-453f-a81e-04b6c7100aff\scratch\bench_cmd.wav"
-                .to_string()
-        });
+        let Ok(wav_path) = std::env::var("SEADIVE_TEST_WAV") else {
+            return Ok(());
+        };
         let Ok(wav) = fs::read(&wav_path) else {
             return Ok(());
         };

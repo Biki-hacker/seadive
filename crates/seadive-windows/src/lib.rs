@@ -32,8 +32,8 @@ pub use cpu::{
 pub use dpi::{enable_per_monitor_v2_dpi, virtual_screen_bounds, window_dpi};
 pub use drives::fixed_non_system_drive_roots;
 pub use dwm::{
-    WindowBackdrop, WindowChromeOptions, apply_window_chrome, system_prefers_reduced_motion,
-    system_uses_dark_mode,
+    WindowBackdrop, WindowChromeOptions, apply_window_chrome, show_error_dialog,
+    system_prefers_reduced_motion, system_uses_dark_mode,
 };
 pub use metrics::{ProcessResourceSnapshot, current_process_resources};
 pub use net::is_tcp_port_listening_local;

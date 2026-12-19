@@ -13,10 +13,10 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsWindow, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    IsWindow, MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 /// Supported Windows 11 Desktop Window Manager system backdrop materials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,36 +131,46 @@ pub fn apply_window_chrome(hwnd_raw: isize, opts: &WindowChromeOptions) -> bool 
         )
     };
 
-    let backdrop = opts.backdrop.to_dwm();
-    // SAFETY: `backdrop` is a stack `DWM_SYSTEMBACKDROP_TYPE` (`i32` ABI).
-    let _ = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&raw const backdrop).cast(),
-            size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
-        )
-    };
+    if opts.backdrop != WindowBackdrop::None {
+        let backdrop = opts.backdrop.to_dwm();
+        // SAFETY: `backdrop` is a stack `DWM_SYSTEMBACKDROP_TYPE` (`i32` ABI).
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const backdrop).cast(),
+                size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            )
+        };
+    }
 
-    let margins = if opts.extend_frame {
-        MARGINS {
+    if opts.extend_frame {
+        let margins = MARGINS {
             cxLeftWidth: -1,
             cxRightWidth: -1,
             cyTopHeight: -1,
             cyBottomHeight: -1,
-        }
-    } else {
-        MARGINS {
-            cxLeftWidth: 0,
-            cxRightWidth: 0,
-            cyTopHeight: 0,
-            cyBottomHeight: 0,
-        }
-    };
-    // SAFETY: `margins` is valid stack storage passed by pointer to `DwmExtendFrameIntoClientArea`.
-    let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+        };
+        // SAFETY: `margins` is valid stack storage passed by pointer to `DwmExtendFrameIntoClientArea`.
+        let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+    }
 
     primary_ok
+}
+
+/// Displays a modal Win32 error message box (useful for GUI builds without an attached console).
+pub fn show_error_dialog(title: &str, message: &str) {
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let msg_w: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: Both buffers are null-terminated UTF-16 slices alive for the synchronous dialog call.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 /// Reads the Windows per-user app theme preference (`AppsUseLightTheme`).

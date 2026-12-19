@@ -159,7 +159,7 @@ pub(crate) fn draw_frame(
             f.render_widget(input_widget, chunks[3]);
 
             let help = Paragraph::new(
-                " [Enter] Run/Steer | [F2] Voice | [F3] STT | [F4] Vision | [F5/Escx2] Stop | [F6] Mode | [F7] HF | [F8] Clear | [F9] Providers | [Ctrl+Q] Quit",
+                " [F1] Setup | [Enter] Run/Steer | [F2] Voice | [F3] STT | [F4] Vision | [F5] Stop | [F6] Mode | [F7] HF | [F8] Clear | [F9] Providers | [Ctrl+Q] Quit",
             )
             .style(Style::default().fg(Color::DarkGray));
             f.render_widget(help, chunks[4]);

@@ -353,6 +353,12 @@ pub(crate) fn write_doctor_report<W: Write>(
         "  cli_overrides: {}",
         format_list(&report.source.cli_overrides)
     )?;
+    if !report.source.config_file_loaded {
+        writeln!(
+            out,
+            "  hint: No config.toml loaded yet — run `seadive setup` (or launch `seadive ui`) to configure a provider."
+        )?;
+    }
     Ok(())
 }
 

@@ -207,10 +207,10 @@ fn hands_free_vad_to_moonshine_stream_reproduces_batch_transcript() {
         resolve_moonshine_model_dir,
     };
 
-    let wav_path = std::env::var("SEADIVE_TEST_WAV").unwrap_or_else(|_| {
-        r"C:\Users\jharn\.gemini\antigravity\brain\8230e856-5dd5-453f-a81e-04b6c7100aff\scratch\bench_cmd.wav"
-            .to_string()
-    });
+    let Ok(wav_path) = std::env::var("SEADIVE_TEST_WAV") else {
+        eprintln!("skipping: set SEADIVE_TEST_WAV to run this benchmark test");
+        return;
+    };
     let Ok(wav) = std::fs::read(Path::new(&wav_path)) else {
         eprintln!("skipping: missing test wav {wav_path}");
         return;

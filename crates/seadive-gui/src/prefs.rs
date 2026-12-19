@@ -72,6 +72,7 @@ pub struct GuiPrefs {
     pub sidebar_collapsed: bool,
     pub show_raw_logs: bool,
     pub use_mica: bool,
+    pub onboarding_completed: bool,
 }
 
 impl Default for GuiPrefs {
@@ -82,6 +83,7 @@ impl Default for GuiPrefs {
             sidebar_collapsed: false,
             show_raw_logs: false,
             use_mica: false,
+            onboarding_completed: false,
         }
     }
 }

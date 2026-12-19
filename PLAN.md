@@ -2565,7 +2565,7 @@ Debug live STT and Hands-Free mode failures in the current codebase: verify loca
 | `cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\check.ps1"` | PASS (`All checks passed.`, exit 0) |
 | `cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test.ps1"` | PASS (`cargo test --workspace` + `cargo nextest run --workspace`: 199 passed, 0 failed, 14 skipped, exit 0) |
 | `cargo build --release` | PASS (`Finished release profile ... in 57.03s`, exit 0) |
-| `target\release\seadive.exe voice transcribe "C:\Users\jharn\.gemini\antigravity\brain\8230e856-5dd5-453f-a81e-04b6c7100aff\scratch\bench_cmd.wav" --json` | PASS (`cold_load_ms=582`, `inference_ms=852`, `threads_used=6`, 22 tokens, exact transcript) |
+| `target\release\seadive.exe voice transcribe "<path-to-bench_cmd.wav>" --json` | PASS (`cold_load_ms=582`, `inference_ms=852`, `threads_used=6`, 22 tokens, exact transcript) |
 
 ### Build and lint
 

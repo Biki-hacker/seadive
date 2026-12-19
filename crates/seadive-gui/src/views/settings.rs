@@ -31,6 +31,7 @@ pub enum SettingsAction {
     DownloadIconDetect,
     RunBenchmark,
     RefreshDiagnostics,
+    OpenOnboarding,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -54,6 +55,7 @@ pub fn render(
     benchmark_result: Option<&Result<BenchmarkReport, String>>,
     memory_label: &str,
     mic_devices: u32,
+    renderer_label: &str,
 ) -> Vec<SettingsAction> {
     let mut actions = Vec::new();
 
@@ -524,8 +526,28 @@ pub fn render(
                     section_heading(ui, p, "About Seadive");
                     surface_card(ui, p, Margin::same(16), |ui| {
                         kv_row(ui, p, "Version", &format!("v{}", doctor.version));
-                        kv_row(ui, p, "Runtime", "Rust · eframe/glow · seadive-session (in-process)");
+                        kv_row(
+                            ui,
+                            p,
+                            "Runtime",
+                            &format!("Rust · {renderer_label} · seadive-session (in-process)"),
+                        );
                         kv_row(ui, p, "Design System", "Tactile Swiss v0.2 · Mineral Sea-Teal");
+                        ui.add_space(SPACE_2);
+                        ui.horizontal(|ui| {
+                            if button(
+                                ui,
+                                p,
+                                "Run Setup Wizard",
+                                Some(Icon::Sparkle),
+                                BtnVariant::Secondary,
+                                26.0,
+                            )
+                            .clicked()
+                            {
+                                actions.push(SettingsAction::OpenOnboarding);
+                            }
+                        });
                         ui.add_space(SPACE_2);
                         hairline(ui, p);
                         ui.add_space(SPACE_2);

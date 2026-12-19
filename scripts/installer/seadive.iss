@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #define MyAppVersion "0.1.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\seadive-v" + MyAppVersion + "-windows-x86_64"
@@ -28,7 +28,7 @@ WizardStyle=modern dynamic
 CloseApplications=yes
 RestartApplications=no
 ChangesEnvironment=yes
-MinVersion=10.0.17763
+MinVersion=10.0.18362
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

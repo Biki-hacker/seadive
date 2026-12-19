@@ -19,7 +19,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 publish = false
@@ -30,7 +30,7 @@ base64 = "0.23.1"
 blake3 = "1.8.9"
 clap = { version = "4.6.10", features = ["derive"] }
 crossterm = "0.29.0"
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "accesskit", "clipboard", "default_fonts", "links", "system_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "glow", "accesskit", "clipboard", "default_fonts", "links", "system_fonts"] }
 futures-util = "0.3.34"
 ndarray = "0.17.2"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-rustls", "api-24"] }

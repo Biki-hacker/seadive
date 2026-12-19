@@ -31,7 +31,7 @@ use crate::commands::{
     run_workflow_command, write_benchmark_report, write_doctor_report, write_observation,
     write_windows,
 };
-use crate::providers::{run_credentials_command, run_provider_command};
+use crate::providers::{run_credentials_command, run_provider_command, run_setup_command};
 use crate::tui::run_interactive_ui;
 use seadive_session::{build_doctor_report, collect_provider_env_keys, run_native_benchmarks};
 
@@ -232,6 +232,9 @@ pub enum Command {
         /// Enable continuous Hands-Free English listening (Silero VAD + Moonshine CPU).
         #[arg(long)]
         hands_free: bool,
+        /// Open the first-run setup wizard on launch.
+        #[arg(long)]
+        setup: bool,
         /// Local Chrome DevTools Protocol port for DOM inspection (0 disables).
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
@@ -242,6 +245,8 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = CliApprovalMode::Confirm)]
         mode: CliApprovalMode,
     },
+    /// Run the interactive first-time setup wizard (provider, API key, model, safety mode).
+    Setup,
     /// Manage and test the on-device CPU Moonshine speech-to-text engine.
     Voice {
         #[command(subcommand)]
@@ -583,11 +588,16 @@ where
             json,
         }) => run_history_command(&loaded.config, limit, task_id, json, out),
         Some(Command::Workflow { action }) => run_workflow_command(&loaded.config, action, out),
+        Some(Command::Setup) => {
+            let env_keys = collect_provider_env_keys(&env_lookup);
+            run_setup_command(loaded.config, config_path.as_deref(), &env_keys, out)
+        }
         Some(Command::Ui {
             vision,
             no_vision,
             no_som,
             hands_free,
+            setup,
             cdp_port,
             max_turns,
             mode,
@@ -608,6 +618,7 @@ where
                 cdp_port,
                 max_turns,
                 mode.into(),
+                setup || !loaded.source.config_file_loaded,
             )
         }
         Some(Command::Voice { action }) => {
@@ -628,11 +639,12 @@ where
                     9222,
                     0,
                     ApprovalMode::Confirm,
+                    !loaded.source.config_file_loaded,
                 );
             }
             writeln!(
                 out,
-                "Seadive v{} (Windows desktop automation runtime)\nRun `seadive ui`, `seadive provider list`, `seadive models`, `seadive doctor`, `seadive windows`, `seadive observe`, `seadive ask [--mode guide]`, `seadive history`, `seadive workflow`, `seadive voice`, `seadive vision`, or `seadive --help`.",
+                "Seadive v{} (Windows desktop automation runtime)\nRun `seadive setup`, `seadive ui`, `seadive provider list`, `seadive models`, `seadive doctor`, `seadive windows`, `seadive observe`, `seadive ask [--mode guide]`, `seadive history`, `seadive workflow`, `seadive voice`, `seadive vision`, or `seadive --help`.",
                 env!("CARGO_PKG_VERSION")
             )
             .context("failed to write CLI status output")?;

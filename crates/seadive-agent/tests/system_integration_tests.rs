@@ -221,7 +221,7 @@ async fn controlled_process_captures_output_verifies_exit_code_and_cancels() {
     // app names must fail cleanly in-process rather than spawning Explorer error dialogs.
     let bad_aumid = launch_application(
         "explorer.exe",
-        &["shell:AppsFolder\\Seadive.NonExistent_0000!App".to_string()],
+        &["shell:AppsFolder\\ZzzNoSuchPkg.NonExistent_0000!App".to_string()],
         None,
         None,
     )
@@ -230,14 +230,14 @@ async fn controlled_process_captures_output_verifies_exit_code_and_cancels() {
 
     let bad_scheme = launch_application(
         "explorer.exe",
-        &["seadive-nonexistent-scheme-xyz:".to_string()],
+        &["zzznosuchscheme-xyz:".to_string()],
         None,
         None,
     )
     .expect_err("unregistered protocol guess must fail before spawning explorer");
     assert_eq!(bad_scheme.failure_class(), FailureClass::Fatal);
 
-    let missing_app = launch_application("seadive_nonexistent_store_app_xyz", &[], None, None)
+    let missing_app = launch_application("zzz_nonexistent_store_app_xyz", &[], None, None)
         .expect_err("unknown app name must return fatal error");
     assert_eq!(missing_app.failure_class(), FailureClass::Fatal);
 
