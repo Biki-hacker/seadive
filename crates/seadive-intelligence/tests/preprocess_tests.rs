@@ -491,7 +491,13 @@ fn analyze_extracts_fast_paths_for_universal_os_and_web_actions() {
         })
     ));
     let close_win = analyze_prompt("Close Notepad");
-    assert!(close_win.fast_path.is_none());
+    assert!(matches!(
+        close_win.fast_path,
+        Some(FastPathIntent::CloseApp { ref app_query }) if app_query == "Notepad"
+    ));
+    assert!(close_win.has_close_intent);
+    assert!(close_win.app_intent.is_none());
+    assert!(close_win.bare_app_candidate.is_none());
 
     // Rust source filename must NOT trigger URL/browser intent.
     let rust_file = analyze_prompt("Read main.rs and explain it");
@@ -609,4 +615,72 @@ fn preprocess_handles_non_ascii_online_suffix_and_canvas_shapes() {
 
     let text_box = analyze_prompt("Click the text box and type hello");
     assert!(!text_box.requires_annotation);
+}
+
+#[test]
+fn analyze_handles_bare_app_names_close_off_and_negative_commands() {
+    for raw in ["Notepad", "notepad", "Calculator", "chrome"] {
+        let a = analyze_prompt(raw);
+        assert_eq!(a.bare_app_candidate.as_deref(), Some(raw));
+        assert!(
+            a.app_intent.is_none(),
+            "bare app must not pollute app_intent"
+        );
+        assert!(a.forbidden_tools.is_empty());
+        assert!(a.observation_plan.windows_only);
+    }
+
+    for non_app in [
+        "hello",
+        "thanks",
+        "stop",
+        "what?",
+        "notes.txt",
+        "youtube.com",
+    ] {
+        let a = analyze_prompt(non_app);
+        assert!(
+            a.bare_app_candidate.is_none(),
+            "{non_app} must not be bare app"
+        );
+    }
+
+    for tab_cmd in [
+        "close tab",
+        "close a tab",
+        "Close this tab",
+        "close chrome tab",
+    ] {
+        let a = analyze_prompt(tab_cmd);
+        assert!(
+            matches!(a.fast_path, Some(FastPathIntent::CloseTab)),
+            "{tab_cmd}: {a:?}"
+        );
+        assert!(a.has_close_intent);
+        assert!(a.observation_plan.need_cdp);
+    }
+
+    let turn_off = analyze_prompt("turn off Spotify");
+    assert!(matches!(
+        turn_off.fast_path,
+        Some(FastPathIntent::CloseApp { ref app_query }) if app_query == "Spotify"
+    ));
+    assert!(turn_off.has_close_intent);
+    assert!(turn_off.app_intent.is_none());
+
+    let neg = analyze_prompt("don't open notepad");
+    assert!(neg.is_negated);
+    assert!(neg.app_intent.is_none());
+    assert!(neg.bare_app_candidate.is_none());
+    assert!(neg.fast_path.is_none());
+
+    let wifi_off = analyze_prompt("turn off wifi");
+    assert!(wifi_off.fast_path.is_none());
+    let pc_off = analyze_prompt("shut down pc");
+    assert!(pc_off.fast_path.is_none());
+    let yt_tab = analyze_prompt("close youtube tab");
+    assert!(!matches!(
+        yt_tab.fast_path,
+        Some(FastPathIntent::CloseApp { .. })
+    ));
 }

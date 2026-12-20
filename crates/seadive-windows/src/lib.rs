@@ -6,6 +6,7 @@ pub mod audio;
 pub mod cpu;
 pub mod credentials;
 pub mod cursor;
+pub mod dpapi;
 pub mod dpi;
 pub mod drives;
 pub mod dwm;
@@ -35,6 +36,7 @@ pub use cursor::{
     AgentCursorHandle, hide_agent_cursor, last_agent_cursor_pos, move_agent_cursor,
     pulse_agent_cursor, shutdown_agent_cursor,
 };
+pub use dpapi::{protect_bytes, unprotect_bytes};
 pub use dpi::{enable_per_monitor_v2_dpi, virtual_screen_bounds, window_dpi};
 pub use drives::fixed_non_system_drive_roots;
 pub use dwm::{
@@ -57,7 +59,7 @@ pub use overlay::{
 };
 pub use uia::UiaClient;
 pub use window::{
-    DesktopIconInfo, active_window, cursor_position, enumerate_desktop_icons, enumerate_windows,
-    find_taskbar_window, focus_window, inspect_window, primary_monitor_rect, validate_window,
-    wait_for_window_event, window_capture_origin,
+    DesktopIconInfo, active_window, close_window, cursor_position, enumerate_desktop_icons,
+    enumerate_windows, find_taskbar_window, focus_window, inspect_window, primary_monitor_rect,
+    validate_window, wait_for_window_event, window_capture_origin,
 };

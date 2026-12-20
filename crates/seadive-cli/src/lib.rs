@@ -348,10 +348,10 @@ pub enum WorkflowAction {
     },
 }
 
-/// Subcommands for Windows Credential Manager secret storage.
+/// Subcommands for the shared DPAPI-encrypted multi-key store (`keys.dpapi`).
 #[derive(Debug, Subcommand)]
 pub enum CredentialAction {
-    /// Check whether a credential exists (never prints the secret).
+    /// Check whether at least one enabled key exists (never prints the secret).
     Status {
         /// Credential target name override.
         #[arg(long)]
@@ -360,7 +360,31 @@ pub enum CredentialAction {
         #[arg(long)]
         provider: Option<String>,
     },
-    /// Store an API key from standard input into Windows Credential Manager.
+    /// List saved keys (name, enabled state, priority order, masked hint) for a provider.
+    List {
+        /// Credential target name override.
+        #[arg(long)]
+        target: Option<String>,
+        /// Built-in preset ID/name or saved custom provider name.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Emit key metadata as formatted JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a named API key from standard input to `keys.dpapi` (enabled by default).
+    AddStdin {
+        /// Credential target name override.
+        #[arg(long)]
+        target: Option<String>,
+        /// Built-in preset ID/name or saved custom provider name.
+        #[arg(long)]
+        provider: Option<String>,
+        /// Display name for this API key (e.g. "Personal", "Backup").
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Store an API key from standard input into the shared DPAPI key store (`keys.dpapi`).
     SetStdin {
         /// Credential target name override.
         #[arg(long)]
@@ -368,9 +392,69 @@ pub enum CredentialAction {
         /// Built-in preset ID/name or saved custom provider name.
         #[arg(long)]
         provider: Option<String>,
+        /// Optional display name for this API key.
+        #[arg(long)]
+        name: Option<String>,
     },
-    /// Delete a stored credential from Windows Credential Manager.
+    /// Rename an existing saved API key by ID.
+    Rename {
+        /// Key ID from `seadive credentials list`.
+        #[arg(long)]
+        id: u64,
+        /// New display name for the key.
+        #[arg(long)]
+        name: String,
+        /// Credential target name override.
+        #[arg(long)]
+        target: Option<String>,
+        /// Built-in preset ID/name or saved custom provider name.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Toggle a saved API key ON by ID.
+    Enable {
+        /// Key ID from `seadive credentials list`.
+        #[arg(long)]
+        id: u64,
+        /// Credential target name override.
+        #[arg(long)]
+        target: Option<String>,
+        /// Built-in preset ID/name or saved custom provider name.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Toggle a saved API key OFF by ID (refuses to disable the last enabled key).
+    Disable {
+        /// Key ID from `seadive credentials list`.
+        #[arg(long)]
+        id: u64,
+        /// Credential target name override.
+        #[arg(long)]
+        target: Option<String>,
+        /// Built-in preset ID/name or saved custom provider name.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Reorder a saved API key up or down in failover priority order.
+    Move {
+        /// Key ID from `seadive credentials list`.
+        #[arg(long)]
+        id: u64,
+        /// Direction: `up` (higher priority) or `down` (lower priority).
+        #[arg(long)]
+        direction: String,
+        /// Credential target name override.
+        #[arg(long)]
+        target: Option<String>,
+        /// Built-in preset ID/name or saved custom provider name.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Delete a specific key by `--id` (or clear all keys for the provider when omitted).
     Delete {
+        /// Optional key ID from `seadive credentials list`.
+        #[arg(long)]
+        id: Option<u64>,
         /// Credential target name override.
         #[arg(long)]
         target: Option<String>,
@@ -552,6 +636,7 @@ where
                 .unwrap_or_else(|| resolve_saved_approval_mode(&loaded.config));
             run_ask_command(
                 &loaded.config,
+                config_path.as_deref(),
                 env_keys,
                 &instruction,
                 dry_run,
@@ -565,7 +650,7 @@ where
             )
         }
         Some(Command::Credentials { action }) => {
-            run_credentials_command(&loaded.config, action, out)
+            run_credentials_command(&loaded.config, config_path.as_deref(), action, out)
         }
         Some(Command::Provider { action }) => {
             let env_keys = collect_provider_env_keys(&env_lookup);

@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -35,9 +35,14 @@ pub struct RecoveryContext {
     pub error_detail: String,
 }
 
-/// Abstract credential resolver (Windows Credential Manager, env, or test double).
+/// Abstract credential resolver (DPAPI key store, env, or test double).
 pub trait CredentialSource: Send + Sync {
     fn resolve_api_key(&self, target: &str) -> Result<String, IntelligenceError>;
+
+    /// Resolves ordered enabled API keys for automatic failover (quota/auth/server errors).
+    fn resolve_api_keys(&self, target: &str) -> Result<Vec<String>, IntelligenceError> {
+        Ok(vec![self.resolve_api_key(target)?])
+    }
 
     /// Resolves an optional API key for local/auth-optional endpoints without failing when absent.
     fn resolve_optional_api_key(&self, target: &str) -> Result<Option<String>, IntelligenceError> {
@@ -45,6 +50,18 @@ pub trait CredentialSource: Send + Sync {
             Ok(key) if key.trim().is_empty() => Ok(None),
             Ok(key) => Ok(Some(key)),
             Err(IntelligenceError::ProviderUnavailable { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Resolves ordered optional enabled API keys for local/auth-optional endpoints.
+    fn resolve_optional_api_keys(&self, target: &str) -> Result<Vec<String>, IntelligenceError> {
+        match self.resolve_api_keys(target) {
+            Ok(keys) => Ok(keys
+                .into_iter()
+                .filter(|key| !key.trim().is_empty())
+                .collect()),
+            Err(IntelligenceError::ProviderUnavailable { .. }) => Ok(Vec::new()),
             Err(err) => Err(err),
         }
     }
@@ -99,7 +116,8 @@ pub struct OpenAiProvider {
     models_url: String,
     auth_optional: bool,
     is_anthropic: bool,
-    cached_api_key: RwLock<Option<String>>,
+    cached_api_keys: RwLock<Vec<String>>,
+    active_key_index: AtomicUsize,
     schema_mode: AtomicU8,
     supports_stream: AtomicBool,
     thinking_enabled: AtomicBool,
@@ -715,7 +733,8 @@ impl OpenAiProvider {
             models_url,
             auth_optional,
             is_anthropic,
-            cached_api_key: RwLock::new(None),
+            cached_api_keys: RwLock::new(Vec::new()),
+            active_key_index: AtomicUsize::new(0),
             schema_mode: AtomicU8::new(SCHEMA_MODE_STRICT),
             supports_stream: AtomicBool::new(true),
             thinking_enabled: AtomicBool::new(true),
@@ -729,48 +748,68 @@ impl OpenAiProvider {
         self.vision_enabled.store(enabled, Ordering::Relaxed);
     }
 
+    fn resolve_cached_api_keys(
+        &self,
+        force_refresh: bool,
+    ) -> Result<Vec<Option<String>>, IntelligenceError> {
+        if !force_refresh
+            && let Ok(guard) = self.cached_api_keys.read()
+            && !guard.is_empty()
+        {
+            return Ok(guard.iter().cloned().map(Some).collect());
+        }
+        if self.auth_optional {
+            let raw_keys = self
+                .credentials
+                .resolve_optional_api_keys(&self.config.credential_target)?;
+            let clean_keys: Vec<String> = raw_keys
+                .into_iter()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+                .collect();
+            if clean_keys.is_empty() {
+                if let Ok(mut guard) = self.cached_api_keys.write() {
+                    guard.clear();
+                }
+                return Ok(vec![None]);
+            }
+            if let Ok(mut guard) = self.cached_api_keys.write() {
+                if *guard != clean_keys {
+                    self.active_key_index.store(0, Ordering::Relaxed);
+                }
+                *guard = clean_keys.clone();
+            }
+            return Ok(clean_keys.into_iter().map(Some).collect());
+        }
+        let raw_keys = self
+            .credentials
+            .resolve_api_keys(&self.config.credential_target)?;
+        let clean_keys: Vec<String> = raw_keys
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        if clean_keys.is_empty() {
+            return Err(IntelligenceError::AuthenticationFailed {
+                detail: "no enabled API keys configured for this provider".to_string(),
+            });
+        }
+        if let Ok(mut guard) = self.cached_api_keys.write() {
+            if *guard != clean_keys {
+                self.active_key_index.store(0, Ordering::Relaxed);
+            }
+            *guard = clean_keys.clone();
+        }
+        Ok(clean_keys.into_iter().map(Some).collect())
+    }
+
     fn resolve_cached_api_key(
         &self,
         force_refresh: bool,
     ) -> Result<Option<String>, IntelligenceError> {
-        if !force_refresh
-            && let Ok(guard) = self.cached_api_key.read()
-            && let Some(cached) = guard.as_deref()
-            && !cached.is_empty()
-        {
-            return Ok(Some(cached.to_string()));
-        }
-        if self.auth_optional {
-            let opt = self
-                .credentials
-                .resolve_optional_api_key(&self.config.credential_target)?;
-            if let Some(fresh) = opt {
-                let clean = fresh.trim();
-                if clean.is_empty() {
-                    return Ok(None);
-                }
-                let owned = clean.to_string();
-                if let Ok(mut guard) = self.cached_api_key.write() {
-                    *guard = Some(owned.clone());
-                }
-                return Ok(Some(owned));
-            }
-            return Ok(None);
-        }
-        let fresh = self
-            .credentials
-            .resolve_api_key(&self.config.credential_target)?;
-        let clean = fresh.trim();
-        if clean.is_empty() {
-            return Err(IntelligenceError::AuthenticationFailed {
-                detail: "resolved API key is empty".to_string(),
-            });
-        }
-        let owned = clean.to_string();
-        if let Ok(mut guard) = self.cached_api_key.write() {
-            *guard = Some(owned.clone());
-        }
-        Ok(Some(owned))
+        let keys = self.resolve_cached_api_keys(force_refresh)?;
+        let idx = self.active_key_index.load(Ordering::Relaxed) % keys.len().max(1);
+        Ok(keys.into_iter().nth(idx).flatten())
     }
 
     /// Pre-warms DNS resolution, TCP socket, TLS 1.3 session, and HTTP/2 ALPN multiplexing
@@ -865,9 +904,12 @@ impl OpenAiProvider {
             return Err(IntelligenceError::Cancelled);
         }
 
-        let mut api_key = self.resolve_cached_api_key(false)?;
+        let mut keys = self.resolve_cached_api_keys(false)?;
+        let start_idx = self.active_key_index.load(Ordering::Relaxed) % keys.len().max(1);
+        let mut key_offset = 0usize;
+        let mut api_key = keys[start_idx].clone();
         let timeout = Duration::from_millis(self.config.timeout_ms.max(100));
-        let mut refreshed_key_after_401 = false;
+        let mut refreshed_keys_from_store = false;
         let mut compat_downgrades = 0u8;
         let mut force_non_stream_once = false;
 
@@ -1035,23 +1077,62 @@ impl OpenAiProvider {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
-                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    if !refreshed_key_after_401 {
-                        refreshed_key_after_401 = true;
-                        if let Ok(fresh) = self.resolve_cached_api_key(true)
-                            && fresh != api_key
+                if status == StatusCode::UNAUTHORIZED
+                    || status == StatusCode::FORBIDDEN
+                    || status == StatusCode::PAYMENT_REQUIRED
+                {
+                    let err_text = read_response_text_cancellable(resp, timeout, cancel)
+                        .await
+                        .unwrap_or_default();
+                    if key_offset + 1 < keys.len() {
+                        key_offset += 1;
+                        let next_idx = (start_idx + key_offset) % keys.len();
+                        api_key = keys[next_idx].clone();
+                        self.active_key_index.store(next_idx, Ordering::Relaxed);
+                        tracing::info!(
+                            status = status.as_u16(),
+                            key_index = next_idx,
+                            "API key rejected/exhausted; failing over to next enabled key"
+                        );
+                        continue 'compat_retry;
+                    }
+                    if !refreshed_keys_from_store {
+                        refreshed_keys_from_store = true;
+                        if let Ok(fresh_keys) = self.resolve_cached_api_keys(true)
+                            && fresh_keys != keys
                         {
-                            api_key = fresh;
+                            keys = fresh_keys;
+                            key_offset = 0;
+                            let next_idx =
+                                self.active_key_index.load(Ordering::Relaxed) % keys.len().max(1);
+                            api_key = keys[next_idx].clone();
                             continue 'compat_retry;
                         }
                     }
-                    return Err(IntelligenceError::AuthenticationFailed {
-                        detail: format!("HTTP {}", status.as_u16()),
-                    });
+                    let detail = if err_text.trim().is_empty() {
+                        format!("HTTP {}", status.as_u16())
+                    } else {
+                        format!("HTTP {}: {}", status.as_u16(), truncate_detail(&err_text))
+                    };
+                    return Err(IntelligenceError::AuthenticationFailed { detail });
                 }
 
                 if is_retryable_status(status) {
                     let text = read_response_text_cancellable(resp, timeout, cancel).await?;
+                    // Immediately fail over to the next enabled key on quota/rate-limit/server errors
+                    // before sleeping through retries on the same exhausted key.
+                    if key_offset + 1 < keys.len() {
+                        key_offset += 1;
+                        let next_idx = (start_idx + key_offset) % keys.len();
+                        api_key = keys[next_idx].clone();
+                        self.active_key_index.store(next_idx, Ordering::Relaxed);
+                        tracing::info!(
+                            status = status.as_u16(),
+                            key_index = next_idx,
+                            "API key hit rate/quota/server error; failing over to next enabled key"
+                        );
+                        continue 'compat_retry;
+                    }
                     if attempt < self.config.max_retries {
                         tracing::debug!(
                             status = status.as_u16(),
@@ -1082,13 +1163,34 @@ impl OpenAiProvider {
 
                 if !status.is_success() {
                     let text = read_response_text_cancellable(resp, timeout, cancel).await?;
+                    let lower_err = text.to_ascii_lowercase();
+                    if key_offset + 1 < keys.len()
+                        && (lower_err.contains("insufficient_quota")
+                            || lower_err.contains("quota")
+                            || lower_err.contains("billing")
+                            || lower_err.contains("rate_limit")
+                            || lower_err.contains("invalid_api_key")
+                            || lower_err.contains("api key not valid")
+                            || lower_err.contains("api_key_invalid"))
+                    {
+                        key_offset += 1;
+                        let next_idx = (start_idx + key_offset) % keys.len();
+                        api_key = keys[next_idx].clone();
+                        self.active_key_index.store(next_idx, Ordering::Relaxed);
+                        tracing::info!(
+                            status = status.as_u16(),
+                            key_index = next_idx,
+                            "API key error payload indicated quota/auth failure; failing over"
+                        );
+                        continue 'compat_retry;
+                    }
                     // Automatic graceful compatibility fallback on HTTP 400 / 422 if an arbitrary
                     // OpenAI-compatible proxy rejects `reasoning_effort`, `json_schema`, or `stream`.
                     if (status == StatusCode::BAD_REQUEST
                         || status == StatusCode::UNPROCESSABLE_ENTITY)
                         && compat_downgrades < 4
                     {
-                        let lower = text.to_ascii_lowercase();
+                        let lower = lower_err;
                         if active_schema_mode == SCHEMA_MODE_STRICT
                             && (lower.contains("json_schema")
                                 || lower.contains("response_format")

@@ -1,59 +1,39 @@
-# Seadive v0.1.3
+# Seadive v0.1.4
 
-Release **v0.1.3** focuses on agent execution speed, targeting reliability, and
-Windows GUI GPU stability—adding parallel wave execution, unified `element_id`
-targeting, native `SendInput` mouse actuation, event-driven browser navigation
-and window waiting, faster UIA tree queries, and automatic `wgpu` → `glow`
-crash recovery.
+Release **v0.1.4** introduces a shared Windows DPAPI-encrypted multi-key store
+with automatic API key failover across GUI and CLI, deterministic close fast
+paths (`CloseTab`, `CloseWindow`, `CloseApp`), stronger steering/loop guards,
+and CI test stability fixes.
 
-## What's new in v0.1.3
+## What's new in v0.1.4
 
-- **Parallel wave execution & faster turn loop:** Independent plan steps (such
-  as app launches, non-conflicting filesystem operations, and distinct browser
-  tabs) now run in concurrent waves while preserving safety checks, barriers,
-  and output order. Start Menu app lookups overlap with observation, screenshot
-  downscaling overlaps with OCR/ONNX Set-of-Marks grounding, and stuck-loop
-  thresholds are tightened (`3` repeated plans, `3` consecutive failures, `2`
-  vision-only retries).
-- **Unified `element_id` targeting:** Assigns non-overlapping integer IDs
-  across Set-of-Marks detections, UIA elements, and CDP DOM elements
-  (expanded from `32` to `96` DOM elements). Actions targeting a DOM
-  `element_id` automatically route to CDP browser actions, and UIA/SoM IDs
-  resolve cleanly in execution and annotation overlays.
-- **Native `SendInput` mouse actuation & UIA Invoke-first clicks:** Switches
-  mouse clicking, dragging, and scrolling to native `SendInput` with
-  multi-monitor virtual-desktop absolute coordinates
-  (`MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE`) and shorter key-combo
-  dwell (`15 ms`). Left-clicks on `UiaElement` targets try UIA `Invoke` (then
-  `Select`) before falling back to screen coordinates.
-- **Faster Windows observation & event-driven waits:** UIA tree walks use a
-  single cross-process `FindAllBuildCache` query for interactive controls before
-  falling back to BFS, secondary-monitor windows skip unnecessary primary
-  monitor captures, launched app waits use `SetWinEventHook` instead of blind
-  sleep polling, and executable lookup checks Windows `App Paths` registry keys.
-- **Event-driven CDP navigation & Chrome 136+ profile handling:** Subscribes to
-  `Page.enable` load events (`Page.loadEventFired`,
-  `Page.domContentEventFired`, `Page.frameStoppedLoading`) instead of tight
-  `Runtime.evaluate` polling. When CDP is enabled, Chromium launches with
-  Seadive's persistent automation `--user-data-dir` and
-  `--remote-debugging-port` (required on Chrome 136+), while still stripping
-  `--guest` and falling back to the primary logged-in profile when CDP is off.
-- **Non-fatal `run_process` exit codes:** Returns `exit_code`, `stdout`, and
-  `stderr` directly to the planner so commands with meaningful non-zero codes
-  (such as `findstr`, `rg`, and `robocopy`) no longer trigger false fatal turn
-  failures.
-- **GUI GPU adapter selection & automatic `glow` fallback:** Prefers DirectX 12
-  integrated GPUs first (then discrete DX12, Vulkan, GL, and WARP) to avoid
-  hybrid-GPU Vulkan device-lost errors. Logs `wgpu` device-lost diagnostics and
-  records `wgpu_fallback_version` in GUI preferences so future `Auto` launches
-  on the same version switch to `glow` after a `wgpu` renderer panic.
-- **LLM latency, prompt caching & parser ergonomics:** Streams chat request JSON
-  directly without cloning screenshot bytes into a `serde_json::Value` tree,
-  offloads PNG encoding with `tokio::task::block_in_place`, adds Anthropic
-  ephemeral `cache_control` for system prompts (with automatic downgrade if
-  rejected), adds a compact strict-schema turn prompt, and normalizes common
-  model shorthands (`keys` strings, bare `{x,y}` targets, `element_id`, and
-  action aliases).
+- **Shared DPAPI-encrypted multi-key store (`keys.dpapi`):** Moves provider API
+  keys into a local Windows DPAPI-encrypted file beside `config.toml`, shared
+  by both the desktop GUI and CLI. Each provider now supports multiple named
+  keys with masked display hints, enable/disable toggles, priority reordering,
+  renaming, deletion, and a guard preventing disabling the last enabled key.
+  - **GUI:** Updated Providers view and onboarding with full multi-key
+    management controls (toggle switches, reorder arrows, inline rename,
+    add/delete, and last-enabled-key warning modal).
+  - **CLI:** Added `seadive credentials list`, `add-stdin`, `rename`, `enable`,
+    `disable`, `move`, and per-ID `delete`, plus updated `status` and
+    `set-stdin --name`.
+- **Automatic API key failover:** Automatically rotates to the next enabled API
+  key in priority order on HTTP `401`/`403`/`402`, retryable rate-limit or
+  server errors, and quota/billing/invalid-key error payloads before retrying
+  an exhausted key.
+- **Deterministic close fast paths & bare app detection:** Adds `CloseTab`,
+  `CloseWindow`, and `CloseApp` fast paths backed by direct loopback CDP
+  `/json/close/{target_id}` and polite Win32 `WM_CLOSE`, broader close-intent
+  detection (`turn off`, `shut off`, `end task`, `kill`), leading-negation
+  guards (prevents accidental fast paths on `"don't open..."` / `"do not..."`),
+  and bare app candidate matching.
+- **Steering reset, duplicate-step guard & submit confirmation:** Mid-flight
+  steering with a new goal resets per-goal loop state cleanly (with
+  `pending_steer_ack` tracking), blocks duplicate launches/navigations/sent
+  messages, and checks message submission before completing.
+- **CI test stability:** Serializes parallel notch window tests and polls
+  `WindowFromPoint` for hit-test settling on loaded Windows runners.
 
 ## Download assets
 
@@ -70,6 +50,9 @@ The GitHub Release publishes:
 - Target platform: Windows 10 (1903+) / Windows 11 x64 (compatible with Intel,
   AMD, and Windows ARM64 x64 emulation) with Microsoft Visual C++ 2015–2022
   Redistributable (x64).
+- API keys stored in `keys.dpapi` are encrypted for the current Windows user
+  account via DPAPI (`CryptProtectData`); they are never written to
+  `config.toml` or printed in full by the UI/CLI.
 - Desktop GUI uses `eframe/wgpu` (preferring DirectX 12 integrated GPU, then
   discrete DX12, Vulkan, GL, and WARP) and automatically falls back to `glow`
   (OpenGL) if needed (`SEADIVE_GUI_RENDERER=wgpu|glow` overrides).

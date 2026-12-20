@@ -3,7 +3,7 @@ use std::path::Path;
 
 use seadive_core::{DesktopError, Rect, ScreenPoint, WindowId, WindowInfo};
 use windows::Win32::Foundation::{
-    CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE,
+    CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -22,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    MSG, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, WS_EX_TRANSPARENT,
+    MSG, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_REMOVE, PeekMessageW, PostMessageW,
+    QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    TranslateMessage, WM_CLOSE, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
@@ -60,6 +60,18 @@ pub fn validate_window(id: WindowId) -> Result<HWND, DesktopError> {
         return Err(DesktopError::WindowNotFound { id });
     }
     Ok(hwnd)
+}
+
+/// Requests polite window closure by posting `WM_CLOSE` to `id` (triggers app Save prompts normally).
+pub fn close_window(id: WindowId) -> Result<(), DesktopError> {
+    let hwnd = validate_window(id)?;
+    // SAFETY: `hwnd` was validated by `validate_window`; `WM_CLOSE` takes zero parameters.
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|e| {
+        DesktopError::PlatformError {
+            operation: "PostMessageW(WM_CLOSE)",
+            detail: e.to_string(),
+        }
+    })
 }
 
 fn is_window_cloaked(hwnd: HWND) -> bool {

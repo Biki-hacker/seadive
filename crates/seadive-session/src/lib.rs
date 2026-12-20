@@ -5,6 +5,7 @@
 
 pub mod controller;
 pub mod diagnostics;
+pub mod key_store;
 pub mod providers;
 pub mod updater;
 pub mod voice;
@@ -20,13 +21,21 @@ pub use diagnostics::{
     build_vision_status_report, build_voice_status_report, format_user_error,
     persist_task_execution, run_native_benchmarks, transcribe_wav_file,
 };
+pub use key_store::{
+    KeyStoreError, ProviderKeyMeta, add_provider_key, clear_provider_keys, delete_provider_key,
+    list_enabled_api_keys, list_provider_keys, mask_api_key, move_provider_key,
+    rename_provider_key, resolve_keys_path, set_provider_key_enabled,
+};
 pub use providers::{
     EnvCredResolver, ModelsTarget, ProviderSummary, ProviderTarget, active_provider_display_name,
-    add_custom_provider_in_config, build_provider_summaries, collect_provider_env_keys,
-    contains_ascii_ignore_case, credential_status, delete_credential, fetch_models_for_target,
-    filter_listed_models, remove_custom_provider_in_config, resolve_credential_target_arg,
-    resolve_env_key_for_provider, resolve_key_for_provider, resolve_models_target,
-    store_credential, switch_provider_in_config,
+    add_custom_provider_in_config, add_custom_provider_in_config_at, build_provider_summaries,
+    build_provider_summaries_at, collect_provider_env_keys, contains_ascii_ignore_case,
+    credential_status, credential_status_at, delete_credential, delete_credential_at,
+    fetch_models_for_target, fetch_models_for_target_at, filter_listed_models,
+    remove_custom_provider_in_config, remove_custom_provider_in_config_at,
+    resolve_credential_target_arg, resolve_env_key_for_provider, resolve_key_for_provider,
+    resolve_keys_for_provider_at, resolve_models_target, store_credential, store_credential_at,
+    switch_provider_in_config,
 };
 pub use updater::{
     GITHUB_REPO, LATEST_RELEASE_URL, ReleaseAssetInfo, ReleaseCheckResult, UpdateInstallReport,

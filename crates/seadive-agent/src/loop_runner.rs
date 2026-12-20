@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,9 +32,10 @@ use seadive_runtime::{CancelToken, RuntimeError, TaskControl};
 use seadive_safety::{ApprovalHandler, AuditEntry};
 use seadive_windows::{
     DesktopIconInfo, OverlayActions, OverlayCue, OverlayIntent, OverlayTarget,
-    choose_highlight_shape, cursor_position, enumerate_windows, focus_window,
+    choose_highlight_shape, close_window, cursor_position, enumerate_windows, focus_window,
     is_uri_scheme_registered, match_installed_start_app, poll_left_click_inside_rect,
-    resolve_browser_executable, resolve_known_folder_executable,
+    resolve_app_path_registry, resolve_browser_executable, resolve_known_folder_executable,
+    validate_window,
 };
 
 /// Configuration for iterative observe -> plan -> execute runs.
@@ -249,7 +251,8 @@ impl crate::orchestrator::Orchestrator {
         let mut missing_outcome_rejections = 0usize;
         let mut close_confirmation_requests = 0usize;
         let mut pending_close_state: Option<u64> = None;
-        let mut close_guard = CloseGuard::new(instruction);
+        let mut active_instruction = instruction.to_string();
+        let mut close_guard = CloseGuard::new(&active_instruction);
         let mut tool_guard_rejections = 0usize;
         let mut pre_draw_frame: Option<PreDrawSnapshot> = None;
         let mut prev_frame_cache: Option<PrevFrameCache> = None;
@@ -257,21 +260,59 @@ impl crate::orchestrator::Orchestrator {
         let mut suppress_next_vision = false;
         let mut cached_desktop_icons: Option<Vec<DesktopIconInfo>> = None;
         let mut cached_taskbar_items: Option<Vec<(String, Rect)>> = None;
-        // Parse prompt intent ONCE per task (zero OS calls, reused across Turn 0 and all turns).
-        let analysis = analyze_prompt(instruction);
+        let mut launched_targets: HashMap<String, Instant> = HashMap::new();
+        let mut last_navigated_url: Option<String> = None;
+        let mut last_typed_text: Option<String> = None;
+        let mut sent_text_signatures: HashSet<String> = HashSet::new();
+        let mut submit_confirmation_requests = 0usize;
+        let mut analysis = analyze_prompt(&active_instruction);
         let drawing_app_query = if analysis.app_intent.is_none()
             && analysis.browser_intent.is_none()
             && analysis.requires_drawing
         {
-            extract_drawing_app_query(instruction)
+            extract_drawing_app_query(&active_instruction)
         } else {
             None
         };
-        let prelaunch_app_query = analysis
+        let mut prelaunch_app_query = analysis
             .app_intent
             .as_ref()
-            .map(|a| a.app_query.as_str())
-            .or(drawing_app_query);
+            .map(|a| a.app_query.clone())
+            .or_else(|| drawing_app_query.map(str::to_string));
+        let mut bare_app_query = analysis.bare_app_candidate.clone();
+
+        macro_rules! apply_steer_reset {
+            ($new_goal:expr) => {{
+                let next_goal: String = $new_goal;
+                turn_notes.push(format!("previous_task_before_steer: {active_instruction}"));
+                active_instruction = next_goal;
+                analysis = analyze_prompt(&active_instruction);
+                prelaunch_app_query = analysis.app_intent.as_ref().map(|a| a.app_query.clone());
+                bare_app_query = analysis.bare_app_candidate.clone();
+                close_guard = CloseGuard::new(&active_instruction);
+                pending_close_state = None;
+                close_confirmation_requests = 0;
+                missing_outcome_rejections = 0;
+                tool_guard_rejections = 0;
+                visual_verification_required = false;
+                visual_verification_confirmed = false;
+                overlay_verification_pending = false;
+                ink_verification_blocked = false;
+                pre_draw_frame = None;
+                repeated_plan_runs = 0;
+                previous_plan_sig = None;
+                previous_context_sig = None;
+                consecutive_failed_turns = 0;
+                consecutive_vision_requests = 0;
+                suppress_next_vision = false;
+                next_turn_needs_vision = observer.vision_enabled();
+                launched_targets.clear();
+                last_navigated_url = None;
+                last_typed_text = None;
+                sent_text_signatures.clear();
+                submit_confirmation_requests = 0;
+            }};
+        }
 
         // Turn-0 zero-observe deterministic fast paths (no UIA, no CDP, no WGC, no LLM).
         if !config.guide_mode
@@ -489,7 +530,7 @@ impl crate::orchestrator::Orchestrator {
                     error: Some("task cancelled".to_string()),
                 };
             }
-            if let Err(err_msg) = self
+            let steered_prompt = match self
                 .consume_pending_steering(
                     task_id,
                     &mut turn_notes,
@@ -502,15 +543,21 @@ impl crate::orchestrator::Orchestrator {
                 )
                 .await
             {
-                return AgentLoopReport {
-                    task_id,
-                    final_state: TaskState::Cancelled,
-                    summary,
-                    turns_executed: turn.saturating_sub(1),
-                    steps: all_steps,
-                    audit: all_audit,
-                    error: Some(err_msg),
-                };
+                Ok(p) => p,
+                Err(err_msg) => {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Cancelled,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(err_msg),
+                    };
+                }
+            };
+            if let Some(new_goal) = steered_prompt {
+                apply_steer_reset!(new_goal);
             }
             if control.is_paused() {
                 continue;
@@ -521,7 +568,7 @@ impl crate::orchestrator::Orchestrator {
             let prefer_full_monitor_this_turn = overlay_verification_pending
                 || (turn == 1
                     && (analysis.observation_plan.need_full_monitor
-                        || prompt_needs_desktop_capture(instruction)));
+                        || prompt_needs_desktop_capture(&active_instruction)));
             next_turn_needs_vision = false;
             let effective_prefer_dom = prefer_dom_over_vision;
             let suppress_uia_vision = suppress_next_vision;
@@ -567,20 +614,25 @@ impl crate::orchestrator::Orchestrator {
                 prefer_full_monitor_this_turn,
                 cancel,
             );
+            let app_lookup_query = prelaunch_app_query.as_deref().or(bare_app_query.as_deref());
             let app_lookup_fut = async {
-                if let Some(app_q) = prelaunch_app_query {
+                if let Some(app_q) = app_lookup_query {
                     let q = app_q.to_string();
                     tokio::task::spawn_blocking(move || {
-                        match_installed_start_app(&q).ok().flatten()
+                        (
+                            match_installed_start_app(&q).ok().flatten(),
+                            resolve_app_path_registry(&q),
+                        )
                     })
                     .await
                     .ok()
-                    .flatten()
+                    .unwrap_or((None, None))
                 } else {
-                    None
+                    (None, None)
                 }
             };
-            let (obs_res, prefetched_start_entry) = tokio::join!(observe_fut, app_lookup_fut);
+            let (obs_res, (prefetched_start_entry, prefetched_reg_path)) =
+                tokio::join!(observe_fut, app_lookup_fut);
             let mut snapshot = match obs_res {
                 Ok(s) => s,
                 Err(err) => {
@@ -616,21 +668,287 @@ impl crate::orchestrator::Orchestrator {
             }
             let mut resolved_app_open_win: Option<(seadive_core::WindowId, String, bool)> = None;
             let mut resolved_app_start_entry = None;
-            if let Some(app_q) = prelaunch_app_query {
+            let mut resolved_app_reg_path: Option<PathBuf> = None;
+            if let Some(app_q) = app_lookup_query {
                 if let Some(w) = resolve_open_window_for_query(&snapshot.observation.windows, app_q)
                 {
                     resolved_app_open_win = Some((w.id, w.title.clone(), w.is_foreground));
                 } else {
                     resolved_app_start_entry = prefetched_start_entry;
+                    resolved_app_reg_path = prefetched_reg_path;
                 }
             }
 
-            // Turn-1 windows-only deterministic fast path for explicit "open <app>", "open <url>", "search <q> on <site>",
+            // Turn-1 windows-only deterministic fast path for explicit "open <app>", bare "<app>",
+            // "close tab/window/<app>", "open <url>", "search <q> on <site>",
             // plus immediate Turn-0 pre-launch for multi-step app prompts ("Open Steam, go to...", "Draw a sun in MS Paint").
-            if turn == 1 && !config.guide_mode {
+            if turn == 1 && !config.guide_mode && !analysis.is_negated {
                 let mut fast_step: Option<(ActionStep, String)> = None;
                 let mut prelaunch_only_step: Option<(ActionStep, String, bool)> = None;
                 if !analysis.requires_annotation
+                    && !analysis.requires_drawing
+                    && let Some(fp) = &analysis.fast_path
+                    && matches!(
+                        fp,
+                        FastPathIntent::CloseTab
+                            | FastPathIntent::CloseWindow
+                            | FastPathIntent::CloseApp { .. }
+                    )
+                {
+                    match fp {
+                        FastPathIntent::CloseTab => {
+                            if let Some(br) = &snapshot.browser {
+                                let port = br.port;
+                                let tid = br.target_id.clone();
+                                let close_res = seadive_browser::close_browser_target(
+                                    port,
+                                    &tid,
+                                    Duration::from_secs(3),
+                                    cancel,
+                                )
+                                .await;
+                                if close_res.is_ok() {
+                                    tokio::time::sleep(Duration::from_millis(80)).await;
+                                    let still_exists = seadive_browser::discover_targets(
+                                        port,
+                                        Duration::from_secs(2),
+                                        cancel,
+                                    )
+                                    .await
+                                    .ok()
+                                    .is_some_and(|list| list.iter().any(|t| t.id == tid));
+                                    if !still_exists {
+                                        return AgentLoopReport {
+                                            task_id,
+                                            final_state: TaskState::Completed,
+                                            summary: "Closed active browser tab".to_string(),
+                                            turns_executed: 0,
+                                            steps: all_steps,
+                                            audit: all_audit,
+                                            error: None,
+                                        };
+                                    }
+                                    turn_notes.push(
+                                        "turn 0 close_browser_target succeeded but tab still appears in /json/list; confirm before closing anything else"
+                                            .to_string(),
+                                    );
+                                }
+                            } else if let Some(win) = [
+                                "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc",
+                                "zen",
+                            ]
+                            .iter()
+                            .find_map(|b| {
+                                resolve_open_window_for_query(&snapshot.observation.windows, b)
+                            }) {
+                                let prev_title = win.title.clone();
+                                let prev_id = win.id;
+                                let steps_to_run = if win.is_foreground {
+                                    vec![ActionStep {
+                                        id: ActionId(1),
+                                        action: ActionKind::PressKey {
+                                            keys: vec!["ctrl".to_string(), "w".to_string()],
+                                        },
+                                        timeout_ms: 2_000,
+                                        verification: VerificationSpec::None,
+                                    }]
+                                } else {
+                                    vec![
+                                        ActionStep {
+                                            id: ActionId(1),
+                                            action: ActionKind::FocusWindow { window: prev_id },
+                                            timeout_ms: 2_000,
+                                            verification: VerificationSpec::WindowActive {
+                                                window: prev_id,
+                                            },
+                                        },
+                                        ActionStep {
+                                            id: ActionId(2),
+                                            action: ActionKind::PressKey {
+                                                keys: vec!["ctrl".to_string(), "w".to_string()],
+                                            },
+                                            timeout_ms: 2_000,
+                                            verification: VerificationSpec::None,
+                                        },
+                                    ]
+                                };
+                                let report = self
+                                    .execute_plan_with_control(
+                                        task_id,
+                                        steps_to_run.clone(),
+                                        executor,
+                                        approver,
+                                        control,
+                                    )
+                                    .await;
+                                all_steps.extend(steps_to_run);
+                                all_audit.extend(report.audit);
+                                tokio::time::sleep(Duration::from_millis(180)).await;
+                                let after_wins = tokio::task::spawn_blocking(|| {
+                                    enumerate_windows().unwrap_or_default()
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let tab_changed = after_wins
+                                    .iter()
+                                    .find(|w| w.id == prev_id)
+                                    .is_none_or(|w| w.title != prev_title);
+                                if report.final_state == TaskState::Completed && tab_changed {
+                                    return AgentLoopReport {
+                                        task_id,
+                                        final_state: TaskState::Completed,
+                                        summary: "Closed active browser tab".to_string(),
+                                        turns_executed: 0,
+                                        steps: all_steps,
+                                        audit: all_audit,
+                                        error: None,
+                                    };
+                                }
+                                turn_notes.push(
+                                    "turn 0 Ctrl+W did not visibly change the browser window title; verify tab state before retrying"
+                                        .to_string(),
+                                );
+                            } else {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Failed,
+                                    summary: "No open browser tab found".to_string(),
+                                    turns_executed: 0,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some(
+                                        "No open browser window/tab was found to close."
+                                            .to_string(),
+                                    ),
+                                };
+                            }
+                        }
+                        FastPathIntent::CloseWindow => {
+                            let target = snapshot
+                                .observation
+                                .target_window
+                                .as_ref()
+                                .or(snapshot.observation.active_window.as_ref());
+                            let Some(win) = target else {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Failed,
+                                    summary: "No active window to close".to_string(),
+                                    turns_executed: 0,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some("No active foreground window found.".to_string()),
+                                };
+                            };
+                            let win_id = win.id;
+                            let win_title = win.title.clone();
+                            let win_proc = win
+                                .process_name
+                                .as_deref()
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            if matches!(
+                                win_proc.as_str(),
+                                "seadive.exe"
+                                    | "seadive-gui.exe"
+                                    | "windowsterminal.exe"
+                                    | "openconsole.exe"
+                                    | "conhost.exe"
+                                    | "powershell.exe"
+                                    | "pwsh.exe"
+                                    | "cmd.exe"
+                            ) {
+                                turn_notes.push(format!(
+                                    "turn 0 close skipped protected active window `{win_title}`"
+                                ));
+                            } else {
+                                let closed = tokio::task::spawn_blocking(move || {
+                                    let res = close_window(win_id);
+                                    if res.is_err() {
+                                        return false;
+                                    }
+                                    let deadline = Instant::now() + Duration::from_millis(900);
+                                    while Instant::now() < deadline {
+                                        if validate_window(win_id).is_err() {
+                                            return true;
+                                        }
+                                        let _ = seadive_windows::wait_for_window_event(
+                                            Duration::from_millis(120),
+                                        );
+                                    }
+                                    validate_window(win_id).is_err()
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if closed {
+                                    return AgentLoopReport {
+                                        task_id,
+                                        final_state: TaskState::Completed,
+                                        summary: format!("Closed `{win_title}`"),
+                                        turns_executed: 0,
+                                        steps: all_steps,
+                                        audit: all_audit,
+                                        error: None,
+                                    };
+                                }
+                                turn_notes.push(format!(
+                                    "turn 0 sent WM_CLOSE to `{win_title}` but window is still open (possible Save/confirmation prompt)"
+                                ));
+                            }
+                        }
+                        FastPathIntent::CloseApp { app_query } => {
+                            let Some(win) = resolve_open_window_for_query(
+                                &snapshot.observation.windows,
+                                app_query,
+                            ) else {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Completed,
+                                    summary: format!("`{app_query}` is not currently open"),
+                                    turns_executed: 0,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: None,
+                                };
+                            };
+                            let win_id = win.id;
+                            let win_title = win.title.clone();
+                            let closed = tokio::task::spawn_blocking(move || {
+                                let res = close_window(win_id);
+                                if res.is_err() {
+                                    return false;
+                                }
+                                let deadline = Instant::now() + Duration::from_millis(1_200);
+                                while Instant::now() < deadline {
+                                    if validate_window(win_id).is_err() {
+                                        return true;
+                                    }
+                                    let _ = seadive_windows::wait_for_window_event(
+                                        Duration::from_millis(120),
+                                    );
+                                }
+                                validate_window(win_id).is_err()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if closed {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Completed,
+                                    summary: format!("Closed `{win_title}`"),
+                                    turns_executed: 0,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: None,
+                                };
+                            }
+                            turn_notes.push(format!(
+                                "turn 0 sent WM_CLOSE to `{win_title}` but window is still open (possible Save/confirmation prompt)"
+                            ));
+                        }
+                        _ => {}
+                    }
+                } else if !analysis.requires_annotation
                     && !analysis.requires_drawing
                     && let Some(FastPathIntent::WebSearch {
                         url, query, engine, ..
@@ -656,7 +974,7 @@ impl crate::orchestrator::Orchestrator {
                             browser.supports_cdp,
                             config,
                             Some(url.as_str()),
-                            Some(instruction),
+                            Some(&active_instruction),
                         );
                         fast_step = Some((
                             ActionStep {
@@ -674,8 +992,11 @@ impl crate::orchestrator::Orchestrator {
                     }
                 } else if !analysis.requires_annotation
                     && !analysis.requires_drawing
-                    && let Some(app_int) = &analysis.app_intent
-                    && app_int.pure_open_only
+                    && (analysis
+                        .app_intent
+                        .as_ref()
+                        .is_some_and(|a| a.pure_open_only)
+                        || bare_app_query.is_some())
                 {
                     if let Some((win_id, ref win_title, _)) = resolved_app_open_win {
                         fast_step = Some((
@@ -700,6 +1021,47 @@ impl crate::orchestrator::Orchestrator {
                                 verification: VerificationSpec::None,
                             },
                             format!("Launched `{}`", entry.name),
+                        ));
+                    } else if let Some(reg_exe) = &resolved_app_reg_path {
+                        let label = reg_exe
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("app");
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::LaunchApp {
+                                    executable: reg_exe.to_string_lossy().into_owned(),
+                                    args: Vec::new(),
+                                    working_dir: None,
+                                },
+                                timeout_ms: 5_000,
+                                verification: VerificationSpec::None,
+                            },
+                            format!("Launched `{label}`"),
+                        ));
+                    } else if let Some(browser) = &resolved_browser_info
+                        && bare_app_query.is_some()
+                    {
+                        let args = build_browser_launch_args(
+                            &browser.executable,
+                            browser.supports_cdp,
+                            config,
+                            None,
+                            Some(&active_instruction),
+                        );
+                        fast_step = Some((
+                            ActionStep {
+                                id: ActionId(1),
+                                action: ActionKind::LaunchApp {
+                                    executable: browser.executable.to_string_lossy().into_owned(),
+                                    args,
+                                    working_dir: None,
+                                },
+                                timeout_ms: 5_000,
+                                verification: VerificationSpec::None,
+                            },
+                            format!("Opened {}", browser.name),
                         ));
                     }
                 } else if !analysis.requires_annotation
@@ -741,7 +1103,7 @@ impl crate::orchestrator::Orchestrator {
                             browser.supports_cdp,
                             config,
                             br_int.url_hint.as_deref(),
-                            Some(instruction),
+                            Some(&active_instruction),
                         );
                         let desc = match &br_int.url_hint {
                             Some(url) => format!("Opened {url} in {}", browser.name),
@@ -897,13 +1259,13 @@ impl crate::orchestrator::Orchestrator {
                                 && let Some(crate::executor::ActionOutput::Launched(app)) =
                                     report.outputs.first()
                                 && app.pid > 0
-                                && let Some(q) = prelaunch_app_query
+                                && let Some(q) = prelaunch_app_query.as_deref()
                             {
                                 if let Some(win_id) = wait_for_launched_app_window(
                                     app.pid,
                                     q,
                                     &existing_ids,
-                                    Duration::from_millis(1_500),
+                                    Duration::from_millis(3_500),
                                     cancel,
                                 )
                                 .await
@@ -1041,7 +1403,7 @@ impl crate::orchestrator::Orchestrator {
             }
             let (desktop_hints, desktop_icon_pairs) = build_desktop_icons_hint(
                 &snapshot.observation,
-                instruction,
+                &active_instruction,
                 analysis.observation_plan.need_desktop_icons,
                 &mut cached_desktop_icons,
                 &mut cached_taskbar_items,
@@ -1100,7 +1462,7 @@ impl crate::orchestrator::Orchestrator {
                     true,
                     config,
                     None,
-                    Some(instruction),
+                    Some(&active_instruction),
                 );
                 if !cdp_args.is_empty()
                     && let Ok(args_json) = serde_json::to_string(&cdp_args)
@@ -1240,7 +1602,7 @@ impl crate::orchestrator::Orchestrator {
             }
 
             let mut ctx = build_compact_context_with_analysis(
-                instruction,
+                &active_instruction,
                 &analysis,
                 &snapshot.observation,
                 &recent_window,
@@ -1384,7 +1746,7 @@ impl crate::orchestrator::Orchestrator {
             // Re-check pause/steering that arrived during observation/SoM before calling the LLM.
             match control.wait_if_paused_or_steered().await {
                 Ok(true) => {
-                    if let Err(err_msg) = self
+                    match self
                         .consume_pending_steering(
                             task_id,
                             &mut turn_notes,
@@ -1397,15 +1759,19 @@ impl crate::orchestrator::Orchestrator {
                         )
                         .await
                     {
-                        return AgentLoopReport {
-                            task_id,
-                            final_state: TaskState::Cancelled,
-                            summary,
-                            turns_executed: turn.saturating_sub(1),
-                            steps: all_steps,
-                            audit: all_audit,
-                            error: Some(err_msg),
-                        };
+                        Ok(Some(new_goal)) => apply_steer_reset!(new_goal),
+                        Ok(None) => {}
+                        Err(err_msg) => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary,
+                                turns_executed: turn.saturating_sub(1),
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(err_msg),
+                            };
+                        }
                     }
                     if max_turns > 0
                         && turn >= turn_budget
@@ -1469,7 +1835,7 @@ impl crate::orchestrator::Orchestrator {
                             error: Some("task cancelled".to_string()),
                         };
                     }
-                    if let Err(err_msg) = self
+                    match self
                         .consume_pending_steering(
                             task_id,
                             &mut turn_notes,
@@ -1482,15 +1848,19 @@ impl crate::orchestrator::Orchestrator {
                         )
                         .await
                     {
-                        return AgentLoopReport {
-                            task_id,
-                            final_state: TaskState::Cancelled,
-                            summary,
-                            turns_executed: turn.saturating_sub(1),
-                            steps: all_steps,
-                            audit: all_audit,
-                            error: Some(err_msg),
-                        };
+                        Ok(Some(new_goal)) => apply_steer_reset!(new_goal),
+                        Ok(None) => {}
+                        Err(err_msg) => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary,
+                                turns_executed: turn.saturating_sub(1),
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(err_msg),
+                            };
+                        }
                     }
                     if max_turns > 0
                         && turn >= turn_budget
@@ -1549,7 +1919,7 @@ impl crate::orchestrator::Orchestrator {
             // Check if the user paused or steered while waiting for the model response.
             match control.wait_if_paused_or_steered().await {
                 Ok(true) => {
-                    if let Err(err_msg) = self
+                    match self
                         .consume_pending_steering(
                             task_id,
                             &mut turn_notes,
@@ -1562,15 +1932,19 @@ impl crate::orchestrator::Orchestrator {
                         )
                         .await
                     {
-                        return AgentLoopReport {
-                            task_id,
-                            final_state: TaskState::Cancelled,
-                            summary,
-                            turns_executed: turn.saturating_sub(1),
-                            steps: all_steps,
-                            audit: all_audit,
-                            error: Some(err_msg),
-                        };
+                        Ok(Some(new_goal)) => apply_steer_reset!(new_goal),
+                        Ok(None) => {}
+                        Err(err_msg) => {
+                            return AgentLoopReport {
+                                task_id,
+                                final_state: TaskState::Cancelled,
+                                summary,
+                                turns_executed: turn.saturating_sub(1),
+                                steps: all_steps,
+                                audit: all_audit,
+                                error: Some(err_msg),
+                            };
+                        }
                     }
                     turn += 1;
                     if max_turns > 0 && turn_budget < max_turns + max_turn_budget_extensions {
@@ -1603,6 +1977,21 @@ impl crate::orchestrator::Orchestrator {
                 }
             }
 
+            if control.has_pending_steering() || control.is_cancelled() {
+                if control.is_cancelled() {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Cancelled,
+                        summary,
+                        turns_executed: turn.saturating_sub(1),
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some("task cancelled".to_string()),
+                    };
+                }
+                turn += 1;
+                continue;
+            }
             summary = turn_plan.summary.clone();
             resolve_element_id_targets(&mut turn_plan.steps, &ctx, &snapshot.observation);
             emit(AgentEvent::Planned {
@@ -1782,7 +2171,7 @@ impl crate::orchestrator::Orchestrator {
                 match wait_res {
                     Ok(true) => {
                         turn_notes.push(format!("asked_user: {question}"));
-                        if let Err(err_msg) = self
+                        match self
                             .consume_pending_steering(
                                 task_id,
                                 &mut turn_notes,
@@ -1795,15 +2184,19 @@ impl crate::orchestrator::Orchestrator {
                             )
                             .await
                         {
-                            return AgentLoopReport {
-                                task_id,
-                                final_state: TaskState::Cancelled,
-                                summary,
-                                turns_executed: turn,
-                                steps: all_steps,
-                                audit: all_audit,
-                                error: Some(err_msg),
-                            };
+                            Ok(Some(new_goal)) => apply_steer_reset!(new_goal),
+                            Ok(None) => {}
+                            Err(err_msg) => {
+                                return AgentLoopReport {
+                                    task_id,
+                                    final_state: TaskState::Cancelled,
+                                    summary,
+                                    turns_executed: turn,
+                                    steps: all_steps,
+                                    audit: all_audit,
+                                    error: Some(err_msg),
+                                };
+                            }
                         }
                         turn += 1;
                         if turn_budget < max_turns + max_turn_budget_extensions {
@@ -2477,7 +2870,7 @@ impl crate::orchestrator::Orchestrator {
                 &turn_plan.steps,
                 &snapshot.observation,
                 snapshot.browser.as_ref(),
-                instruction,
+                &active_instruction,
                 &close_guard,
             ) {
                 tool_guard_rejections += 1;
@@ -2493,6 +2886,36 @@ impl crate::orchestrator::Orchestrator {
                     };
                 }
                 turn_notes.push(format!("turn {turn} rejected BEFORE execution: {reason}"));
+                next_turn_needs_vision = observer.vision_enabled();
+                if max_turns > 0
+                    && turn >= turn_budget
+                    && turn_budget < max_turns + max_turn_budget_extensions
+                {
+                    turn_budget += 1;
+                }
+                turn += 1;
+                continue;
+            }
+            if let Err(dup_reason) = check_duplicate_step_guard(
+                &turn_plan.steps,
+                &launched_targets,
+                last_navigated_url.as_deref(),
+                snapshot.browser.as_ref().map(|b| b.url.as_str()),
+                &sent_text_signatures,
+            ) {
+                tool_guard_rejections += 1;
+                if tool_guard_rejections > 3 {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Completed,
+                        summary,
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: None,
+                    };
+                }
+                turn_notes.push(format!("turn {turn} duplicate blocked: {dup_reason}"));
                 next_turn_needs_vision = observer.vision_enabled();
                 if max_turns > 0
                     && turn >= turn_budget
@@ -2645,15 +3068,22 @@ impl crate::orchestrator::Orchestrator {
                     if had_explicit_capture {
                         next_turn_needs_vision = true;
                     }
-                    let close_request = instruction_has_close_intent(instruction);
+                    let close_request = instruction_has_close_intent(&active_instruction);
                     let close_state =
                         close_state_signature(&snapshot.observation, snapshot.browser.as_ref());
                     close_guard.record_executed(
                         executed_slice,
                         &all_audit[turn_audit_start..],
                         &snapshot.observation,
-                        instruction,
+                        &active_instruction,
                         close_state,
+                    );
+                    record_executed_signatures(
+                        executed_slice,
+                        &mut launched_targets,
+                        &mut last_navigated_url,
+                        &mut last_typed_text,
+                        &mut sent_text_signatures,
                     );
                     if control.has_pending_steering() || control.is_paused() {
                         if max_turns > 0 && turn_budget < max_turns + max_turn_budget_extensions {
@@ -2733,6 +3163,62 @@ impl crate::orchestrator::Orchestrator {
                         if visual_verification_required && !visual_verification_confirmed {
                             request_final_visual_verification!();
                         }
+                        let has_enter_or_send = executed_slice.iter().any(|s| {
+                            matches!(s.verification, VerificationSpec::None)
+                                && match &s.action {
+                                    ActionKind::PressKey { keys } => keys.iter().any(|k| {
+                                        k.eq_ignore_ascii_case("enter")
+                                            || k.eq_ignore_ascii_case("return")
+                                    }),
+                                    ActionKind::TypeText { text, .. }
+                                    | ActionKind::BrowserType { text, .. } => text.contains('\n'),
+                                    _ => false,
+                                }
+                        });
+                        let has_type_and_click = executed_slice.iter().any(|s| {
+                            matches!(
+                                s.action,
+                                ActionKind::TypeText { .. } | ActionKind::BrowserType { .. }
+                            )
+                        }) && executed_slice.iter().any(|s| {
+                            matches!(
+                                s.action,
+                                ActionKind::Click { .. } | ActionKind::BrowserClick { .. }
+                            )
+                        });
+                        let needs_submit_verify = !turn_plan.blocked
+                            && submit_confirmation_requests < 1
+                            && (has_enter_or_send || has_type_and_click);
+                        if needs_submit_verify {
+                            submit_confirmation_requests += 1;
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {
+                                    return AgentLoopReport {
+                                        task_id,
+                                        final_state: TaskState::Cancelled,
+                                        summary,
+                                        turns_executed: turn,
+                                        steps: all_steps,
+                                        audit: all_audit,
+                                        error: Some("task cancelled".to_string()),
+                                    };
+                                }
+                                () = tokio::time::sleep(Duration::from_millis(160)) => {}
+                            }
+                            turn_notes.push(format!(
+                                "turn {turn} needs confirmation: verify the updated screen/DOM confirms the action succeeded before returning done:true — do NOT repeat already-executed typing/sending/clicking"
+                            ));
+                            next_turn_needs_vision = observer.vision_enabled();
+                            if max_turns > 0
+                                && turn >= turn_budget
+                                && turn_budget < max_turns + max_turn_budget_extensions
+                            {
+                                turn_budget += 1;
+                            }
+                            turn += 1;
+                            continue;
+                        }
                         return AgentLoopReport {
                             task_id,
                             final_state: TaskState::Completed,
@@ -2753,7 +3239,7 @@ impl crate::orchestrator::Orchestrator {
                         executed_slice,
                         &all_audit[turn_audit_start..],
                         &snapshot.observation,
-                        instruction,
+                        &active_instruction,
                         close_state,
                     );
                     let verified_steps: Vec<ActionStep> = executed_slice
@@ -2864,12 +3350,13 @@ impl crate::orchestrator::Orchestrator {
         all_steps: &mut Vec<ActionStep>,
         all_audit: &mut Vec<AuditEntry>,
         sink: Option<&dyn AgentEventSink>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let emit = |event: AgentEvent| {
             if let Some(s) = sink {
                 s.on_event(event);
             }
         };
+        let mut latest_context_steer: Option<String> = None;
         for raw in control.drain_steering() {
             match parse_steering_command(&raw) {
                 SteeringCommand::Abort => {
@@ -2981,12 +3468,115 @@ impl crate::orchestrator::Orchestrator {
                 SteeringCommand::ContextSteer(prompt) => {
                     if !prompt.is_empty() {
                         turn_notes.push(format!("user_steering: {prompt}"));
-                        emit(AgentEvent::Steered { note: prompt });
+                        emit(AgentEvent::Steered {
+                            note: prompt.clone(),
+                        });
+                        latest_context_steer = Some(prompt);
                     }
                 }
             }
         }
-        Ok(())
+        Ok(latest_context_steer)
+    }
+}
+
+fn normalize_launch_key(executable: &str, args: &[String]) -> String {
+    let exe = executable.trim().to_ascii_lowercase();
+    let args_norm: Vec<String> = args.iter().map(|a| a.trim().to_ascii_lowercase()).collect();
+    format!("{exe}|{}", args_norm.join("\x1f"))
+}
+
+fn normalize_url_key(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn check_duplicate_step_guard(
+    steps: &[ActionStep],
+    launched_targets: &HashMap<String, Instant>,
+    last_navigated_url: Option<&str>,
+    current_browser_url: Option<&str>,
+    sent_text_signatures: &HashSet<String>,
+) -> Result<(), String> {
+    let now = Instant::now();
+    for step in steps {
+        match &step.action {
+            ActionKind::LaunchApp {
+                executable, args, ..
+            } => {
+                let key = normalize_launch_key(executable, args);
+                if launched_targets
+                    .get(&key)
+                    .is_some_and(|when| now.duration_since(*when) < Duration::from_secs(10))
+                {
+                    return Err(format!(
+                        "`{executable}` was already launched moments ago in this task; wait/observe its window instead of opening a second instance or tab"
+                    ));
+                }
+            }
+            ActionKind::BrowserNavigate { url, .. } => {
+                let norm = normalize_url_key(url);
+                let cur_norm = current_browser_url.map(normalize_url_key);
+                if last_navigated_url.is_some_and(|prev| prev == norm)
+                    && cur_norm.as_deref() == Some(norm.as_str())
+                {
+                    return Err(format!(
+                        "browser already navigated to `{url}` and is currently on it; do NOT reload/open it again"
+                    ));
+                }
+            }
+            ActionKind::TypeText { text, .. } | ActionKind::BrowserType { text, .. } => {
+                let norm = text.trim().to_ascii_lowercase();
+                if norm.chars().count() >= 3 && sent_text_signatures.contains(&norm) {
+                    return Err(
+                        "that exact text was already typed and submitted earlier in this task; inspect the chat/page instead of sending it twice"
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn record_executed_signatures(
+    steps: &[ActionStep],
+    launched_targets: &mut HashMap<String, Instant>,
+    last_navigated_url: &mut Option<String>,
+    last_typed_text: &mut Option<String>,
+    sent_text_signatures: &mut HashSet<String>,
+) {
+    let now = Instant::now();
+    for step in steps {
+        match &step.action {
+            ActionKind::LaunchApp {
+                executable, args, ..
+            } => {
+                launched_targets.insert(normalize_launch_key(executable, args), now);
+            }
+            ActionKind::BrowserNavigate { url, .. } => {
+                *last_navigated_url = Some(normalize_url_key(url));
+            }
+            ActionKind::TypeText { text, .. } | ActionKind::BrowserType { text, .. } => {
+                let norm = text.trim().to_ascii_lowercase();
+                if norm.chars().count() >= 3 {
+                    if text.contains('\n') {
+                        sent_text_signatures.insert(norm.clone());
+                    }
+                    *last_typed_text = Some(norm);
+                }
+            }
+            ActionKind::PressKey { keys }
+                if keys.iter().any(|k| {
+                    k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return")
+                }) =>
+            {
+                if let Some(prev) = last_typed_text.take() {
+                    sent_text_signatures.insert(prev);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -3085,5 +3675,125 @@ async fn wait_for_launched_app_window(
             () = cancel.cancelled() => return None,
             _ = tokio::task::spawn_blocking(move || seadive_windows::wait_for_window_event(wait_for)) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_step_guard_blocks_repeated_launch_navigate_and_sent_message() {
+        let mut launched = HashMap::new();
+        let mut last_url = None;
+        let mut last_typed = None;
+        let mut sent_texts = HashSet::new();
+
+        let launch_step = ActionStep {
+            id: ActionId(1),
+            action: ActionKind::LaunchApp {
+                executable: "chrome.exe".to_string(),
+                args: vec!["https://en.wikipedia.org".to_string()],
+                working_dir: None,
+            },
+            timeout_ms: 4_000,
+            verification: VerificationSpec::None,
+        };
+        assert!(
+            check_duplicate_step_guard(
+                std::slice::from_ref(&launch_step),
+                &launched,
+                None,
+                None,
+                &sent_texts
+            )
+            .is_ok()
+        );
+        record_executed_signatures(
+            std::slice::from_ref(&launch_step),
+            &mut launched,
+            &mut last_url,
+            &mut last_typed,
+            &mut sent_texts,
+        );
+        assert!(
+            check_duplicate_step_guard(
+                std::slice::from_ref(&launch_step),
+                &launched,
+                None,
+                None,
+                &sent_texts
+            )
+            .is_err()
+        );
+
+        let nav_step = ActionStep {
+            id: ActionId(2),
+            action: ActionKind::BrowserNavigate {
+                endpoint_port: 9222,
+                target_id: None,
+                url: "https://en.wikipedia.org/wiki/Rust".to_string(),
+            },
+            timeout_ms: 5_000,
+            verification: VerificationSpec::None,
+        };
+        record_executed_signatures(
+            std::slice::from_ref(&nav_step),
+            &mut launched,
+            &mut last_url,
+            &mut last_typed,
+            &mut sent_texts,
+        );
+        assert!(
+            check_duplicate_step_guard(
+                std::slice::from_ref(&nav_step),
+                &launched,
+                last_url.as_deref(),
+                Some("https://en.wikipedia.org/wiki/Rust/"),
+                &sent_texts
+            )
+            .is_err()
+        );
+
+        let type_step = ActionStep {
+            id: ActionId(3),
+            action: ActionKind::TypeText {
+                target: None,
+                text: "Hey friend!".to_string(),
+            },
+            timeout_ms: 2_000,
+            verification: VerificationSpec::None,
+        };
+        let enter_step = ActionStep {
+            id: ActionId(4),
+            action: ActionKind::PressKey {
+                keys: vec!["enter".to_string()],
+            },
+            timeout_ms: 2_000,
+            verification: VerificationSpec::None,
+        };
+        record_executed_signatures(
+            &[type_step.clone(), enter_step],
+            &mut launched,
+            &mut last_url,
+            &mut last_typed,
+            &mut sent_texts,
+        );
+        assert!(
+            check_duplicate_step_guard(&[type_step], &launched, None, None, &sent_texts).is_err()
+        );
+        let different_text = ActionStep {
+            id: ActionId(5),
+            action: ActionKind::TypeText {
+                target: None,
+                text: "Another message".to_string(),
+            },
+            timeout_ms: 2_000,
+            verification: VerificationSpec::None,
+        };
+        assert!(
+            check_duplicate_step_guard(&[different_text], &launched, None, None, &sent_texts)
+                .is_ok()
+        );
     }
 }

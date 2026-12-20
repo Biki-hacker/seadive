@@ -990,6 +990,40 @@ pub fn format_timestamp_compact(ts_ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Tactile sliding on/off toggle switch (returns `true` when clicked).
+pub fn toggle_switch(ui: &mut Ui, p: &ColorPalette, on: bool, tooltip: &str) -> Response {
+    let desired = vec2(38.0, 21.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    let hovered = resp.hovered();
+    let track_bg = if on {
+        if hovered { p.accent_hover } else { p.accent }
+    } else if hovered {
+        lerp_color(p.bg_recessed, p.text_primary, 0.08)
+    } else {
+        p.bg_recessed
+    };
+    let border = if on { p.accent } else { p.border_strong };
+    let r = desired.y * 0.5;
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, r, track_bg);
+        painter.rect_stroke(rect, r, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        let knob_x = if on {
+            rect.right() - r
+        } else {
+            rect.left() + r
+        };
+        let knob_col = if on {
+            p.text_on_accent
+        } else {
+            p.text_secondary
+        };
+        painter.circle_filled(pos2(knob_x, rect.center().y), r - 3.0, knob_col);
+    }
+    resp.on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> YYYY-MM-DD UTC).
 const fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;

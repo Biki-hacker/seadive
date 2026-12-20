@@ -321,7 +321,7 @@ pub fn format_user_error(raw: &str) -> String {
         || lower.contains("authentication failed")
     {
         return format!(
-            "Authentication failed (HTTP 401): open Providers ([F9] in UI) or check `base_url`/`model` in %APPDATA%\\Seadive\\config.toml and verify your API key via `seadive credentials status`. ({raw})"
+            "Authentication failed (HTTP 401): open Providers ([F9] in UI) or check `base_url`/`model` in %APPDATA%\\Seadive\\config.toml and verify your enabled keys via `seadive credentials list`. ({raw})"
         );
     }
     if lower.contains("http 429") || lower.contains("status 429") || lower.contains("rate limit") {

@@ -31,6 +31,7 @@ pub enum Icon {
     Close,
     AlertTriangle,
     ChevronRight,
+    ChevronUp,
     ChevronDown,
     Sun,
     Moon,
@@ -269,6 +270,9 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32, str
         }
         Icon::ChevronRight => {
             poly(&[(9.2, 6.0), (15.4, 12.0), (9.2, 18.0)]);
+        }
+        Icon::ChevronUp => {
+            poly(&[(6.0, 15.4), (12.0, 9.2), (18.0, 15.4)]);
         }
         Icon::ChevronDown => {
             poly(&[(6.0, 9.2), (12.0, 15.4), (18.0, 9.2)]);

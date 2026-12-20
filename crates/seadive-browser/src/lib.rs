@@ -1332,3 +1332,55 @@ pub async fn locate_active_browser_element_screen_rect(
     };
     Ok(rect)
 }
+
+/// Closes a Chromium page target directly via loopback CDP `/json/close/{target_id}`
+/// (works even when the browser window does not hold focus) and evicts it from the pool.
+pub async fn close_browser_target(
+    port: u16,
+    target_id: &str,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<(), BrowserError> {
+    if port == 0 {
+        return Err(BrowserError::InvalidArgument {
+            reason: "CDP port must be non-zero".to_string(),
+        });
+    }
+    let clean_id = target_id.trim();
+    if clean_id.is_empty()
+        || !clean_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(BrowserError::InvalidArgument {
+            reason: format!("invalid CDP target id `{target_id}`"),
+        });
+    }
+    if cancel.is_cancelled() {
+        return Err(BrowserError::Cancelled);
+    }
+
+    // Evict pooled session first so we do not hold a dead WebSocket to the closing target.
+    if let Some((_, session)) = take_pooled_entry(port, Some(clean_id), false).await {
+        let _ = tokio::time::timeout(Duration::from_millis(150), session.close()).await;
+    }
+
+    let url = format!("http://127.0.0.1:{port}/json/close/{clean_id}");
+    let client = loopback_http_client();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let resp = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+        res = tokio::time::timeout_at(deadline, client.get(&url).send()) => match res {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(BrowserError::CdpUnavailable { detail: e.to_string() }),
+            Err(_) => return Err(BrowserError::Timeout { timeout_ms: timeout.as_millis() as u64 }),
+        }
+    };
+    if !resp.status().is_success() {
+        return Err(BrowserError::TargetNotFound {
+            detail: format!("CDP /json/close/{clean_id} returned HTTP {}", resp.status()),
+        });
+    }
+    Ok(())
+}

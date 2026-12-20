@@ -372,7 +372,7 @@ fn render_welcome(
             p,
             Icon::Key,
             p.success,
-            "Your keys stay on your PC — encrypted in Windows Credential Manager, never written to config.toml.",
+            "Your keys stay on your PC — encrypted locally with Windows DPAPI (keys.dpapi), shared by GUI and CLI, never written to config.toml.",
         );
         ui.add_space(6.0);
         bullet_row(

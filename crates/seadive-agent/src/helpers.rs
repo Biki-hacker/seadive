@@ -282,6 +282,10 @@ pub(crate) fn classify_close_chord(keys: &[String]) -> Option<CloseChord> {
 }
 
 pub(crate) fn instruction_has_close_intent(instruction: &str) -> bool {
+    let lower = instruction.to_ascii_lowercase();
+    if lower.contains("turn off") || lower.contains("shut off") || lower.contains("end task") {
+        return true;
+    }
     instruction
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|token| !token.is_empty())
@@ -294,6 +298,7 @@ pub(crate) fn instruction_has_close_intent(instruction: &str) -> bool {
                 || token.eq_ignore_ascii_case("shut")
                 || token.eq_ignore_ascii_case("shutdown")
                 || token.eq_ignore_ascii_case("terminate")
+                || token.eq_ignore_ascii_case("kill")
         })
 }
 

@@ -13,12 +13,12 @@ use seadive_memory::{MemoryStore, TaskDetail, TaskRecord, WorkflowRecord, defaul
 use seadive_runtime::CancelToken;
 use seadive_safety::ApprovalMode;
 use seadive_session::{
-    BenchmarkReport, DoctorReport, ProviderSummary, ProviderTarget, ReleaseCheckResult,
-    SessionEvent, SessionState, UpdateInstallReport, VisionStatusReport, VoiceStatusReport,
-    build_doctor_report, build_provider_summaries, build_vision_status_report,
-    build_voice_status_report, check_latest_release, install_release_update,
-    prepare_moonshine_model, record_command_history, run_native_benchmarks, spawn_restarted_app,
-    toggle_hands_free_mode, toggle_voice_capture,
+    BenchmarkReport, DoctorReport, KeyStoreError, ProviderSummary, ProviderTarget,
+    ReleaseCheckResult, SessionEvent, SessionState, UpdateInstallReport, VisionStatusReport,
+    VoiceStatusReport, build_doctor_report, build_provider_summaries_at,
+    build_vision_status_report, build_voice_status_report, check_latest_release,
+    install_release_update, prepare_moonshine_model, record_command_history, run_native_benchmarks,
+    spawn_restarted_app, toggle_hands_free_mode, toggle_voice_capture,
 };
 use seadive_windows::{
     WindowBackdrop, WindowChromeOptions, apply_window_chrome, is_windows_11_or_newer,
@@ -140,6 +140,7 @@ pub struct SeadiveGuiApp {
     api_key_draft: Option<ApiKeyDraft>,
     custom_draft: Option<CustomProviderDraft>,
     provider_confirm_remove: Option<String>,
+    last_enabled_key_modal: bool,
 
     // History state
     history_tasks: Vec<TaskRecord>,
@@ -257,8 +258,11 @@ impl SeadiveGuiApp {
             });
 
         session.spawn_warmup(&rt, bridge_tx.clone(), false);
-        let provider_summaries =
-            build_provider_summaries(&session.active_config, &session.env_keys);
+        let provider_summaries = build_provider_summaries_at(
+            &session.active_config,
+            &session.env_keys,
+            session.config_path.as_deref(),
+        );
 
         let initial_dark = prefs.theme_mode.resolves_dark(system_dark);
         let initial_reduced = prefs.motion_mode.is_reduced(system_reduced);
@@ -332,6 +336,7 @@ impl SeadiveGuiApp {
             api_key_draft: None,
             custom_draft: None,
             provider_confirm_remove: None,
+            last_enabled_key_modal: false,
             history_tasks: Vec::new(),
             history_detail: None,
             history_selected_id: None,
@@ -620,8 +625,11 @@ impl SeadiveGuiApp {
     }
 
     fn refresh_providers(&mut self) {
-        self.provider_summaries =
-            build_provider_summaries(&self.session.active_config, &self.session.env_keys);
+        self.provider_summaries = build_provider_summaries_at(
+            &self.session.active_config,
+            &self.session.env_keys,
+            self.session.config_path.as_deref(),
+        );
     }
 
     fn refresh_history(&mut self) {
@@ -1662,21 +1670,30 @@ impl SeadiveGuiApp {
                     }
                 }
                 ProvidersAction::CancelApiKey => self.api_key_draft = None,
-                ProvidersAction::SaveApiKey => {
+                ProvidersAction::AddApiKey => {
                     if let Some(mut draft) = self.api_key_draft.take() {
-                        match self.session.update_api_key(
+                        let name_opt =
+                            (!draft.name.trim().is_empty()).then_some(draft.name.as_str());
+                        match self.session.add_api_key(
                             &self.rt,
                             &draft.target.credential_target,
+                            name_opt,
                             &draft.input,
                         ) {
-                            Ok(()) => {
+                            Ok(meta) => {
                                 self.refresh_providers();
                                 self.toasts.push(
                                     ToastKind::Success,
-                                    format!("Saved API key for {}", draft.target.name),
+                                    format!("Added key '{}' for {}", meta.name, draft.target.name),
                                 );
+                                draft.name.clear();
+                                draft.input.clear();
+                                draft.error = None;
                                 if draft.open_models_after {
-                                    self.open_models_for(draft.target);
+                                    let target = draft.target;
+                                    self.open_models_for(target);
+                                } else {
+                                    self.api_key_draft = Some(draft);
                                 }
                             }
                             Err(err) => {
@@ -1686,6 +1703,77 @@ impl SeadiveGuiApp {
                         }
                     }
                 }
+                ProvidersAction::CommitRenameKey {
+                    credential_target,
+                    key_id,
+                    new_name,
+                } => match self
+                    .session
+                    .rename_api_key(&credential_target, key_id, &new_name)
+                {
+                    Ok(()) => {
+                        self.refresh_providers();
+                        self.toasts
+                            .push(ToastKind::Info, format!("Renamed key to '{new_name}'"));
+                    }
+                    Err(err) => {
+                        self.toasts
+                            .push(ToastKind::Error, format!("Rename failed: {err}"));
+                    }
+                },
+                ProvidersAction::ToggleKeyEnabled {
+                    credential_target,
+                    key_id,
+                    enabled,
+                } => match self.session.set_api_key_enabled(
+                    &self.rt,
+                    &credential_target,
+                    key_id,
+                    enabled,
+                ) {
+                    Ok(()) => {
+                        self.refresh_providers();
+                    }
+                    Err(KeyStoreError::LastEnabledKey) => {
+                        self.last_enabled_key_modal = true;
+                    }
+                    Err(err) => {
+                        self.toasts
+                            .push(ToastKind::Error, format!("Toggle failed: {err}"));
+                    }
+                },
+                ProvidersAction::MoveKey {
+                    credential_target,
+                    key_id,
+                    delta,
+                } => match self
+                    .session
+                    .move_api_key(&self.rt, &credential_target, key_id, delta)
+                {
+                    Ok(()) => {
+                        self.refresh_providers();
+                    }
+                    Err(err) => {
+                        self.toasts
+                            .push(ToastKind::Error, format!("Reorder failed: {err}"));
+                    }
+                },
+                ProvidersAction::DeleteKey {
+                    credential_target,
+                    key_id,
+                } => match self
+                    .session
+                    .delete_api_key(&self.rt, &credential_target, key_id)
+                {
+                    Ok(()) => {
+                        self.refresh_providers();
+                        self.toasts.push(ToastKind::Info, "Deleted API key");
+                    }
+                    Err(err) => {
+                        self.toasts
+                            .push(ToastKind::Error, format!("Delete failed: {err}"));
+                    }
+                },
                 ProvidersAction::OpenModels(target) | ProvidersAction::RefreshModels(target) => {
                     self.open_models_for(target);
                 }
@@ -1716,8 +1804,12 @@ impl SeadiveGuiApp {
                 ProvidersAction::OpenKeyDraft(target, open_models_after) => {
                     self.api_key_draft = Some(ApiKeyDraft {
                         target,
+                        name: String::new(),
                         input: String::new(),
                         open_models_after,
+                        rename_key_id: None,
+                        rename_input: String::new(),
+                        confirm_delete_id: None,
                         error: None,
                     });
                 }
@@ -2222,6 +2314,10 @@ impl eframe::App for SeadiveGuiApp {
                 self.icon_downloading,
             );
             self.handle_onboarding_actions(ob_actions);
+        }
+
+        if self.last_enabled_key_modal && providers::render_last_enabled_key_modal(&ctx, &p) {
+            self.last_enabled_key_modal = false;
         }
 
         let toast_busy = self.toasts.render(&ctx, &p, reduced);

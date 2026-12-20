@@ -37,6 +37,7 @@ pub enum TaskClass {
     BrowserNav,
     WebSearch,
     WindowControl,
+    CloseControl,
     SettingsOpen,
     FolderOpen,
     SystemKey,
@@ -217,6 +218,11 @@ pub enum FastPathIntent {
     WindowControl {
         kind: WindowControlKind,
     },
+    CloseTab,
+    CloseWindow,
+    CloseApp {
+        app_query: String,
+    },
     SystemKey {
         keys: Vec<String>,
         label: String,
@@ -338,6 +344,9 @@ pub struct PromptAnalysis {
     pub required_tools: Vec<String>,
     pub forbidden_tools: Vec<String>,
     pub fast_path: Option<FastPathIntent>,
+    pub is_negated: bool,
+    pub has_close_intent: bool,
+    pub bare_app_candidate: Option<String>,
     pub observation_plan: ObservationPlan,
 }
 
@@ -354,6 +363,10 @@ pub struct PromptPreprocessResult {
     pub is_clear_overlay: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub requires_drawing: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_close_intent: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_negated: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub prefers_vision_turn1: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1499,11 +1512,403 @@ fn detect_window_or_system_key_fast_path(
     None
 }
 
+fn has_leading_negation(lower: &str) -> bool {
+    let s = lower.trim_start();
+    [
+        "don't ",
+        "dont ",
+        "do not ",
+        "never ",
+        "stop opening ",
+        "cancel opening ",
+        "avoid opening ",
+        "don't open ",
+        "dont open ",
+        "do not open ",
+    ]
+    .iter()
+    .any(|p| s.starts_with(p))
+}
+
+fn text_has_close_verb(lower: &str, tokens: &[&str]) -> bool {
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "close" | "closing" | "quit" | "exit" | "shut" | "shutdown" | "kill" | "terminate"
+        )
+    }) || lower.contains("turn off")
+        || lower.contains("shut off")
+        || lower.contains("shut down")
+        || lower.contains("end task")
+}
+
+fn detect_close_fast_path(
+    cleaned: &str,
+    lower: &str,
+    single_clause: bool,
+    is_negated: bool,
+) -> Option<FastPathIntent> {
+    if !single_clause || is_negated || cleaned.trim_end().ends_with('?') {
+        return None;
+    }
+    let s = lower.trim().trim_end_matches(['.', '!', ',', ';']).trim();
+
+    if matches!(
+        s,
+        "close tab"
+            | "close a tab"
+            | "close this tab"
+            | "close the tab"
+            | "close current tab"
+            | "close active tab"
+            | "close browser tab"
+            | "shut tab"
+            | "shut this tab"
+            | "turn off tab"
+            | "close chrome tab"
+            | "close edge tab"
+            | "close firefox tab"
+            | "close brave tab"
+            | "close this chrome tab"
+            | "close this edge tab"
+            | "close this firefox tab"
+            | "close this brave tab"
+    ) {
+        return Some(FastPathIntent::CloseTab);
+    }
+
+    if matches!(
+        s,
+        "close window"
+            | "close this window"
+            | "close the window"
+            | "close active window"
+            | "close current window"
+            | "close app"
+            | "close this app"
+            | "close the app"
+            | "quit this app"
+            | "exit this app"
+    ) {
+        return Some(FastPathIntent::CloseWindow);
+    }
+
+    let verbs = [
+        "turn off ",
+        "shut off ",
+        "shut down ",
+        "terminate ",
+        "close ",
+        "quit ",
+        "exit ",
+        "shut ",
+        "kill ",
+    ];
+    let rest_lower = verbs.iter().find_map(|v| s.strip_prefix(v))?.trim();
+    if rest_lower.is_empty() {
+        return None;
+    }
+    let offset = cleaned
+        .trim()
+        .trim_end_matches(['.', '!', ',', ';'])
+        .trim()
+        .len()
+        .saturating_sub(rest_lower.len());
+    let orig_trimmed = cleaned.trim().trim_end_matches(['.', '!', ',', ';']).trim();
+    let mut candidate = orig_trimmed.get(offset..).unwrap_or(rest_lower).trim();
+    loop {
+        let prev = candidate;
+        for pfx in [
+            "the ",
+            "my ",
+            "this ",
+            "that ",
+            "app ",
+            "application ",
+            "program ",
+            "window ",
+        ] {
+            if let Some(r) = candidate.to_ascii_lowercase().strip_prefix(pfx) {
+                candidate = candidate[candidate.len() - r.len()..].trim();
+            }
+        }
+        if candidate == prev {
+            break;
+        }
+    }
+    for sfx in [" app", " application", " program", " window"] {
+        if let Some(r) = candidate.to_ascii_lowercase().strip_suffix(sfx) {
+            candidate = candidate[..r.len()].trim();
+        }
+    }
+    let cl = candidate.to_ascii_lowercase();
+    if cl.is_empty()
+        || cl.len() > 40
+        || cl.contains("tab")
+        || matches!(
+            cl.as_str(),
+            "pc" | "computer"
+                | "laptop"
+                | "system"
+                | "machine"
+                | "windows"
+                | "device"
+                | "wifi"
+                | "wi fi"
+                | "bluetooth"
+                | "sound"
+                | "audio"
+                | "volume"
+                | "mic"
+                | "microphone"
+                | "screen"
+                | "display"
+                | "dark mode"
+                | "night light"
+                | "airplane mode"
+                | "hotspot"
+                | "vpn"
+                | "notifications"
+                | "notification"
+                | "overlay"
+                | "annotation"
+                | "annotations"
+                | "hud"
+                | "music"
+                | "media"
+                | "all"
+                | "everything"
+                | "it"
+                | "this"
+                | "that"
+                | "them"
+        )
+    {
+        return None;
+    }
+    // Reject OS power commands like "turn off the computer" or "close all windows".
+    if cl.starts_with("all ") || cl.starts_with("my pc") || cl.starts_with("the pc") {
+        return None;
+    }
+    Some(FastPathIntent::CloseApp {
+        app_query: candidate.to_string(),
+    })
+}
+
+fn extract_bare_app_candidate(
+    cleaned: &str,
+    single_clause: bool,
+    is_negated: bool,
+    has_close_intent: bool,
+    browser_intent: Option<&PromptBrowserIntent>,
+    app_intent: Option<&PromptAppIntent>,
+    other_fast_path: bool,
+) -> Option<String> {
+    if !single_clause || is_negated || has_close_intent || other_fast_path || app_intent.is_some() {
+        return None;
+    }
+    let trimmed = cleaned.trim().trim_end_matches(['.', '!', ',']).trim();
+    if trimmed.is_empty()
+        || trimmed.ends_with('?')
+        || trimmed.len() < 2
+        || trimmed.len() > 32
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    // Only allow bare browser names (no URL hints like "youtube.com" or action verbs).
+    if let Some(br) = browser_intent
+        && (br.url_hint.is_some() || br.mentioned_browser.is_none())
+    {
+        return None;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '+' | '.'))
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let first = words[0].to_ascii_lowercase();
+    if matches!(
+        first.as_str(),
+        "type"
+            | "click"
+            | "double"
+            | "right"
+            | "press"
+            | "scroll"
+            | "read"
+            | "write"
+            | "send"
+            | "check"
+            | "find"
+            | "list"
+            | "show"
+            | "get"
+            | "set"
+            | "run"
+            | "open"
+            | "launch"
+            | "start"
+            | "go"
+            | "visit"
+            | "navigate"
+            | "search"
+            | "google"
+            | "draw"
+            | "sketch"
+            | "highlight"
+            | "annotate"
+            | "circle"
+            | "point"
+            | "explain"
+            | "tell"
+            | "ask"
+            | "delete"
+            | "remove"
+            | "create"
+            | "make"
+            | "edit"
+            | "rename"
+            | "move"
+            | "copy"
+            | "paste"
+            | "download"
+            | "upload"
+            | "play"
+            | "pause"
+            | "mute"
+            | "focus"
+            | "switch"
+            | "drag"
+            | "wait"
+            | "take"
+            | "turn"
+            | "shut"
+            | "kill"
+            | "close"
+            | "quit"
+            | "exit"
+            | "bring"
+            | "put"
+            | "look"
+            | "install"
+            | "uninstall"
+            | "resize"
+            | "snap"
+            | "maximize"
+            | "minimize"
+            | "restore"
+            | "refresh"
+            | "reload"
+            | "clear"
+            | "dismiss"
+            | "cancel"
+            | "stop"
+            | "resume"
+            | "save"
+            | "undo"
+            | "redo"
+            | "select"
+            | "toggle"
+    ) || words.iter().any(|w| {
+        let wl = w.to_ascii_lowercase();
+        matches!(
+            wl.as_str(),
+            "without" | "with" | "from" | "into" | "about" | "because" | "please" | "for"
+        )
+    }) {
+        return None;
+    }
+    if lower
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| LOCAL_FILE_EXTS.contains(&ext) || KNOWN_WEB_TLDS.contains(&ext))
+    {
+        return None;
+    }
+    if matches!(
+        lower.as_str(),
+        "hi" | "hello"
+            | "hey"
+            | "thanks"
+            | "thank you"
+            | "ok"
+            | "okay"
+            | "yes"
+            | "no"
+            | "nope"
+            | "sure"
+            | "stop"
+            | "pause"
+            | "resume"
+            | "cancel"
+            | "abort"
+            | "next"
+            | "back"
+            | "forward"
+            | "help"
+            | "undo"
+            | "redo"
+            | "copy"
+            | "paste"
+            | "cut"
+            | "save"
+            | "refresh"
+            | "reload"
+            | "mute"
+            | "unmute"
+            | "exit"
+            | "quit"
+            | "close"
+            | "minimize"
+            | "maximize"
+            | "desktop"
+            | "screenshot"
+            | "settings"
+            | "setting"
+            | "tab"
+            | "tabs"
+            | "window"
+            | "windows"
+            | "file"
+            | "folder"
+            | "directory"
+            | "browser"
+            | "website"
+            | "webpage"
+            | "page"
+            | "it"
+            | "this"
+            | "that"
+            | "them"
+            | "here"
+            | "there"
+            | "what"
+            | "why"
+            | "how"
+            | "who"
+            | "when"
+            | "where"
+    ) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 fn extract_browser_intent(
     instruction: &str,
     tokens: &[&str],
     has_web_search: bool,
     has_followup: bool,
+    is_negated: bool,
+    has_close_intent: bool,
 ) -> Option<PromptBrowserIntent> {
     let mentioned_browser = detect_mentioned_browser(tokens);
     let url_hint = extract_url_hint(instruction);
@@ -1546,7 +1951,9 @@ fn extract_browser_intent(
         "highlight",
     ];
     let has_action_followup = has_followup || tokens.iter().any(|t| action_followups.contains(t));
-    let direct_open_only = !has_action_followup
+    let direct_open_only = !is_negated
+        && !has_close_intent
+        && !has_action_followup
         && (tokens.first().is_some_and(|t| {
             matches!(
                 *t,
@@ -1979,13 +2386,27 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
         && !global_no_annotations
         && (has_canvas_context || has_pos_draw_phrase);
 
+    let is_negated = single_clause && has_leading_negation(&lower);
+    let has_close_intent = !is_negated && text_has_close_verb(&lower, &tokens);
+
     // Universal Turn-0 fast-path intents (strictly single-intent, reversible).
-    let settings_fp = if !requires_annotation && !requires_drawing {
-        detect_settings_fast_path(&lower, single_clause)
+    let settings_fp =
+        if !requires_annotation && !requires_drawing && !is_negated && !has_close_intent {
+            detect_settings_fast_path(&lower, single_clause)
+        } else {
+            None
+        };
+    let close_fp = if !requires_annotation && !requires_drawing && settings_fp.is_none() {
+        detect_close_fast_path(cleaned, &lower, single_clause, is_negated)
     } else {
         None
     };
-    let win_or_key_fp = if !requires_annotation && !requires_drawing && settings_fp.is_none() {
+    let win_or_key_fp = if !requires_annotation
+        && !requires_drawing
+        && settings_fp.is_none()
+        && close_fp.is_none()
+        && !is_negated
+    {
         detect_window_or_system_key_fast_path(&lower, single_clause)
     } else {
         None
@@ -1993,7 +2414,10 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
     let folder_fp = if !requires_annotation
         && !requires_drawing
         && settings_fp.is_none()
+        && close_fp.is_none()
         && win_or_key_fp.is_none()
+        && !is_negated
+        && !has_close_intent
     {
         detect_folder_fast_path(&lower, single_clause)
     } else {
@@ -2002,8 +2426,11 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
     let web_search_fp = if !requires_annotation
         && !requires_drawing
         && settings_fp.is_none()
+        && close_fp.is_none()
         && win_or_key_fp.is_none()
         && folder_fp.is_none()
+        && !is_negated
+        && !has_close_intent
     {
         detect_web_search_fast_path(cleaned, single_clause)
     } else {
@@ -2014,6 +2441,7 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
         Some(FastPathIntent::ClearOverlay)
     } else {
         settings_fp
+            .or(close_fp)
             .or(win_or_key_fp)
             .or(folder_fp)
             .or(web_search_fp)
@@ -2028,11 +2456,21 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
                 | FastPathIntent::OpenFolder { .. }
                 | FastPathIntent::SystemKey { .. }
                 | FastPathIntent::WindowControl { .. }
+                | FastPathIntent::CloseTab
+                | FastPathIntent::CloseWindow
+                | FastPathIntent::CloseApp { .. }
         )
     ) {
         None
     } else {
-        extract_browser_intent(cleaned, &tokens, has_web_search, !single_clause)
+        extract_browser_intent(
+            cleaned,
+            &tokens,
+            has_web_search,
+            !single_clause,
+            is_negated,
+            has_close_intent,
+        )
     };
 
     let other_fp = matches!(
@@ -2043,10 +2481,26 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
                 | FastPathIntent::OpenFolder { .. }
                 | FastPathIntent::SystemKey { .. }
                 | FastPathIntent::WindowControl { .. }
+                | FastPathIntent::CloseTab
+                | FastPathIntent::CloseWindow
+                | FastPathIntent::CloseApp { .. }
                 | FastPathIntent::WebSearch { .. }
         )
     );
-    let app_intent = extract_app_intent(cleaned, browser_intent.as_ref(), other_fp);
+    let app_intent = if is_negated || has_close_intent {
+        None
+    } else {
+        extract_app_intent(cleaned, browser_intent.as_ref(), other_fp)
+    };
+    let bare_app_candidate = extract_bare_app_candidate(
+        cleaned,
+        single_clause,
+        is_negated,
+        has_close_intent,
+        browser_intent.as_ref(),
+        app_intent.as_ref(),
+        other_fp,
+    );
 
     let (is_file, is_shell) = detect_file_or_shell_intent(&lower, &tokens);
     let is_type_intent = tokens
@@ -2092,8 +2546,31 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
     if matches!(fast_path, Some(FastPathIntent::OpenFolder { .. })) {
         task_classes.push(TaskClass::FolderOpen);
     }
-    if matches!(fast_path, Some(FastPathIntent::WindowControl { .. })) {
-        task_classes.push(TaskClass::WindowControl);
+    if matches!(
+        fast_path,
+        Some(
+            FastPathIntent::WindowControl { .. }
+                | FastPathIntent::CloseTab
+                | FastPathIntent::CloseWindow
+                | FastPathIntent::CloseApp { .. }
+        )
+    ) {
+        task_classes.push(
+            if matches!(
+                fast_path,
+                Some(
+                    FastPathIntent::CloseTab
+                        | FastPathIntent::CloseWindow
+                        | FastPathIntent::CloseApp { .. }
+                )
+            ) {
+                TaskClass::CloseControl
+            } else {
+                TaskClass::WindowControl
+            },
+        );
+    } else if has_close_intent {
+        task_classes.push(TaskClass::CloseControl);
     }
     if matches!(fast_path, Some(FastPathIntent::SystemKey { .. })) {
         task_classes.push(TaskClass::SystemKey);
@@ -2161,8 +2638,18 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
                 | FastPathIntent::WindowControl { .. }
         )
     );
+    let is_close_fp = matches!(
+        fast_path,
+        Some(
+            FastPathIntent::CloseTab
+                | FastPathIntent::CloseWindow
+                | FastPathIntent::CloseApp { .. }
+        )
+    );
     let windows_only = !skip_observe
-        && (app_intent.as_ref().is_some_and(|a| a.pure_open_only)
+        && (is_close_fp
+            || bare_app_candidate.is_some()
+            || app_intent.as_ref().is_some_and(|a| a.pure_open_only)
             || browser_intent.as_ref().is_some_and(|b| b.direct_open_only)
             || has_web_search);
     let pure_file_or_shell = !requires_annotation
@@ -2171,6 +2658,8 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
         && !is_type_intent
         && browser_intent.is_none()
         && app_intent.is_none()
+        && bare_app_candidate.is_none()
+        && !is_close_fp
         && (is_file || is_shell);
     let need_desktop_icons = !skip_observe
         && !windows_only
@@ -2180,12 +2669,14 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
             || tokens
                 .iter()
                 .any(|t| matches!(*t, "icon" | "icons" | "shortcut" | "shortcuts")));
-    let need_cdp =
-        !skip_observe && ((!windows_only && !pure_file_or_shell) || browser_intent.is_some());
+    let need_cdp = !skip_observe
+        && ((!windows_only && !pure_file_or_shell)
+            || browser_intent.is_some()
+            || matches!(fast_path, Some(FastPathIntent::CloseTab)));
     let need_uia = !skip_observe && !windows_only;
     let need_vision = !skip_observe && !windows_only && !pure_file_or_shell;
     let need_full_monitor = need_desktop_icons;
-    let need_start_apps = app_intent.is_some();
+    let need_start_apps = app_intent.is_some() || bare_app_candidate.is_some();
 
     PromptAnalysis {
         normalized_text: cleaned.to_string(),
@@ -2205,6 +2696,9 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
         required_tools,
         forbidden_tools,
         fast_path,
+        is_negated,
+        has_close_intent,
+        bare_app_candidate,
         observation_plan: ObservationPlan {
             skip_observe,
             windows_only,
@@ -2742,6 +3236,8 @@ pub fn ground_prompt(
         annotation_style: analysis.annotation_style,
         is_clear_overlay: analysis.is_clear_overlay,
         requires_drawing: analysis.requires_drawing,
+        has_close_intent: analysis.has_close_intent,
+        is_negated: analysis.is_negated,
         prefers_vision_turn1: analysis.prefers_vision_turn1,
         suppress_vision_for_confident_uia,
         app_intent: analysis.app_intent.clone(),

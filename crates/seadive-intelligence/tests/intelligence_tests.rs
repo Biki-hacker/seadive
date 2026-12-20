@@ -1345,6 +1345,107 @@ async fn openai_provider_allows_no_key_on_loopback_downgrades_json_object_and_st
     assert!(!reqs[2].contains("response_format"));
 }
 
+#[tokio::test]
+async fn openai_provider_fails_over_across_ordered_keys_on_quota_and_remembers_winner() {
+    struct MultiKeys;
+    impl CredentialSource for MultiKeys {
+        fn resolve_api_key(&self, _target: &str) -> Result<String, IntelligenceError> {
+            Ok("sk-exhausted-1".to_string())
+        }
+        fn resolve_api_keys(&self, _target: &str) -> Result<Vec<String>, IntelligenceError> {
+            Ok(vec![
+                "sk-exhausted-1".to_string(),
+                "sk-healthy-2".to_string(),
+            ])
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let auth_headers = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let auth_bg = Arc::clone(&auth_headers);
+
+    tokio::spawn(async move {
+        for _ in 0..3 {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let auth = req
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_string();
+                let is_first = auth.contains("sk-exhausted-1");
+                auth_bg.lock().await.push(auth);
+                let (status, body) = if is_first {
+                    (
+                        429,
+                        r#"{"error":{"message":"insufficient_quota"}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": "{\"summary\":\"Key 2 ok\",\"needs_vision\":false,\"target_candidates\":[]}"
+                                }
+                            }]
+                        })
+                        .to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        }
+    });
+
+    let cfg = IntelligenceConfig {
+        base_url: format!("http://{addr}/v1"),
+        model: "gpt-4o-mini".to_string(),
+        timeout_ms: 2000,
+        max_retries: 0,
+        ..Default::default()
+    };
+    let provider = OpenAiProvider::new(cfg, Arc::new(MultiKeys)).expect("provider");
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("inspect", &obs, &[], 4, None);
+
+    // Call 1 tries key 1 (429), immediately fails over to key 2 (200).
+    let first = provider
+        .interpret(&ctx, &CancelToken::new())
+        .await
+        .expect("should fail over to key 2");
+    assert_eq!(first.summary, "Key 2 ok");
+
+    // Call 2 should start directly on remembered working key 2.
+    let second = provider
+        .interpret(&ctx, &CancelToken::new())
+        .await
+        .expect("should reuse winning key 2");
+    assert_eq!(second.summary, "Key 2 ok");
+
+    let seen = auth_headers.lock().await;
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0].contains("sk-exhausted-1"));
+    assert!(seen[1].contains("sk-healthy-2"));
+    assert!(seen[2].contains("sk-healthy-2"));
+}
+
 #[test]
 fn downscales_large_frames_preserving_aspect_and_leaves_compact_frames_untouched() {
     let small = CapturedFrame {

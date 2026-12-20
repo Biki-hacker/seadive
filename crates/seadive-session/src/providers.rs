@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -12,8 +12,12 @@ use seadive_intelligence::{
     fetch_compatible_models, find_provider_preset, preset_for_base_url,
 };
 use seadive_runtime::CancelToken;
-use seadive_windows::credentials;
 use serde::{Deserialize, Serialize};
+
+use crate::key_store::{
+    ProviderKeyMeta, add_provider_key, clear_provider_keys, list_enabled_api_keys,
+    list_provider_keys, resolve_keys_path,
+};
 
 /// Summary row for a built-in or saved custom provider (`seadive provider list`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +31,10 @@ pub struct ProviderSummary {
     pub auth_optional: bool,
     pub auth_env_vars: Vec<String>,
     pub credential_present: bool,
+    #[serde(default)]
+    pub enabled_key_count: usize,
+    #[serde(default)]
+    pub keys: Vec<ProviderKeyMeta>,
     pub active: bool,
     pub notes: String,
 }
@@ -116,8 +124,33 @@ pub fn resolve_env_key_for_provider(
     None
 }
 
-/// Resolves a provider API key from scoped env vars first, then Windows Credential Manager.
-/// Never leaks `OPENAI_API_KEY` to unrelated third-party or ad-hoc providers.
+/// Resolves ordered enabled API keys from the shared DPAPI `keys.dpapi` store (never reads
+/// Windows Credential Manager). Falls back to scoped `env_keys` only when `keys.dpapi` has none.
+#[must_use]
+pub fn resolve_keys_for_provider_at(
+    keys_path: Option<&Path>,
+    env_keys: &HashMap<String, String>,
+    base_url: &str,
+    preset_id: Option<&str>,
+    credential_target: &str,
+) -> Vec<String> {
+    if !credential_target.is_empty()
+        && let Some(path) = keys_path
+        && let Ok(keys) = list_enabled_api_keys(path, credential_target)
+        && !keys.is_empty()
+    {
+        return keys;
+    }
+    if let Some(env_val) =
+        resolve_env_key_for_provider(env_keys, base_url, preset_id, credential_target)
+    {
+        return vec![env_val];
+    }
+    Vec::new()
+}
+
+/// Resolves the highest-priority enabled API key from the default DPAPI `keys.dpapi` store
+/// (never reads Windows Credential Manager).
 #[must_use]
 pub fn resolve_key_for_provider(
     env_keys: &HashMap<String, String>,
@@ -125,18 +158,16 @@ pub fn resolve_key_for_provider(
     preset_id: Option<&str>,
     credential_target: &str,
 ) -> Option<String> {
-    if let Some(env_val) =
-        resolve_env_key_for_provider(env_keys, base_url, preset_id, credential_target)
-    {
-        return Some(env_val);
-    }
-    if !credential_target.is_empty()
-        && let Ok(Some(secret)) = credentials::read_secret(credential_target)
-        && !secret.trim().is_empty()
-    {
-        return Some(secret);
-    }
-    None
+    let default_path = resolve_keys_path(None);
+    resolve_keys_for_provider_at(
+        default_path.as_deref(),
+        env_keys,
+        base_url,
+        preset_id,
+        credential_target,
+    )
+    .into_iter()
+    .next()
 }
 
 /// Resolves the human-readable name for the currently active intelligence provider.
@@ -167,12 +198,15 @@ pub fn active_provider_display_name(intel: &IntelligenceConfig) -> String {
     intel.provider.to_string()
 }
 
-/// Builds the combined list of Top 10 built-in providers and any saved custom providers.
+/// Builds the combined list of Top 10 built-in providers and any saved custom providers
+/// backed by the shared DPAPI `keys.dpapi` file next to `config_path`.
 #[must_use]
-pub fn build_provider_summaries(
+pub fn build_provider_summaries_at(
     config: &AppConfig,
     env_keys: &HashMap<String, String>,
+    config_path: Option<&Path>,
 ) -> Vec<ProviderSummary> {
+    let keys_path = resolve_keys_path(config_path);
     let intel = &config.intelligence;
     let active_url_norm = intel
         .base_url
@@ -198,8 +232,13 @@ pub fn build_provider_summaries(
 
     let mut out = Vec::with_capacity(POPULAR_PROVIDERS.len() + intel.custom_providers.len());
     for p in POPULAR_PROVIDERS {
-        let cred_present =
-            resolve_key_for_provider(env_keys, p.base_url, Some(p.id), p.credential_target)
+        let keys = keys_path
+            .as_deref()
+            .and_then(|kp| list_provider_keys(kp, p.credential_target).ok())
+            .unwrap_or_default();
+        let enabled_key_count = keys.iter().filter(|k| k.enabled).count();
+        let cred_present = enabled_key_count > 0
+            || resolve_env_key_for_provider(env_keys, p.base_url, Some(p.id), p.credential_target)
                 .is_some();
         out.push(ProviderSummary {
             id: p.id.to_string(),
@@ -211,14 +250,26 @@ pub fn build_provider_summaries(
             auth_optional: p.auth_optional,
             auth_env_vars: p.auth_env_vars.iter().map(|s| (*s).to_string()).collect(),
             credential_present: cred_present,
+            enabled_key_count,
+            keys,
             active: matched_preset.is_some_and(|m| m.id == p.id),
             notes: p.notes.to_string(),
         });
     }
     for c in &intel.custom_providers {
-        let cred_present =
-            resolve_key_for_provider(env_keys, &c.base_url, Some(&c.name), &c.credential_target)
-                .is_some();
+        let keys = keys_path
+            .as_deref()
+            .and_then(|kp| list_provider_keys(kp, &c.credential_target).ok())
+            .unwrap_or_default();
+        let enabled_key_count = keys.iter().filter(|k| k.enabled).count();
+        let cred_present = enabled_key_count > 0
+            || resolve_env_key_for_provider(
+                env_keys,
+                &c.base_url,
+                Some(&c.name),
+                &c.credential_target,
+            )
+            .is_some();
         out.push(ProviderSummary {
             id: c.name.clone(),
             name: c.name.clone(),
@@ -229,6 +280,8 @@ pub fn build_provider_summaries(
             auth_optional: c.auth_optional || is_loopback_provider_url(&c.base_url),
             auth_env_vars: vec!["SEADIVE_API_KEY".to_string()],
             credential_present: cred_present,
+            enabled_key_count,
+            keys,
             active: matched_custom.is_some_and(|m| m.name.eq_ignore_ascii_case(&c.name)),
             notes: "User-saved custom OpenAI-compatible endpoint".to_string(),
         });
@@ -236,53 +289,81 @@ pub fn build_provider_summaries(
     out
 }
 
-/// Shared [`CredentialSource`] resolving scoped env vars and Windows Credential Manager secrets.
+/// Builds the combined list of Top 10 built-in providers and any saved custom providers.
+#[must_use]
+pub fn build_provider_summaries(
+    config: &AppConfig,
+    env_keys: &HashMap<String, String>,
+) -> Vec<ProviderSummary> {
+    build_provider_summaries_at(config, env_keys, None)
+}
+
+/// Shared [`CredentialSource`] resolving ordered enabled keys from `keys.dpapi` (never Windows
+/// Credential Manager), falling back to scoped env vars only if explicitly provided.
 pub struct EnvCredResolver {
     env_keys: HashMap<String, String>,
     base_url: String,
     preset: Option<String>,
+    keys_path: Option<PathBuf>,
 }
 
 impl EnvCredResolver {
     #[must_use]
     pub fn new(intel: &IntelligenceConfig, env_keys: HashMap<String, String>) -> Self {
+        Self::new_with_config_path(intel, env_keys, None)
+    }
+
+    #[must_use]
+    pub fn new_with_config_path(
+        intel: &IntelligenceConfig,
+        env_keys: HashMap<String, String>,
+        config_path: Option<&Path>,
+    ) -> Self {
         Self {
             env_keys,
             base_url: intel.base_url.clone(),
             preset: intel.preset.clone(),
+            keys_path: resolve_keys_path(config_path),
         }
     }
 }
 
 impl CredentialSource for EnvCredResolver {
-    fn resolve_api_key(&self, target: &str) -> Result<String, IntelligenceError> {
-        if let Some(val) = resolve_env_key_for_provider(
+    fn resolve_api_keys(&self, target: &str) -> Result<Vec<String>, IntelligenceError> {
+        let keys = resolve_keys_for_provider_at(
+            self.keys_path.as_deref(),
             &self.env_keys,
             &self.base_url,
             self.preset.as_deref(),
             target,
-        ) {
-            return Ok(val);
+        );
+        if !keys.is_empty() {
+            return Ok(keys);
         }
-        match credentials::read_secret(target) {
-            Ok(Some(secret)) if !secret.trim().is_empty() => Ok(secret),
-            Ok(_) => {
-                let env_hint = preset_for_base_url(&self.base_url)
-                    .or_else(|| self.preset.as_deref().and_then(find_provider_preset))
-                    .map_or_else(
-                        || "SEADIVE_API_KEY".to_string(),
-                        |p| p.auth_env_vars.join(" / "),
-                    );
-                Err(IntelligenceError::ProviderUnavailable {
-                    detail: format!(
-                        "no API key found in {env_hint} or Windows Credential Manager (`{target}`)"
-                    ),
-                })
-            }
-            Err(err) => Err(IntelligenceError::ProviderUnavailable {
-                detail: err.to_string(),
-            }),
-        }
+        Err(IntelligenceError::ProviderUnavailable {
+            detail: format!(
+                "no enabled API keys configured for `{target}`; add one in Providers ([F9]) or via `seadive credentials add-stdin`"
+            ),
+        })
+    }
+
+    fn resolve_api_key(&self, target: &str) -> Result<String, IntelligenceError> {
+        self.resolve_api_keys(target)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| IntelligenceError::ProviderUnavailable {
+                detail: format!("no enabled API keys configured for `{target}`"),
+            })
+    }
+
+    fn resolve_optional_api_keys(&self, target: &str) -> Result<Vec<String>, IntelligenceError> {
+        Ok(resolve_keys_for_provider_at(
+            self.keys_path.as_deref(),
+            &self.env_keys,
+            &self.base_url,
+            self.preset.as_deref(),
+            target,
+        ))
     }
 }
 
@@ -314,27 +395,46 @@ pub fn resolve_credential_target_arg(
     Ok(config.intelligence.credential_target.clone())
 }
 
-/// Returns `true` when a non-blank secret exists in Windows Credential Manager for `target`.
+/// Returns `true` when at least one enabled key exists in `keys.dpapi` for `target`.
+pub fn credential_status_at(config_path: Option<&Path>, target: &str) -> anyhow::Result<bool> {
+    let path = resolve_keys_path(config_path)
+        .context("cannot determine encrypted key store path (keys.dpapi)")?;
+    Ok(!list_enabled_api_keys(&path, target)?.is_empty())
+}
+
+/// Returns `true` when at least one enabled key exists in the default `keys.dpapi` for `target`.
 pub fn credential_status(target: &str) -> anyhow::Result<bool> {
-    Ok(credentials::read_secret(target)
-        .context("failed to query Windows Credential Manager")?
-        .is_some_and(|s| !s.trim().is_empty()))
+    credential_status_at(None, target)
 }
 
-/// Stores a non-blank secret in Windows Credential Manager under `target`.
+/// Stores a new enabled API key in the DPAPI `keys.dpapi` store beside `config_path`.
+pub fn store_credential_at(
+    config_path: Option<&Path>,
+    target: &str,
+    secret: &str,
+) -> anyhow::Result<()> {
+    let path = resolve_keys_path(config_path)
+        .context("cannot determine encrypted key store path (keys.dpapi)")?;
+    add_provider_key(&path, target, None, secret)?;
+    Ok(())
+}
+
+/// Stores a new enabled API key in the default DPAPI `keys.dpapi` store.
 pub fn store_credential(target: &str, secret: &str) -> anyhow::Result<()> {
-    let trimmed = secret.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("API key must not be empty");
-    }
-    credentials::store_secret(target, "seadive", trimmed)
-        .context("failed to store credential in Windows Credential Manager")
+    store_credential_at(None, target, secret)
 }
 
-/// Deletes a secret from Windows Credential Manager (no error if absent).
+/// Clears all stored keys for `target` from `keys.dpapi` beside `config_path`.
+pub fn delete_credential_at(config_path: Option<&Path>, target: &str) -> anyhow::Result<()> {
+    let path = resolve_keys_path(config_path)
+        .context("cannot determine encrypted key store path (keys.dpapi)")?;
+    clear_provider_keys(&path, target)?;
+    Ok(())
+}
+
+/// Clears all stored keys for `target` from the default `keys.dpapi`.
 pub fn delete_credential(target: &str) -> anyhow::Result<()> {
-    credentials::delete_secret(target)
-        .context("failed to delete credential from Windows Credential Manager")
+    delete_credential_at(None, target)
 }
 
 /// Resolves target endpoint metadata for `/models` discovery without leaking the active provider's
@@ -406,24 +506,59 @@ pub fn resolve_models_target(
     })
 }
 
-/// Fetches compatible models from `target` with cancellation support.
+/// Fetches compatible models from `target`, failing over across enabled keys in priority order.
+pub async fn fetch_models_for_target_at(
+    target: &ModelsTarget,
+    env_keys: &HashMap<String, String>,
+    config_path: Option<&Path>,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<(Vec<ListedModel>, bool), IntelligenceError> {
+    let cred_ref = target.credential_target.as_deref().unwrap_or("");
+    let keys_path = resolve_keys_path(config_path);
+    let keys = resolve_keys_for_provider_at(
+        keys_path.as_deref(),
+        env_keys,
+        &target.base_url,
+        target.preset_id.as_deref(),
+        cred_ref,
+    );
+    if keys.is_empty() {
+        let list = fetch_compatible_models(&target.base_url, None, timeout, cancel).await?;
+        return Ok((list, false));
+    }
+    let mut last_err = None;
+    for key in &keys {
+        match fetch_compatible_models(&target.base_url, Some(key), timeout, cancel).await {
+            Ok(list) => return Ok((list, true)),
+            Err(
+                err @ (IntelligenceError::AuthenticationFailed { .. }
+                | IntelligenceError::RateLimited { .. }
+                | IntelligenceError::HttpStatus {
+                    status: 401 | 402 | 403 | 429 | 500 | 502 | 503 | 504,
+                    ..
+                }),
+            ) => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(
+        last_err.unwrap_or_else(|| IntelligenceError::AuthenticationFailed {
+            detail: "all enabled API keys failed".to_string(),
+        }),
+    )
+}
+
+/// Fetches compatible models from `target` with cancellation support using default `keys.dpapi`.
 pub async fn fetch_models_for_target(
     target: &ModelsTarget,
     env_keys: &HashMap<String, String>,
     timeout: Duration,
     cancel: &CancelToken,
 ) -> Result<(Vec<ListedModel>, bool), IntelligenceError> {
-    let cred_ref = target.credential_target.as_deref().unwrap_or("");
-    let api_key = resolve_key_for_provider(
-        env_keys,
-        &target.base_url,
-        target.preset_id.as_deref(),
-        cred_ref,
-    );
-    let has_key = api_key.is_some();
-    let list =
-        fetch_compatible_models(&target.base_url, api_key.as_deref(), timeout, cancel).await?;
-    Ok((list, has_key))
+    fetch_models_for_target_at(target, env_keys, None, timeout, cancel).await
 }
 
 /// Switches active provider and model in `config` cleanly, rejecting blank models and never
@@ -496,9 +631,9 @@ pub fn switch_provider_in_config(
     Ok(display_name)
 }
 
-/// Atomically validates, optionally stores credential, and persists a new custom provider.
+/// Atomically validates, optionally stores credential in `keys.dpapi`, and persists a custom provider.
 #[allow(clippy::too_many_arguments)]
-pub fn add_custom_provider_in_config(
+pub fn add_custom_provider_in_config_at(
     config: &mut AppConfig,
     name: &str,
     base_url: &str,
@@ -569,14 +704,14 @@ pub fn add_custom_provider_in_config(
         }
     }
 
-    // Validate BEFORE writing secrets to Windows Credential Manager so rejected configs leave no orphan keys.
+    // Validate BEFORE writing secrets to keys.dpapi so rejected configs leave no orphan keys.
     candidate
         .validate()
         .context("invalid custom provider configuration")?;
 
     let mut stored_key = false;
     if let Some(secret) = trimmed_key {
-        store_credential(&target, secret)?;
+        store_credential_at(save_path, &target, secret)?;
         stored_key = true;
     }
 
@@ -584,7 +719,7 @@ pub fn add_custom_provider_in_config(
         && let Err(err) = save_config(path, &candidate)
     {
         if stored_key {
-            let _ = credentials::delete_secret(&target);
+            let _ = delete_credential_at(save_path, &target);
         }
         return Err(err).context("failed to save custom provider to config.toml");
     }
@@ -593,9 +728,26 @@ pub fn add_custom_provider_in_config(
     Ok(profile)
 }
 
-/// Removes a custom provider, deletes its credential, resets dangling active config cleanly,
+/// Atomically validates, optionally stores credential, and persists a new custom provider.
+#[allow(clippy::too_many_arguments)]
+pub fn add_custom_provider_in_config(
+    config: &mut AppConfig,
+    name: &str,
+    base_url: &str,
+    model: Option<&str>,
+    api_key: Option<&str>,
+    no_auth: bool,
+    activate: bool,
+    save_path: Option<&Path>,
+) -> anyhow::Result<CustomProviderProfile> {
+    add_custom_provider_in_config_at(
+        config, name, base_url, model, api_key, no_auth, activate, save_path,
+    )
+}
+
+/// Removes a custom provider, deletes its keys from `keys.dpapi`, resets dangling active config cleanly,
 /// and saves `config.toml` if `save_path` is provided.
-pub fn remove_custom_provider_in_config(
+pub fn remove_custom_provider_in_config_at(
     config: &mut AppConfig,
     name: &str,
     save_path: Option<&Path>,
@@ -635,11 +787,21 @@ pub fn remove_custom_provider_in_config(
     if let Some(path) = save_path {
         save_config(path, &candidate).context("failed to update config.toml")?;
     }
-    if let Err(err) = credentials::delete_secret(&removed.credential_target) {
-        tracing::warn!(target = %removed.credential_target, %err, "failed deleting custom provider credential");
+    if let Err(err) = delete_credential_at(save_path, &removed.credential_target) {
+        tracing::warn!(target = %removed.credential_target, %err, "failed deleting custom provider keys");
     }
     *config = candidate;
     Ok((removed, was_active))
+}
+
+/// Removes a custom provider, deletes its keys, resets dangling active config cleanly,
+/// and saves `config.toml` if `save_path` is provided.
+pub fn remove_custom_provider_in_config(
+    config: &mut AppConfig,
+    name: &str,
+    save_path: Option<&Path>,
+) -> anyhow::Result<(CustomProviderProfile, bool)> {
+    remove_custom_provider_in_config_at(config, name, save_path)
 }
 
 /// Case-insensitive ASCII substring search without allocations.

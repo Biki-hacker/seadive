@@ -29,10 +29,15 @@ use seadive_windows::{
 };
 
 use crate::diagnostics::{format_user_error, persist_task_execution};
+use crate::key_store::{
+    KeyStoreError, ProviderKeyMeta, add_provider_key, delete_provider_key, move_provider_key,
+    rename_provider_key, resolve_keys_path, set_provider_key_enabled,
+};
 use crate::providers::{
-    EnvCredResolver, ProviderTarget, active_provider_display_name, add_custom_provider_in_config,
-    fetch_models_for_target, remove_custom_provider_in_config, resolve_key_for_provider,
-    store_credential, switch_provider_in_config,
+    EnvCredResolver, ProviderTarget, active_provider_display_name,
+    add_custom_provider_in_config_at, fetch_models_for_target_at,
+    remove_custom_provider_in_config_at, resolve_key_for_provider, resolve_keys_for_provider_at,
+    store_credential_at, switch_provider_in_config,
 };
 use crate::voice::{HandsFreeRuntime, PushToTalkStream, drop_hands_free_async};
 
@@ -228,6 +233,8 @@ pub struct SessionState {
     pub notch_text: String,
     pub notch_status: NotchStatus,
     pub last_turn_display_text: Option<String>,
+    /// True after a mid-flight context steer is queued until the loop emits `AgentEvent::Steered`.
+    pub pending_steer_ack: bool,
     pub vad_model_path: PathBuf,
     pub data_dir: Option<PathBuf>,
     pub pending_approval: Option<PendingApproval>,
@@ -337,6 +344,7 @@ impl SessionState {
             notch_text: String::new(),
             notch_status: NotchStatus::Listening,
             last_turn_display_text: None,
+            pending_steer_ack: false,
             vad_model_path,
             data_dir: config.paths.data_dir.clone(),
             pending_approval: None,
@@ -386,30 +394,38 @@ impl SessionState {
         config_path: Option<PathBuf>,
         env_keys: HashMap<String, String>,
     ) -> Self {
+        let path_changed = self.config_path != config_path;
         self.config_path = config_path;
-        if !env_keys.is_empty() {
-            self.env_keys = env_keys;
+        let env_changed = !env_keys.is_empty();
+        self.env_keys = env_keys;
+        if path_changed || env_changed {
             self.rebuild_shared_provider(None);
         }
         self
     }
 
     /// Rebuilds the cached [`OpenAiProvider`] (e.g. after switching provider, updating an API key,
-    /// or changing env keys) so `cached_api_key` and Hands-Free warmup stay completely fresh.
+    /// or changing env keys) so `cached_api_keys` and Hands-Free warmup stay completely fresh.
     pub fn rebuild_shared_provider(&mut self, rt: Option<&Arc<tokio::runtime::Runtime>>) {
-        self.credential_present = resolve_key_for_provider(
+        let keys_path = resolve_keys_path(self.config_path.as_deref());
+        self.credential_present = !resolve_keys_for_provider_at(
+            keys_path.as_deref(),
             &self.env_keys,
             &self.active_config.intelligence.base_url,
             self.active_config.intelligence.preset.as_deref(),
             &self.active_config.intelligence.credential_target,
         )
-        .is_some();
+        .is_empty();
         self.auth_optional = self.active_config.intelligence.auth_optional
             || is_loopback_provider_url(&self.active_config.intelligence.base_url);
 
         let mut run_cfg = self.active_config.intelligence.clone();
         run_cfg.vision_enabled = self.vision_enabled;
-        let creds = Arc::new(EnvCredResolver::new(&run_cfg, self.env_keys.clone()));
+        let creds = Arc::new(EnvCredResolver::new_with_config_path(
+            &run_cfg,
+            self.env_keys.clone(),
+            self.config_path.as_deref(),
+        ));
         match OpenAiProvider::new(run_cfg, creds) {
             Ok(provider) => {
                 provider.set_vision_enabled(self.vision_enabled);
@@ -753,6 +769,7 @@ impl SessionState {
 
     fn prepare_active_run(&mut self, stage: &str, notch_msg: String) {
         self.last_turn_display_text = None;
+        self.pending_steer_ack = false;
         self.sync_pause_state(false, false);
         self.stage = stage.to_string();
         if self.hands_free_enabled {
@@ -874,6 +891,7 @@ impl SessionState {
             SteeringCommand::Abort => {
                 ctrl.cancel();
                 self.last_turn_display_text = None;
+                self.pending_steer_ack = false;
                 self.sync_pause_state(false, false);
                 self.stage = "CANCELLING".to_string();
                 let st = if self.hands_free_muted {
@@ -900,6 +918,7 @@ impl SessionState {
             SteeringCommand::Resume => {
                 ctrl.resume();
                 self.last_turn_display_text = None;
+                self.pending_steer_ack = false;
                 self.sync_pause_state(false, false);
                 self.stage = "EXECUTING".to_string();
                 let st = if self.hands_free_muted {
@@ -914,6 +933,7 @@ impl SessionState {
             | SteeringCommand::ClickHere
             | SteeringCommand::ContextSteer(_) => {
                 ctrl.steer(trimmed);
+                self.pending_steer_ack = true;
                 self.sync_pause_state(false, false);
                 self.stage = "STEERING".to_string();
                 let st = if self.hands_free_muted {
@@ -956,13 +976,20 @@ impl SessionState {
             env_vars: Vec::new(),
         };
         let env_keys = self.env_keys.clone();
+        let cfg_path = self.config_path.clone();
         let timeout = Duration::from_millis(self.active_config.intelligence.timeout_ms.max(8_000));
         let tx = ev_tx.clone();
         rt.spawn(async move {
-            let res = fetch_models_for_target(&models_target, &env_keys, timeout, &cancel)
-                .await
-                .map(|(list, _)| list)
-                .map_err(|e| format_user_error(&e.to_string()));
+            let res = fetch_models_for_target_at(
+                &models_target,
+                &env_keys,
+                cfg_path.as_deref(),
+                timeout,
+                &cancel,
+            )
+            .await
+            .map(|(list, _)| list)
+            .map_err(|e| format_user_error(&e.to_string()));
             if !cancel.is_cancelled() {
                 let _ = tx.send(SessionEvent::ProviderModelsLoaded {
                     request_id,
@@ -973,15 +1000,11 @@ impl SessionState {
         request_id
     }
 
-    /// Saves a provider API key to Windows Credential Manager and rebuilds the active provider if
-    /// `credential_target` matches the active configuration.
-    pub fn update_api_key(
+    fn rebuild_if_active_target(
         &mut self,
         rt: &Arc<tokio::runtime::Runtime>,
         credential_target: &str,
-        secret: &str,
-    ) -> anyhow::Result<()> {
-        store_credential(credential_target, secret)?;
+    ) {
         if self
             .active_config
             .intelligence
@@ -990,6 +1013,91 @@ impl SessionState {
         {
             self.rebuild_shared_provider(Some(rt));
         }
+    }
+
+    /// Saves a provider API key into the shared DPAPI `keys.dpapi` store and rebuilds the active
+    /// provider if `credential_target` matches the active configuration.
+    pub fn update_api_key(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        credential_target: &str,
+        secret: &str,
+    ) -> anyhow::Result<()> {
+        store_credential_at(self.config_path.as_deref(), credential_target, secret)?;
+        self.rebuild_if_active_target(rt, credential_target);
+        Ok(())
+    }
+
+    /// Adds a named API key into the shared DPAPI `keys.dpapi` store and refreshes active state.
+    pub fn add_api_key(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        credential_target: &str,
+        name: Option<&str>,
+        secret: &str,
+    ) -> anyhow::Result<ProviderKeyMeta> {
+        let path = resolve_keys_path(self.config_path.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("cannot determine encrypted key store path"))?;
+        let meta = add_provider_key(&path, credential_target, name, secret)?;
+        self.rebuild_if_active_target(rt, credential_target);
+        Ok(meta)
+    }
+
+    /// Renames a saved API key in the shared DPAPI `keys.dpapi` store.
+    pub fn rename_api_key(
+        &mut self,
+        credential_target: &str,
+        key_id: u64,
+        new_name: &str,
+    ) -> anyhow::Result<()> {
+        let path = resolve_keys_path(self.config_path.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("cannot determine encrypted key store path"))?;
+        rename_provider_key(&path, credential_target, key_id, new_name)?;
+        Ok(())
+    }
+
+    /// Enables or disables a saved API key. Returns `Err(KeyStoreError::LastEnabledKey)` when
+    /// trying to turn off the last toggled-on key for a provider.
+    pub fn set_api_key_enabled(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        credential_target: &str,
+        key_id: u64,
+        enabled: bool,
+    ) -> Result<(), KeyStoreError> {
+        let path =
+            resolve_keys_path(self.config_path.as_deref()).ok_or(KeyStoreError::MissingPath)?;
+        set_provider_key_enabled(&path, credential_target, key_id, enabled)?;
+        self.rebuild_if_active_target(rt, credential_target);
+        Ok(())
+    }
+
+    /// Reorders a saved API key up (`delta < 0`) or down (`delta > 0`) in failover priority order.
+    pub fn move_api_key(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        credential_target: &str,
+        key_id: u64,
+        delta: isize,
+    ) -> anyhow::Result<()> {
+        let path = resolve_keys_path(self.config_path.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("cannot determine encrypted key store path"))?;
+        move_provider_key(&path, credential_target, key_id, delta)?;
+        self.rebuild_if_active_target(rt, credential_target);
+        Ok(())
+    }
+
+    /// Deletes a single saved API key from the shared DPAPI `keys.dpapi` store.
+    pub fn delete_api_key(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        credential_target: &str,
+        key_id: u64,
+    ) -> anyhow::Result<()> {
+        let path = resolve_keys_path(self.config_path.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("cannot determine encrypted key store path"))?;
+        delete_provider_key(&path, credential_target, key_id)?;
+        self.rebuild_if_active_target(rt, credential_target);
         Ok(())
     }
 
@@ -1035,7 +1143,7 @@ impl SessionState {
         no_auth: bool,
     ) -> anyhow::Result<CustomProviderProfile> {
         let save_path = self.config_path.clone();
-        add_custom_provider_in_config(
+        add_custom_provider_in_config_at(
             &mut self.active_config,
             name,
             base_url,
@@ -1054,8 +1162,11 @@ impl SessionState {
         name: &str,
     ) -> anyhow::Result<CustomProviderProfile> {
         let save_path = self.config_path.clone();
-        let (removed, was_active) =
-            remove_custom_provider_in_config(&mut self.active_config, name, save_path.as_deref())?;
+        let (removed, was_active) = remove_custom_provider_in_config_at(
+            &mut self.active_config,
+            name,
+            save_path.as_deref(),
+        )?;
         if was_active {
             self.provider_label = active_provider_display_name(&self.active_config.intelligence);
             self.model = self.active_config.intelligence.model.clone();
@@ -1478,6 +1589,9 @@ impl SessionState {
             }
             SessionEvent::Agent(ae) => match ae {
                 AgentEvent::Observing { turn } => {
+                    if self.pending_steer_ack {
+                        return None;
+                    }
                     self.stage = "OBSERVING".to_string();
                     self.turn_label = format_turn_label(turn, self.max_turns);
                     if self.hands_free_enabled
@@ -1499,6 +1613,9 @@ impl SessionState {
                     self.browser_url = browser_url.unwrap_or_else(|| "<none>".to_string());
                 }
                 AgentEvent::Planning { turn } => {
+                    if self.pending_steer_ack {
+                        return None;
+                    }
                     self.stage = "PLANNING".to_string();
                     self.turn_label = format_turn_label(turn, self.max_turns);
                     if self.hands_free_enabled && !self.hands_free_paused {
@@ -1522,6 +1639,9 @@ impl SessionState {
                     step_count,
                     model_latency_ms,
                 } => {
+                    if self.pending_steer_ack {
+                        return None;
+                    }
                     self.model_latency_ms = Some(model_latency_ms);
                     self.stage = if step_count > 0 {
                         "EXECUTING".to_string()
@@ -1594,6 +1714,7 @@ impl SessionState {
                     }
                 }
                 AgentEvent::Steered { note } => {
+                    self.pending_steer_ack = false;
                     self.stage = "STEERED".to_string();
                     self.push_log(format!("  [Steered] {}", ellipsize(&note, 110)));
                 }
@@ -1674,6 +1795,7 @@ impl SessionState {
                 self.running_cancel = None;
                 self.running_control = None;
                 self.pending_approval = None;
+                self.pending_steer_ack = false;
                 self.sync_pause_state(false, false);
                 if !self.sticky_overlay_active
                     && let Some(overlay) = &self.active_overlay
@@ -2473,5 +2595,35 @@ mod tests {
             "Planning must not revert notch back to previous turn display_text, got {:?}",
             state.notch_text
         );
+
+        // Stale Planned event queued before the loop consumed steering must be ignored.
+        let _ = state.apply_event(SessionEvent::Agent(AgentEvent::Planned {
+            turn: 1,
+            done: false,
+            summary: "Still opening Chrome".to_string(),
+            display_text: Some("Still opening Chrome...".to_string()),
+            step_count: 1,
+            model_latency_ms: 90,
+        }));
+        assert!(
+            state.notch_text.contains("use Microsoft Edge instead"),
+            "stale Planned must not overwrite steer text, got {:?}",
+            state.notch_text
+        );
+
+        // Once the loop acknowledges steering, subsequent Planned events update the notch normally.
+        let _ = state.apply_event(SessionEvent::Agent(AgentEvent::Steered {
+            note: "use Microsoft Edge instead".to_string(),
+        }));
+        assert!(!state.pending_steer_ack);
+        let _ = state.apply_event(SessionEvent::Agent(AgentEvent::Planned {
+            turn: 2,
+            done: false,
+            summary: "Opening Edge".to_string(),
+            display_text: Some("Switching to Microsoft Edge...".to_string()),
+            step_count: 1,
+            model_latency_ms: 85,
+        }));
+        assert_eq!(state.notch_text, "Switching to Microsoft Edge...");
     }
 }

@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use seadive_intelligence::{find_provider_preset, supported_thinking_modes};
 use seadive_session::{
-    ProviderTarget, build_provider_summaries, check_latest_release, filter_listed_models,
+    ProviderTarget, build_provider_summaries_at, check_latest_release, filter_listed_models,
     install_release_update, prepare_moonshine_model, resolve_key_for_provider,
 };
 
@@ -72,7 +72,11 @@ pub(crate) fn open_onboarding_modal(state: &mut TuiState) {
             .push_log("Finish or stop the current task/recording before opening setup.");
         return;
     }
-    let summaries = build_provider_summaries(&state.session.active_config, &state.session.env_keys);
+    let summaries = build_provider_summaries_at(
+        &state.session.active_config,
+        &state.session.env_keys,
+        state.session.config_path.as_deref(),
+    );
     let selected_provider = summaries.iter().position(|s| s.active).unwrap_or(0);
     let model_id = summaries
         .get(selected_provider)
@@ -98,7 +102,11 @@ pub(crate) fn open_provider_modal(state: &mut TuiState) {
             .push_log("Finish or stop the current task/recording before switching provider.");
         return;
     }
-    let summaries = build_provider_summaries(&state.session.active_config, &state.session.env_keys);
+    let summaries = build_provider_summaries_at(
+        &state.session.active_config,
+        &state.session.env_keys,
+        state.session.config_path.as_deref(),
+    );
     let active_idx = summaries.iter().position(|s| s.active).unwrap_or(0);
     state.provider_modal = Some(ProviderModalView::Providers {
         selected: active_idx,
@@ -359,9 +367,10 @@ pub(crate) fn handle_provider_modal_key(
                                 status_msg =
                                     Some(format!("Removed custom provider `{}`.", removed.name));
                                 selected = selected.saturating_sub(1);
-                                summaries = build_provider_summaries(
+                                summaries = build_provider_summaries_at(
                                     &state.session.active_config,
                                     &state.session.env_keys,
+                                    state.session.config_path.as_deref(),
                                 );
                             }
                             Err(err) => {
@@ -491,13 +500,16 @@ pub(crate) fn handle_provider_modal_key(
                         },
                     );
                 } else {
-                    let summaries = build_provider_summaries(
+                    let summaries = build_provider_summaries_at(
                         &state.session.active_config,
                         &state.session.env_keys,
+                        state.session.config_path.as_deref(),
                     );
                     state.provider_modal = Some(ProviderModalView::Providers {
                         selected: 0,
-                        status_msg: Some(format!("Saved API key for {provider_name}.")),
+                        status_msg: Some(format!(
+                            "Saved API key for {provider_name} (keys.dpapi)."
+                        )),
                         summaries,
                     });
                 }
@@ -1596,7 +1608,7 @@ pub(crate) fn draw_provider_modal(
             let mut lines = vec![
                 Line::from(format!("Provider: {provider_name}")),
                 Line::from(format!(
-                    "Stored securely in Windows Credential Manager (`{credential_target}`)"
+                    "Stored encrypted in shared keys.dpapi (`{credential_target}`)"
                 )),
                 Line::from(""),
                 Line::from(Span::styled(

@@ -66,6 +66,7 @@ impl ApprovalHandler for InteractiveTerminalApprover {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_ask_command<W: Write>(
     config: &AppConfig,
+    config_path: Option<&std::path::Path>,
     env_keys: HashMap<String, String>,
     instruction: &str,
     dry_run: bool,
@@ -85,7 +86,11 @@ pub(crate) fn run_ask_command<W: Write>(
         .context("failed to initialize desktop/browser observer")?;
     let mut intel_cfg = config.intelligence.clone();
     intel_cfg.vision_enabled = vision;
-    let creds = Arc::new(EnvCredResolver::new(&intel_cfg, env_keys));
+    let creds = Arc::new(EnvCredResolver::new_with_config_path(
+        &intel_cfg,
+        env_keys,
+        config_path,
+    ));
     let provider = OpenAiProvider::new(intel_cfg, creds)
         .context("failed to initialize intelligence provider")?;
 
