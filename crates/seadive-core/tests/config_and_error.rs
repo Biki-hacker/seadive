@@ -81,6 +81,43 @@ fn layered_precedence_file_then_env_then_cli() {
 }
 
 #[test]
+fn preferences_and_thinking_mode_roundtrip_and_validate() {
+    let dir = temp_dir("prefs_thinking");
+    let cfg_path = dir.join("config.toml");
+
+    let mut cfg = AppConfig::default();
+    assert!(cfg.preferences.auto_check_updates);
+    assert_eq!(cfg.preferences.approval_mode, None);
+    assert_eq!(
+        cfg.intelligence.thinking_mode,
+        seadive_core::ThinkingMode::Auto
+    );
+
+    cfg.preferences.approval_mode = Some("auto-ui".to_string());
+    cfg.preferences.auto_check_updates = false;
+    cfg.intelligence.thinking_mode = seadive_core::ThinkingMode::High;
+    seadive_core::save_config(&cfg_path, &cfg).expect("save config with prefs");
+
+    let reloaded = load_config(Some(&cfg_path), true, |_| None, &CliOverrides::default())
+        .expect("reload config");
+    assert_eq!(
+        reloaded.config.preferences.approval_mode.as_deref(),
+        Some("auto-ui")
+    );
+    assert!(!reloaded.config.preferences.auto_check_updates);
+    assert_eq!(
+        reloaded.config.intelligence.thinking_mode,
+        seadive_core::ThinkingMode::High
+    );
+
+    let mut bad = cfg;
+    bad.preferences.approval_mode = Some("yolo".to_string());
+    assert!(bad.validate().is_err());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn rejects_secrets_and_unknown_keys_in_config_file() {
     let dir = temp_dir("secret");
     let cfg_path = dir.join("config.toml");

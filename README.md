@@ -51,19 +51,27 @@ service.
 ### Highlights
 
 - **Native desktop access:** Windows UI Automation, window discovery, on-demand
-  Windows Graphics Capture, OCR, keyboard/mouse input, and action verification.
+  Windows Graphics Capture, OCR, independent custom agent cursor
+  (`assets/cursor.png`) with background `PostMessageW` mouse input, and action
+  verification.
 - **Two front ends:** `seadive.exe` provides CLI commands and an interactive
-  Ratatui terminal UI; `seadive-gui.exe` provides the native desktop app.
-- **Provider choice:** built-in presets for OpenAI, Google, Anthropic, OpenRouter,
-  Groq, DeepSeek, Mistral, xAI, Together, and local Ollama, plus custom
-  OpenAI-compatible endpoints.
-- **Safety controls:** confirmation by default, typed and validated actions,
-  protected filesystem locations, cancellation, and an inspectable action history.
+  Ratatui terminal UI; `seadive-gui.exe` provides the native desktop app (`wgpu`
+  with automatic `glow` fallback).
+- **Provider choice & thinking modes:** built-in presets for OpenAI, Google,
+  Anthropic, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, and local
+  Ollama (plus custom OpenAI-compatible endpoints), with provider- and
+  model-specific thinking/reasoning depth controls.
+- **Safety controls & overlays:** confirmation by default (persisted across
+  restarts), typed and validated actions, always-on-top overlays with clickable
+  **Yes / No / Turn Off** buttons and global hotkeys, protected filesystem
+  locations, cancellation, and an inspectable action history.
 - **Browser and computer workflows:** loopback-only Chrome DevTools Protocol
-  integration, scoped filesystem operations, and bounded process execution.
-- **Local voice:** push-to-talk and optional hands-free English speech recognition
-  using CPU-based Moonshine, with a floating quick-control notch; the model is
-  downloaded on demand.
+  integration, primary logged-in Chrome profile launching, scoped filesystem
+  operations, and bounded process execution.
+- **Local voice & self-updates:** push-to-talk and optional hands-free English
+  speech recognition using CPU-based Moonshine with a floating notch (global
+  shortcuts while visible), plus SHA-256-verified GitHub Releases updates for
+  both GUI and CLI.
 - **Persistent history:** local SQLite task history and precondition-checked
   workflow replay.
 
@@ -190,10 +198,12 @@ For the native desktop interface:
 | `seadive history` | Inspect recent tasks and action records |
 | `seadive workflow list` | List saved workflows |
 | `seadive voice status` | Check local speech-model availability |
+| `seadive update [--check]` | Check GitHub Releases and self-update `seadive.exe` |
 | `seadive --help` | Show all commands and options |
 
 Add `--json` to supported commands for machine-readable output. `ask` accepts
-`--vision`, `--no-vision`, `--no-som`, `--cdp-port`, `--max-turns`, and `--mode`.
+`--vision`, `--no-vision`, `--no-som`, `--cdp-port`, `--max-turns`, and `--mode`
+(omitting `--mode` uses your last saved approval mode from `config.toml`).
 The default turn limit is `0` (unlimited); conservative no-progress guards remain
 active.
 
@@ -204,26 +214,41 @@ active.
 | `Enter` | Submit a task; during a running task, provide steering input |
 | `Up` / `Down` | Recall command history |
 | `Y` / `N` | Approve or deny a pending action |
+| `F1` | Open the first-run setup wizard |
 | `F2` / `Ctrl+R` | Toggle push-to-talk recording |
-| `F3` | Download or preload the local Moonshine model |
+| `F3` | Open Settings (approval/thinking mode, vision, STT, runtime, updates) |
 | `F4` | Toggle visual screenshot capture |
 | `F5` | Cancel the active task |
-| `F6` | Cycle approval modes |
+| `F6` | Cycle approval modes (saved automatically) |
 | `F7` | Toggle hands-free voice mode |
 | `F8` | Clear the screen annotation overlay |
 | `F9` / `Ctrl+P` | Open the provider and model selector |
 | `Esc` | Clear typed input, or exit when idle and input is empty |
 | `Ctrl+Q` | Exit |
 
+### Global overlay & notch shortcuts (work while unfocused / minimized)
+
+| Shortcut | Active when | Action |
+|---|---|---|
+| `Ctrl+Alt+X` | Annotation overlay visible | Turn off annotation overlay |
+| `Ctrl+Alt+Y` | Yes/No confirmation overlay visible | Approve (Yes) |
+| `Ctrl+Alt+N` | Yes/No confirmation overlay visible | Deny (No) |
+| `Ctrl+Alt+M` | Hands-Free notch visible | Toggle Mute |
+| `Ctrl+Alt+P` | Hands-Free notch visible | Toggle Pause / Resume |
+| `Ctrl+Alt+S` | Hands-Free notch visible | Stop active task / Hands-Free |
+| `Ctrl+Alt+T` | Hands-Free notch visible | Toggle inline Type input |
+
 Voice recognition uses the CPU-based `moonshine-medium-streaming-en` model. It is
 not bundled with the executable; the first download currently occupies about
-270 MB on disk. Hands-free mode keeps the microphone active while explicitly
-enabled—use `F7` to turn it off.
+270 MB on disk (download/preload from `F3` Settings). Hands-free mode keeps the
+microphone active while explicitly enabled—use `F7` or `Ctrl+Alt+S` to turn it off.
 
 ## Approval modes
 
-The default mode is **Confirm**. You can choose a mode with `--mode` for `ask` or
-`ui`, or cycle modes with `F6` in the TUI.
+The default mode on first launch is **Confirm**. Both CLI and GUI remember your
+last selected mode in `%APPDATA%\Seadive\config.toml` under `[preferences]`.
+You can override it per run with `--mode` for `ask` or `ui`, change it in `F3`
+Settings, or cycle modes with `F6`.
 
 | Mode | Behavior |
 |---|---|
@@ -247,8 +272,10 @@ locations.
 
 The default configuration file is `%APPDATA%\Seadive\config.toml`. Use
 `--config <path>` to select another file. Non-secret settings include the active
-provider, model, base URL, logging preferences, data directory, and optional
-additional filesystem roots.
+provider, model, base URL, `thinking_mode` (`auto`, `off`, `minimal`, `low`,
+`medium`, `high`, `xhigh` — filtered per provider and model), logging
+preferences, data directory, optional additional filesystem roots, and shared
+`[preferences]` (`approval_mode` and `auto_check_updates`).
 
 Built-in provider presets include:
 
@@ -274,9 +301,11 @@ credentials in config files, shell history, screenshots, logs, or issue reports.
 Seadive is a **single-process, modular Rust workspace**. The GUI and CLI/TUI share
 `seadive-session`, the same orchestration and safety layers, and the same native
 Windows integrations. There is no frontend-to-backend subprocess or IPC hop.
-The desktop UI is built with `eframe`/`egui` and the `glow` OpenGL renderer; its
-Console, Activity, Workflows, Providers, and Settings views receive shared
-session events and repaint on demand rather than polling continuously.
+The desktop UI is built with `eframe`/`egui` using the `wgpu` renderer
+(DirectX 12 native on Windows with Vulkan/GL/WARP fallback) and automatic `glow`
+OpenGL fallback (`SEADIVE_GUI_RENDERER=wgpu|glow` overrides); its Console,
+Activity, Workflows, Providers, and Settings views receive shared session events
+and repaint on demand rather than polling continuously.
 
 ```mermaid
 flowchart LR

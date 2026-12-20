@@ -46,9 +46,9 @@ use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, Ope
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-    VK_RETURN, VK_RIGHT,
+    GetFocus, GetKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, ReleaseCapture,
+    SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_BACK,
+    VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
@@ -59,10 +59,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR,
-    WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_SETCURSOR, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -74,6 +74,11 @@ const WM_APP_UPDATE: u32 = WM_APP + 11;
 const WM_APP_HIDE: u32 = WM_APP + 12;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const CF_UNICODETEXT_FMT: u32 = 13;
+
+const HOTKEY_MUTE_ID: i32 = 101;
+const HOTKEY_PAUSE_ID: i32 = 102;
+const HOTKEY_STOP_ID: i32 = 103;
+const HOTKEY_TYPE_ID: i32 = 104;
 
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_FAST_MS: u32 = 16;
@@ -867,6 +872,29 @@ struct NotchWindowState {
     prev_foreground: isize,
     win_x: i32,
     win_y: i32,
+    hotkeys_registered: bool,
+}
+
+fn set_notch_hotkeys(hwnd: HWND, state: &mut NotchWindowState, enable: bool) {
+    if state.hotkeys_registered == enable {
+        return;
+    }
+    // SAFETY: Registers/unregisters the 4 global Hands-Free notch button shortcuts on our own HWND.
+    unsafe {
+        if enable {
+            let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_MUTE_ID, mods, u32::from(b'M'));
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_PAUSE_ID, mods, u32::from(b'P'));
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_STOP_ID, mods, u32::from(b'S'));
+            let _ = RegisterHotKey(Some(hwnd), HOTKEY_TYPE_ID, mods, u32::from(b'T'));
+        } else {
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MUTE_ID);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE_ID);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_STOP_ID);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TYPE_ID);
+        }
+    }
+    state.hotkeys_registered = enable;
 }
 
 fn work_area_rect() -> Rect {
@@ -995,6 +1023,7 @@ fn run_notch_thread(
             prev_foreground: 0,
             win_x: 0,
             win_y: 0,
+            hotkeys_registered: false,
         }));
         // Transfer ownership to raw pointer BEFORE `CreateWindowExW` so any synchronous messages
         // during creation never alias a live stack `Box` (avoiding Stacked Borrows UB & double-free).
@@ -1290,6 +1319,7 @@ fn hide_notch_window(hwnd: HWND, cell: &RefCell<NotchWindowState>) {
         state.typing_open = false;
         state.renderer.cached_dib = None;
         state.timer_interval_ms = 0;
+        set_notch_hotkeys(hwnd, &mut state, false);
         typing
     };
     if was_typing {
@@ -1382,6 +1412,7 @@ unsafe extern "system" fn notch_wndproc(
                             if !was_visible {
                                 state.visible = true;
                                 state.show_started_at = Instant::now();
+                                set_notch_hotkeys(hwnd, &mut state, true);
                             }
                             render_notch_window(hwnd, &mut state);
                             ensure_notch_timer(hwnd, &mut state);
@@ -1933,8 +1964,33 @@ unsafe extern "system" fn notch_wndproc(
                 }
                 return LRESULT(0);
             }
+            WM_HOTKEY => {
+                let id = wparam.0 as i32;
+                let (action_cb, was_typing) = match cell.try_borrow() {
+                    Ok(state) => (Arc::clone(&state.on_action), state.typing_open),
+                    Err(_) => return LRESULT(0),
+                };
+                match id {
+                    HOTKEY_MUTE_ID => action_cb(NotchAction::ToggleMute),
+                    HOTKEY_PAUSE_ID => action_cb(NotchAction::TogglePause),
+                    HOTKEY_STOP_ID => action_cb(NotchAction::Stop),
+                    HOTKEY_TYPE_ID => {
+                        if was_typing {
+                            close_typing_mode(hwnd, cell, true);
+                        } else {
+                            open_typing_mode(hwnd, cell);
+                        }
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
             WM_DESTROY => {
                 unsafe {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MUTE_ID);
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PAUSE_ID);
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_STOP_ID);
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_TYPE_ID);
                     let _ = KillTimer(Some(hwnd), TIMER_ANIM_ID);
                     PostQuitMessage(0);
                 }

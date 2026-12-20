@@ -384,6 +384,7 @@ impl ExecutionTimeline {
             | SessionEvent::HandsFreeSpeechStarted { .. }
             | SessionEvent::HandsFreeStarted { .. }
             | SessionEvent::Notch(_)
+            | SessionEvent::Overlay(_)
             | SessionEvent::RuntimeWarmed { .. }
             | SessionEvent::ProviderModelsLoaded { .. } => {}
         }

@@ -9,8 +9,8 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use seadive_core::{
-    ActionStep, FailureClass, IntelligenceConfig, extract_url_host, is_allowed_provider_url,
-    is_loopback_provider_url,
+    ActionStep, FailureClass, IntelligenceConfig, ThinkingMode, extract_url_host,
+    is_allowed_provider_url, is_loopback_provider_url,
 };
 use seadive_runtime::CancelToken;
 use serde::{Deserialize, Serialize};
@@ -102,7 +102,7 @@ pub struct OpenAiProvider {
     cached_api_key: RwLock<Option<String>>,
     schema_mode: AtomicU8,
     supports_stream: AtomicBool,
-    reasoning_minimal_enabled: AtomicBool,
+    thinking_enabled: AtomicBool,
     vision_enabled: AtomicBool,
 }
 
@@ -183,8 +183,6 @@ struct WireChatRequest<'a> {
     model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<&'a serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "is_false_ref")]
     stream: bool,
     messages: [WireChatMessage<'a>; 2],
@@ -208,14 +206,466 @@ struct WireRecoverPayload<'a> {
     failure: &'a RecoveryContext,
 }
 
-fn should_enable_reasoning_minimal(cfg: &IntelligenceConfig) -> bool {
-    let model_lower = cfg.model.to_ascii_lowercase();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkingProviderFamily {
+    OpenAi,
+    Google,
+    Anthropic,
+    OpenRouter,
+    Groq,
+    DeepSeek,
+    Mistral,
+    Xai,
+    Together,
+    Ollama,
+    Other,
+}
+
+fn thinking_provider_family(base_url: &str) -> ThinkingProviderFamily {
+    let Some(host) = extract_url_host(base_url) else {
+        return ThinkingProviderFamily::Other;
+    };
+    let h = host.to_ascii_lowercase();
+    if h == "api.openai.com" {
+        ThinkingProviderFamily::OpenAi
+    } else if h == "generativelanguage.googleapis.com" {
+        ThinkingProviderFamily::Google
+    } else if h == "api.anthropic.com" {
+        ThinkingProviderFamily::Anthropic
+    } else if h == "openrouter.ai" {
+        ThinkingProviderFamily::OpenRouter
+    } else if h == "api.groq.com" {
+        ThinkingProviderFamily::Groq
+    } else if h == "api.deepseek.com" {
+        ThinkingProviderFamily::DeepSeek
+    } else if h == "api.mistral.ai" {
+        ThinkingProviderFamily::Mistral
+    } else if h == "api.x.ai" {
+        ThinkingProviderFamily::Xai
+    } else if h == "api.together.xyz" {
+        ThinkingProviderFamily::Together
+    } else if is_loopback_provider_url(base_url) {
+        ThinkingProviderFamily::Ollama
+    } else {
+        ThinkingProviderFamily::Other
+    }
+}
+
+fn is_anthropic_adaptive_model(base_name: &str) -> bool {
+    base_name.contains("claude-4-6")
+        || base_name.contains("claude-4.6")
+        || base_name.contains("claude-4-7")
+        || base_name.contains("claude-4.7")
+        || base_name.contains("claude-4-8")
+        || base_name.contains("claude-4.8")
+        || base_name.contains("-4-6")
+        || base_name.contains("-4-7")
+        || base_name.contains("-4-8")
+        || base_name.contains("sonnet-5")
+        || base_name.contains("opus-5")
+        || base_name.contains("haiku-5")
+        || base_name.contains("claude-5")
+}
+
+fn is_anthropic_legacy_thinking_model(base_name: &str) -> bool {
+    base_name.contains("3-7")
+        || base_name.contains("3.7")
+        || base_name.contains("sonnet-4")
+        || base_name.contains("opus-4")
+        || base_name.contains("haiku-4-5")
+        || base_name.contains("haiku-4.5")
+}
+
+fn is_openai_reasoning_model(base_name: &str) -> bool {
+    base_name.starts_with("gpt-5")
+        || base_name.starts_with("gpt-6")
+        || base_name.starts_with("o1")
+        || base_name.starts_with("o3")
+        || base_name.starts_with("o4")
+}
+
+fn is_groq_reasoning_model(base_name: &str) -> bool {
+    base_name.contains("qwen3")
+        || base_name.contains("gpt-oss")
+        || base_name.contains("deepseek-r1")
+        || base_name.contains("r1-distill")
+}
+
+fn is_mistral_reasoning_model(base_name: &str) -> bool {
+    base_name.contains("magistral")
+        || base_name.contains("mistral-small-4")
+        || base_name.contains("mistral-small-2603")
+        || base_name.contains("mistral-medium-3-5")
+        || base_name.contains("mistral-large-4")
+        || base_name.contains("mistral-large-latest")
+}
+
+fn is_xai_reasoning_model(base_name: &str) -> bool {
+    base_name.contains("grok-3-mini") || base_name.contains("grok-4")
+}
+
+fn is_together_reasoning_model(base_name: &str) -> bool {
+    base_name.contains("qwen3")
+        || base_name.contains("deepseek-r1")
+        || base_name.contains("deepseek-v3")
+        || base_name.contains("deepseek-v4")
+        || base_name.contains("gpt-oss")
+}
+
+/// Returns the provider- and model-specific [`ThinkingMode`] choices supported on the wire.
+#[must_use]
+pub fn supported_thinking_modes(base_url: &str, model: &str) -> &'static [ThinkingMode] {
+    use ThinkingMode::*;
+    let model_lower = model.trim().to_ascii_lowercase();
     let base_name = model_lower.rsplit('/').next().unwrap_or(&model_lower);
-    let google_host = extract_url_host(&cfg.base_url)
-        .is_some_and(|h| h.eq_ignore_ascii_case("generativelanguage.googleapis.com"));
-    (google_host && base_name.contains("gemini-3"))
-        || base_name.starts_with("gpt-5")
-        || base_name.contains("gemini-3")
+    match thinking_provider_family(base_url) {
+        ThinkingProviderFamily::OpenAi => {
+            if base_name.starts_with("gpt-5") || base_name.starts_with("gpt-6") {
+                &[Auto, Off, Minimal, Low, Medium, High, XHigh]
+            } else if base_name.starts_with("o1")
+                || base_name.starts_with("o3")
+                || base_name.starts_with("o4")
+            {
+                &[Auto, Low, Medium, High]
+            } else {
+                &[Auto]
+            }
+        }
+        ThinkingProviderFamily::Google => {
+            if base_name.contains("gemini-4") {
+                &[Auto, Minimal, Low, Medium, High, XHigh]
+            } else if base_name.contains("gemini-3") {
+                &[Auto, Minimal, Low, Medium, High]
+            } else if base_name.contains("gemini-2.5-pro") {
+                &[Auto, Low, Medium, High]
+            } else if base_name.contains("gemini-2.5") {
+                &[Auto, Off, Minimal, Low, Medium, High]
+            } else {
+                &[Auto]
+            }
+        }
+        ThinkingProviderFamily::Anthropic => {
+            if is_anthropic_adaptive_model(base_name) {
+                &[Auto, Off, Low, Medium, High, XHigh]
+            } else if is_anthropic_legacy_thinking_model(base_name) {
+                &[Auto, Off, Low, Medium, High]
+            } else {
+                &[Auto]
+            }
+        }
+        ThinkingProviderFamily::OpenRouter => &[Auto, Off, Minimal, Low, Medium, High, XHigh],
+        ThinkingProviderFamily::Groq => {
+            if base_name.contains("qwen3") {
+                &[Auto, Off, Low, Medium, High]
+            } else if is_groq_reasoning_model(base_name) {
+                &[Auto, Low, Medium, High]
+            } else {
+                &[Auto]
+            }
+        }
+        ThinkingProviderFamily::DeepSeek => {
+            if base_name.contains("reasoner") {
+                &[Auto, Low, High, XHigh]
+            } else {
+                &[Auto, Off, Low, High, XHigh]
+            }
+        }
+        ThinkingProviderFamily::Mistral => {
+            if is_mistral_reasoning_model(base_name) {
+                &[Auto, Off, Low, Medium, High]
+            } else {
+                &[Auto]
+            }
+        }
+        ThinkingProviderFamily::Xai => {
+            if base_name.contains("grok-3-mini") {
+                &[Auto, Low, High]
+            } else if base_name.contains("grok-4") {
+                &[Auto, Low, Medium, High, XHigh]
+            } else {
+                &[Auto]
+            }
+        }
+        ThinkingProviderFamily::Together => {
+            if is_together_reasoning_model(base_name) {
+                &[Auto, Off, Low, Medium, High]
+            } else {
+                &[Auto]
+            }
+        }
+        ThinkingProviderFamily::Ollama => &[Auto, Off, Low, Medium, High, XHigh],
+        ThinkingProviderFamily::Other => &[Auto, Off, Minimal, Low, Medium, High, XHigh],
+    }
+}
+
+/// Inserts provider- and model-specific thinking/reasoning parameters into an OpenAI-compatible
+/// chat completion JSON body. Returns `true` when any thinking field was added.
+pub fn apply_thinking_params(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    base_url: &str,
+    model: &str,
+    mode: ThinkingMode,
+    json_mode: bool,
+) -> bool {
+    let model_lower = model.trim().to_ascii_lowercase();
+    let base_name = model_lower.rsplit('/').next().unwrap_or(&model_lower);
+    let family = thinking_provider_family(base_url);
+
+    // `Auto` preserves low-latency minimal reasoning only on known fast-toggle models.
+    let effective = match mode {
+        ThinkingMode::Auto => {
+            if (family == ThinkingProviderFamily::Google && base_name.contains("gemini-3"))
+                || (matches!(
+                    family,
+                    ThinkingProviderFamily::OpenAi | ThinkingProviderFamily::Other
+                ) && base_name.starts_with("gpt-5"))
+                || base_name.contains("gemini-3")
+            {
+                ThinkingMode::Minimal
+            } else {
+                return false;
+            }
+        }
+        explicit => explicit,
+    };
+
+    let mut added = false;
+    match family {
+        ThinkingProviderFamily::OpenAi => {
+            if is_openai_reasoning_model(base_name) {
+                let val = match effective {
+                    ThinkingMode::Off => "none",
+                    ThinkingMode::Minimal => "minimal",
+                    ThinkingMode::Low => "low",
+                    ThinkingMode::Medium => "medium",
+                    ThinkingMode::High => "high",
+                    ThinkingMode::XHigh => "xhigh",
+                    ThinkingMode::Auto => return false,
+                };
+                body.insert("reasoning_effort".to_string(), serde_json::json!(val));
+                added = true;
+            }
+        }
+        ThinkingProviderFamily::Google => {
+            if base_name.contains("gemini-2.5")
+                || base_name.contains("gemini-3")
+                || base_name.contains("gemini-4")
+            {
+                let val = match effective {
+                    ThinkingMode::Off if base_name.contains("gemini-2.5-flash") => "none",
+                    ThinkingMode::Off => return false,
+                    ThinkingMode::Minimal => "minimal",
+                    ThinkingMode::Low => "low",
+                    ThinkingMode::Medium => "medium",
+                    ThinkingMode::High => "high",
+                    ThinkingMode::XHigh if base_name.contains("gemini-4") => "xhigh",
+                    ThinkingMode::XHigh => "high",
+                    ThinkingMode::Auto => return false,
+                };
+                body.insert("reasoning_effort".to_string(), serde_json::json!(val));
+                added = true;
+            }
+        }
+        ThinkingProviderFamily::Anthropic => {
+            if is_anthropic_adaptive_model(base_name) {
+                match effective {
+                    ThinkingMode::Off => {
+                        body.insert(
+                            "thinking".to_string(),
+                            serde_json::json!({ "type": "disabled" }),
+                        );
+                    }
+                    ThinkingMode::Low | ThinkingMode::Minimal => {
+                        body.insert(
+                            "thinking".to_string(),
+                            serde_json::json!({ "type": "adaptive" }),
+                        );
+                        body.insert(
+                            "output_config".to_string(),
+                            serde_json::json!({ "effort": "low" }),
+                        );
+                    }
+                    ThinkingMode::Medium => {
+                        body.insert(
+                            "thinking".to_string(),
+                            serde_json::json!({ "type": "adaptive" }),
+                        );
+                        body.insert(
+                            "output_config".to_string(),
+                            serde_json::json!({ "effort": "medium" }),
+                        );
+                    }
+                    ThinkingMode::High => {
+                        body.insert(
+                            "thinking".to_string(),
+                            serde_json::json!({ "type": "adaptive" }),
+                        );
+                        body.insert(
+                            "output_config".to_string(),
+                            serde_json::json!({ "effort": "high" }),
+                        );
+                    }
+                    ThinkingMode::XHigh => {
+                        body.insert(
+                            "thinking".to_string(),
+                            serde_json::json!({ "type": "adaptive" }),
+                        );
+                        body.insert(
+                            "output_config".to_string(),
+                            serde_json::json!({ "effort": "max" }),
+                        );
+                    }
+                    ThinkingMode::Auto => return false,
+                }
+                added = true;
+            } else if is_anthropic_legacy_thinking_model(base_name) {
+                let obj = match effective {
+                    ThinkingMode::Off => serde_json::json!({ "type": "disabled" }),
+                    ThinkingMode::Minimal | ThinkingMode::Low => {
+                        serde_json::json!({ "type": "enabled", "budget_tokens": 1024 })
+                    }
+                    ThinkingMode::Medium => {
+                        serde_json::json!({ "type": "enabled", "budget_tokens": 4096 })
+                    }
+                    ThinkingMode::High | ThinkingMode::XHigh => {
+                        serde_json::json!({ "type": "enabled", "budget_tokens": 8192 })
+                    }
+                    ThinkingMode::Auto => return false,
+                };
+                body.insert("thinking".to_string(), obj);
+                added = true;
+            }
+        }
+        ThinkingProviderFamily::OpenRouter => {
+            let obj = match effective {
+                ThinkingMode::Off => serde_json::json!({ "enabled": false }),
+                ThinkingMode::Minimal => serde_json::json!({ "effort": "minimal" }),
+                ThinkingMode::Low => serde_json::json!({ "effort": "low" }),
+                ThinkingMode::Medium => serde_json::json!({ "effort": "medium" }),
+                ThinkingMode::High => serde_json::json!({ "effort": "high" }),
+                ThinkingMode::XHigh => serde_json::json!({ "effort": "xhigh" }),
+                ThinkingMode::Auto => return false,
+            };
+            body.insert("reasoning".to_string(), obj);
+            added = true;
+        }
+        ThinkingProviderFamily::Groq => {
+            if is_groq_reasoning_model(base_name) {
+                let val = match effective {
+                    ThinkingMode::Off if base_name.contains("qwen3") => "none",
+                    ThinkingMode::Off => return false,
+                    ThinkingMode::Minimal | ThinkingMode::Low => "low",
+                    ThinkingMode::Medium => "medium",
+                    ThinkingMode::High | ThinkingMode::XHigh => "high",
+                    ThinkingMode::Auto => return false,
+                };
+                body.insert("reasoning_effort".to_string(), serde_json::json!(val));
+                if json_mode && effective != ThinkingMode::Off {
+                    body.insert("reasoning_format".to_string(), serde_json::json!("parsed"));
+                }
+                added = true;
+            }
+        }
+        ThinkingProviderFamily::DeepSeek => {
+            match effective {
+                ThinkingMode::Off => {
+                    body.insert(
+                        "thinking".to_string(),
+                        serde_json::json!({ "type": "disabled" }),
+                    );
+                }
+                ThinkingMode::Minimal | ThinkingMode::Low => {
+                    body.insert(
+                        "thinking".to_string(),
+                        serde_json::json!({ "type": "enabled" }),
+                    );
+                    body.insert("reasoning_effort".to_string(), serde_json::json!("low"));
+                }
+                ThinkingMode::Medium | ThinkingMode::High => {
+                    body.insert(
+                        "thinking".to_string(),
+                        serde_json::json!({ "type": "enabled" }),
+                    );
+                    body.insert("reasoning_effort".to_string(), serde_json::json!("high"));
+                }
+                ThinkingMode::XHigh => {
+                    body.insert(
+                        "thinking".to_string(),
+                        serde_json::json!({ "type": "enabled" }),
+                    );
+                    body.insert("reasoning_effort".to_string(), serde_json::json!("max"));
+                }
+                ThinkingMode::Auto => return false,
+            }
+            added = true;
+        }
+        ThinkingProviderFamily::Mistral => {
+            if is_mistral_reasoning_model(base_name) {
+                let val = match effective {
+                    ThinkingMode::Off => "none",
+                    ThinkingMode::Minimal | ThinkingMode::Low => "low",
+                    ThinkingMode::Medium => "medium",
+                    ThinkingMode::High | ThinkingMode::XHigh => "high",
+                    ThinkingMode::Auto => return false,
+                };
+                body.insert("reasoning_effort".to_string(), serde_json::json!(val));
+                added = true;
+            }
+        }
+        ThinkingProviderFamily::Xai => {
+            if is_xai_reasoning_model(base_name) {
+                let val = match effective {
+                    ThinkingMode::Off => return false,
+                    ThinkingMode::Minimal | ThinkingMode::Low => "low",
+                    ThinkingMode::Medium if base_name.contains("grok-4") => "medium",
+                    ThinkingMode::Medium => "low",
+                    ThinkingMode::High => "high",
+                    ThinkingMode::XHigh if base_name.contains("grok-4") => "xhigh",
+                    ThinkingMode::XHigh => "high",
+                    ThinkingMode::Auto => return false,
+                };
+                body.insert("reasoning_effort".to_string(), serde_json::json!(val));
+                added = true;
+            }
+        }
+        ThinkingProviderFamily::Together => {
+            if is_together_reasoning_model(base_name) {
+                match effective {
+                    ThinkingMode::Off => {
+                        body.insert(
+                            "reasoning".to_string(),
+                            serde_json::json!({ "enabled": false }),
+                        );
+                    }
+                    ThinkingMode::Minimal | ThinkingMode::Low => {
+                        body.insert("reasoning_effort".to_string(), serde_json::json!("low"));
+                    }
+                    ThinkingMode::Medium => {
+                        body.insert("reasoning_effort".to_string(), serde_json::json!("medium"));
+                    }
+                    ThinkingMode::High | ThinkingMode::XHigh => {
+                        body.insert("reasoning_effort".to_string(), serde_json::json!("high"));
+                    }
+                    ThinkingMode::Auto => return false,
+                }
+                added = true;
+            }
+        }
+        ThinkingProviderFamily::Ollama | ThinkingProviderFamily::Other => {
+            let val = match effective {
+                ThinkingMode::Off => "none",
+                ThinkingMode::Minimal => "minimal",
+                ThinkingMode::Low => "low",
+                ThinkingMode::Medium => "medium",
+                ThinkingMode::High => "high",
+                ThinkingMode::XHigh => "max",
+                ThinkingMode::Auto => return false,
+            };
+            body.insert("reasoning_effort".to_string(), serde_json::json!(val));
+            added = true;
+        }
+    }
+    added
 }
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -239,7 +689,6 @@ impl OpenAiProvider {
         let models_url = format!("{}/models", config.base_url);
         let auth_optional = config.auth_optional || is_loopback_provider_url(&config.base_url);
         let is_anthropic = is_anthropic_endpoint(&config.base_url);
-        let reasoning_minimal = should_enable_reasoning_minimal(&config);
         let vision = config.vision_enabled;
         Ok(Self {
             client,
@@ -252,7 +701,7 @@ impl OpenAiProvider {
             cached_api_key: RwLock::new(None),
             schema_mode: AtomicU8::new(SCHEMA_MODE_STRICT),
             supports_stream: AtomicBool::new(true),
-            reasoning_minimal_enabled: AtomicBool::new(reasoning_minimal),
+            thinking_enabled: AtomicBool::new(true),
             vision_enabled: AtomicBool::new(vision),
         })
     }
@@ -405,17 +854,11 @@ impl OpenAiProvider {
                     }
                     _ => None,
                 };
-                let reasoning_effort = if self.reasoning_minimal_enabled.load(Ordering::Relaxed) {
-                    Some("minimal")
-                } else {
-                    None
-                };
                 let stream = !force_non_stream_once && self.supports_stream.load(Ordering::Relaxed);
 
                 let wire_req = WireChatRequest {
                     model: &self.config.model,
                     response_format,
-                    reasoning_effort,
                     stream,
                     messages: [
                         WireChatMessage {
@@ -461,8 +904,26 @@ impl OpenAiProvider {
                     ],
                 };
 
+                let mut body_val = serde_json::to_value(&wire_req).map_err(|e| {
+                    IntelligenceError::ContextError {
+                        reason: format!("failed to serialize chat request: {e}"),
+                    }
+                })?;
+                let sent_thinking = if self.thinking_enabled.load(Ordering::Relaxed)
+                    && let Some(obj) = body_val.as_object_mut()
+                {
+                    apply_thinking_params(
+                        obj,
+                        &self.config.base_url,
+                        &self.config.model,
+                        self.config.thinking_mode,
+                        response_format.is_some(),
+                    )
+                } else {
+                    false
+                };
                 let body_bytes =
-                    serde_json::to_vec(&wire_req).map_err(|e| IntelligenceError::ContextError {
+                    serde_json::to_vec(&body_val).map_err(|e| IntelligenceError::ContextError {
                         reason: format!("failed to serialize chat request: {e}"),
                     })?;
 
@@ -472,6 +933,9 @@ impl OpenAiProvider {
                     .header(CONTENT_TYPE, "application/json")
                     .header(ACCEPT, "text/event-stream, application/json")
                     .body(body_bytes);
+                if self.is_anthropic {
+                    req_builder = req_builder.header("anthropic-version", ANTHROPIC_API_VERSION);
+                }
                 if let Some(key) = api_key.as_deref() {
                     req_builder = req_builder.header(AUTHORIZATION, format!("Bearer {key}"));
                 }
@@ -596,14 +1060,17 @@ impl OpenAiProvider {
                             compat_downgrades += 1;
                             continue 'compat_retry;
                         }
-                        if reasoning_effort.is_some()
-                            && (lower.contains("reasoning") || lower.contains("invalid_argument"))
+                        if sent_thinking
+                            && (lower.contains("reasoning")
+                                || lower.contains("thinking")
+                                || lower.contains("output_config")
+                                || lower.contains("budget_tokens")
+                                || lower.contains("invalid_argument"))
                         {
                             tracing::debug!(
-                                "provider rejected reasoning_effort=minimal; disabling cleanly"
+                                "provider rejected thinking parameters; disabling cleanly"
                             );
-                            self.reasoning_minimal_enabled
-                                .store(false, Ordering::Relaxed);
+                            self.thinking_enabled.store(false, Ordering::Relaxed);
                             compat_downgrades += 1;
                             continue 'compat_retry;
                         }
@@ -916,7 +1383,7 @@ Rules:\n\
 1. If more windows, page loads, or DOM observations are needed after executing this turn's steps, set \"done\": false and emit only the steps safe to run BEFORE re-observing (e.g. launch_app + wait, or browser_navigate).\n\
 2. Set \"done\": true ONLY when the entire user goal is satisfied by `context` or will finish with this turn's steps. If the goal is already satisfied, return \"done\": true with \"steps\": [].\n\
 3. If `context.browser` is present, verify and act DOM-first using CDP actions (`browser_navigate`, `browser_click`, `browser_type`, `browser_extract`) and `context.browser.url`, `title`, `page_state` (including media playback `playing`/`paused` and headings), and `elements` without requesting a screenshot (`\"needs_vision\": false`). ONLY if something visual/ambiguous (like a canvas, captcha, video frame, or missing DOM selector) still cannot be verified from DOM even with `context.browser` present, set `\"needs_vision\": true` (`\"done\": false`, with `\"steps\": []` or scroll/wait) to request a screenshot next turn.\n\
-4. Browser & App Launching: If `context.preprocess.resolved_browser` (or `browser_intent` / `resolved_browser` in `recent_results`) specifies a browser (`name`, `executable`, `supports_cdp`), use that exact browser (`launch_app` with `args: optional_browser_launch_args + [<url>]` when `supports_cdp=true`, or `[<url>]` when `supports_cdp=false`), otherwise pass `\"browser\"` to `launch_app` so Seadive uses the user's primary Windows browser. Only launch a browser when the goal requires a website, browser, or web lookup. NEVER launch a browser or guess `explorer.exe` / `shell:AppsFolder` / `ms-...:` URIs to open a local PC or Store app—pass `context.preprocess.resolved_app.name` (or the plain display name) directly to `launch_app` with `\"args\": []` so Seadive resolves Start Menu, Store, MSIX, and Win32 executables natively.\n\
+4. Browser & App Launching: If `context.preprocess.resolved_browser` (or `browser_intent` / `resolved_browser` in `recent_results`) specifies a browser (`name`, `executable`, `supports_cdp`), use that exact browser (`launch_app` with `args: optional_browser_launch_args + [<url>]` when `optional_browser_launch_args` is present, or `[<url>]` otherwise), otherwise pass `\"browser\"` to `launch_app` so Seadive uses the user's primary Windows browser and logged-in profile (never pass `--guest` or an empty `--user-data-dir`). Only launch a browser when the goal requires a website, browser, or web lookup. NEVER launch a browser or guess `explorer.exe` / `shell:AppsFolder` / `ms-...:` URIs to open a local PC or Store app—pass `context.preprocess.resolved_app.name` (or the plain display name) directly to `launch_app` with `\"args\": []` so Seadive resolves Start Menu, Store, MSIX, and Win32 executables natively.\n\
 5. When `user_paths_hint` is present in `recent_results` or `\"fs_tools\"` is in `context.preprocess.required_tools`, use direct tools (`fs_list`, `fs_read`, `fs_write`, `fs_delete`, `run_process`). Write generated documents/lists directly with `fs_write` in 1 turn rather than calling web APIs, writing helper scripts, or typing commands into a focused terminal.\n\
 6. Never invent passwords or bypass login/2FA gates; if a sign-in page requires user authentication, set \"done\": true and explain in \"summary\".\n\
 7. If a prior turn step failed or returned `results` in `recent_results`, inspect updated `context` and recover cleanly or report the outcome concisely.\n\

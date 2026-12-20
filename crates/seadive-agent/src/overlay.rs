@@ -11,8 +11,8 @@ use seadive_perception::DesktopObservation;
 use seadive_runtime::CancelToken;
 use seadive_safety::AuditEntry;
 use seadive_windows::{
-    HighlightShape, OverlayArrow, OverlayCue, OverlayHandle, OverlayIntent, OverlayTarget,
-    enable_per_monitor_v2_dpi,
+    HighlightShape, OverlayAction, OverlayActions, OverlayArrow, OverlayCue, OverlayHandle,
+    OverlayIntent, OverlayTarget, enable_per_monitor_v2_dpi,
 };
 
 /// Progress event emitted during [`Orchestrator::execute_interactive_task_with_sink`].
@@ -135,12 +135,14 @@ fn build_overlay_cue_from_annotation(
     OverlayCue {
         title: title_str,
         message: message_str.clone(),
-        hint: has_card.then(|| "Overlay active · [F8] / [Esc] in Seadive to clear".to_string()),
+        hint: has_card.then(|| "Overlay active · [Ctrl+Alt+X] or button to turn off".to_string()),
         intent: primary_intent.unwrap_or(OverlayIntent::GuideInstruction),
         step_progress: None,
         targets,
         arrows,
         animate_typing: !message_str.is_empty(),
+        centered: false,
+        actions: OverlayActions::Dismiss,
     }
 }
 
@@ -482,11 +484,21 @@ pub struct WindowsUiOverlaySink {
 }
 
 impl WindowsUiOverlaySink {
-    /// Spawns a live click-through overlay window on its own Win32 thread.
+    /// Spawns a live overlay window on its own Win32 thread.
     pub fn spawn() -> Result<Self, AgentError> {
         enable_per_monitor_v2_dpi();
         Ok(Self {
             handle: OverlayHandle::spawn()?,
+        })
+    }
+
+    /// Spawns a live overlay window forwarding clickable button & hotkey actions to `on_action`.
+    pub fn spawn_with_actions(
+        on_action: impl Fn(OverlayAction) + Send + 'static,
+    ) -> Result<Self, AgentError> {
+        enable_per_monitor_v2_dpi();
+        Ok(Self {
+            handle: OverlayHandle::spawn_with_actions(on_action)?,
         })
     }
 }
@@ -507,9 +519,17 @@ impl UiOverlaySink for WindowsUiOverlaySink {
 
 /// Defers spawning the Direct2D/DirectWrite overlay window thread until the first `show()` cue,
 /// keeping fast app launches and CLI actions free of overlay initialization latency.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LazyWindowsUiOverlaySink {
     inner: std::sync::Mutex<Option<WindowsUiOverlaySink>>,
+    on_action: Option<std::sync::Arc<dyn Fn(OverlayAction) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for LazyWindowsUiOverlaySink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyWindowsUiOverlaySink")
+            .finish_non_exhaustive()
+    }
 }
 
 impl LazyWindowsUiOverlaySink {
@@ -518,6 +538,16 @@ impl LazyWindowsUiOverlaySink {
     pub const fn new() -> Self {
         Self {
             inner: std::sync::Mutex::new(None),
+            on_action: None,
+        }
+    }
+
+    /// Creates a lazy overlay handle that forwards button clicks & global hotkeys to `on_action`.
+    #[must_use]
+    pub fn with_actions(on_action: impl Fn(OverlayAction) + Send + Sync + 'static) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(None),
+            on_action: Some(std::sync::Arc::new(on_action)),
         }
     }
 }
@@ -528,7 +558,13 @@ impl UiOverlaySink for LazyWindowsUiOverlaySink {
             return;
         };
         if guard.is_none() {
-            *guard = WindowsUiOverlaySink::spawn().ok();
+            *guard = match &self.on_action {
+                Some(cb) => {
+                    let cb = std::sync::Arc::clone(cb);
+                    WindowsUiOverlaySink::spawn_with_actions(move |act| cb(act)).ok()
+                }
+                None => WindowsUiOverlaySink::spawn().ok(),
+            };
         }
         if let Some(sink) = guard.as_ref() {
             sink.show(cue);

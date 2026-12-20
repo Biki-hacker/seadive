@@ -44,7 +44,10 @@ pub use preprocess::{
     PromptPreprocessResult, SpatialRegion, TargetPhraseSpec, TaskClass, WindowControlKind,
     analyze_prompt, ground_prompt, preprocess_prompt, score_element_relevance,
 };
-pub use provider::{CredentialSource, IntelligenceProvider, OpenAiProvider, RecoveryContext};
+pub use provider::{
+    CredentialSource, IntelligenceProvider, OpenAiProvider, RecoveryContext, apply_thinking_params,
+    supported_thinking_modes,
+};
 pub use schema::StructuredSchemaKind;
 pub use som::{
     DEFAULT_MAX_SOM_MARKS, ICON_DETECT_MODEL_DIR_NAME, ICON_DETECT_MODEL_DOWNLOAD_URL,

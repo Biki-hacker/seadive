@@ -6,11 +6,13 @@
 pub mod controller;
 pub mod diagnostics;
 pub mod providers;
+pub mod updater;
 pub mod voice;
 
 pub use controller::{
     MAX_LOG_LINES, PendingApproval, SessionEvent, SessionState, approval_mode_description,
     ellipsize, format_turn_label, recall_history_next, recall_history_prev, record_command_history,
+    resolve_saved_approval_mode,
 };
 pub use diagnostics::{
     AskReport, BenchmarkReport, DoctorReport, DoctorSourceInfo, LatencyStats, ResourceMetrics,
@@ -25,6 +27,11 @@ pub use providers::{
     filter_listed_models, remove_custom_provider_in_config, resolve_credential_target_arg,
     resolve_env_key_for_provider, resolve_key_for_provider, resolve_models_target,
     store_credential, switch_provider_in_config,
+};
+pub use updater::{
+    GITHUB_REPO, LATEST_RELEASE_URL, ReleaseAssetInfo, ReleaseCheckResult, UpdateInstallReport,
+    check_latest_release, cleanup_old_update_artifacts, install_release_update, is_newer_version,
+    parse_semver, parse_sha256sums, sha256_hex, spawn_restarted_app,
 };
 pub use voice::{
     HandsFreeRuntime, drop_hands_free_async, prepare_moonshine_model, toggle_hands_free_mode,

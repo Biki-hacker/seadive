@@ -1559,3 +1559,99 @@ fn turn_plan_display_text_parses_normalizes_and_appears_in_strict_schema() {
     assert!(required.iter().any(|v| v == "display_text"));
     assert!(schema["json_schema"]["schema"]["properties"]["display_text"].is_object());
 }
+
+#[test]
+fn provider_and_model_specific_thinking_modes_map_accurately() {
+    use seadive_core::ThinkingMode::*;
+    use seadive_intelligence::{apply_thinking_params, supported_thinking_modes};
+
+    let check = |url: &str, model: &str, mode: seadive_core::ThinkingMode, json_mode: bool| {
+        let mut map = serde_json::Map::new();
+        let added = apply_thinking_params(&mut map, url, model, mode, json_mode);
+        (added, serde_json::Value::Object(map))
+    };
+
+    // 1. OpenAI
+    assert_eq!(
+        supported_thinking_modes("https://api.openai.com/v1", "gpt-4o"),
+        &[Auto]
+    );
+    let (_, b) = check("https://api.openai.com/v1", "gpt-5", High, true);
+    assert_eq!(b["reasoning_effort"], "high");
+
+    // 2. Google Gemini (Gemini 3 cannot disable thinking)
+    assert!(
+        !supported_thinking_modes(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-3-flash-preview"
+        )
+        .contains(&Off)
+    );
+    let (added, _) = check(
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-3-flash-preview",
+        Off,
+        true,
+    );
+    assert!(!added);
+
+    // 3. Anthropic Claude (adaptive + output_config for 4.6/5+, budget_tokens for 3.7/4.5)
+    let (_, b) = check(
+        "https://api.anthropic.com/v1",
+        "claude-sonnet-5-5",
+        High,
+        true,
+    );
+    assert_eq!(b["thinking"]["type"], "adaptive");
+    assert_eq!(b["output_config"]["effort"], "high");
+    let (_, b) = check(
+        "https://api.anthropic.com/v1",
+        "claude-3-7-sonnet-20250219",
+        Medium,
+        true,
+    );
+    assert_eq!(b["thinking"]["type"], "enabled");
+    assert_eq!(b["thinking"]["budget_tokens"], 4096);
+
+    // 4. OpenRouter
+    let (_, b) = check("https://openrouter.ai/api/v1", "openai/o3", Off, true);
+    assert_eq!(b["reasoning"]["enabled"], false);
+    let (_, b) = check("https://openrouter.ai/api/v1", "openai/o3", High, true);
+    assert_eq!(b["reasoning"]["effort"], "high");
+
+    // 5. Groq (parsed reasoning_format when JSON mode active)
+    let (_, b) = check(
+        "https://api.groq.com/openai/v1",
+        "qwen/qwen3-32b",
+        Medium,
+        true,
+    );
+    assert_eq!(b["reasoning_effort"], "medium");
+    assert_eq!(b["reasoning_format"], "parsed");
+
+    // 6. DeepSeek
+    let (_, b) = check("https://api.deepseek.com/v1", "deepseek-chat", High, true);
+    assert_eq!(b["thinking"]["type"], "enabled");
+    assert_eq!(b["reasoning_effort"], "high");
+
+    // 7. Mistral
+    let (_, b) = check(
+        "https://api.mistral.ai/v1",
+        "mistral-large-latest",
+        Low,
+        true,
+    );
+    assert_eq!(b["reasoning_effort"], "low");
+
+    // 8. xAI
+    let (_, b) = check("https://api.x.ai/v1", "grok-4.7", XHigh, true);
+    assert_eq!(b["reasoning_effort"], "xhigh");
+
+    // 9. Together AI
+    let (_, b) = check("https://api.together.xyz/v1", "Qwen/Qwen3-235B", Off, true);
+    assert_eq!(b["reasoning"]["enabled"], false);
+
+    // 10. Ollama (Local)
+    let (_, b) = check("http://localhost:11434/v1", "qwen3:8b", Off, true);
+    assert_eq!(b["reasoning_effort"], "none");
+}

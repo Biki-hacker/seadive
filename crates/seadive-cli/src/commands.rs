@@ -119,12 +119,15 @@ pub(crate) fn run_ask_command<W: Write>(
             recent_context.push(format!("user_paths_hint: {}", scope.summary_hint()));
         }
         if snapshot.browser.is_none()
-            && let Some(port) = cdp_opt
-            && let Some(profile) = &chrome_profile_dir
+            && let Some(browser) = seadive_windows::resolve_browser_executable(Some("chrome"))
+            && browser.supports_cdp
+            && let Some(profile_dir) = seadive_agent::resolve_chromium_profile_directory(
+                &browser.executable,
+                Some(instruction),
+            )
         {
             recent_context.push(format!(
-                "optional_browser_launch_args: --remote-debugging-port={port} --user-data-dir={}",
-                profile.display()
+                "optional_browser_launch_args: --profile-directory={profile_dir}"
             ));
         }
         let mut ctx = build_compact_context_with_analysis(
@@ -225,6 +228,7 @@ pub(crate) fn run_ask_command<W: Write>(
             &control,
             overlay.as_ref().map(|o| o as &dyn UiOverlaySink),
         ));
+        seadive_windows::hide_agent_cursor();
         persist_task_execution(
             None,
             config,
@@ -736,6 +740,52 @@ pub(crate) fn run_voice_command<W: Write>(
             Ok(())
         }
     }
+}
+
+pub(crate) fn run_update_command<W: Write>(check_only: bool, out: &mut W) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build async runtime")?;
+    let cancel = CancelToken::new();
+    let current = env!("CARGO_PKG_VERSION");
+    writeln!(
+        out,
+        "Checking GitHub Releases for Seadive updates (current v{current})..."
+    )?;
+    let release = rt
+        .block_on(seadive_session::check_latest_release(current, &cancel))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if !release.update_available {
+        writeln!(
+            out,
+            "Seadive CLI is up to date (v{}).",
+            release.current_version
+        )?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Update available: v{} -> v{} ({})",
+        release.current_version, release.latest_version, release.release_url
+    )?;
+    if check_only {
+        writeln!(out, "Run `seadive update` to download and install.")?;
+        return Ok(());
+    }
+    writeln!(out, "Downloading & verifying seadive.exe via SHA-256...")?;
+    let report = rt
+        .block_on(seadive_session::install_release_update(
+            &release, false, &cancel,
+        ))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    writeln!(
+        out,
+        "Updated seadive.exe to v{} at {}. Restart Seadive to use the new version.",
+        report.version,
+        report.primary_path.display()
+    )?;
+    Ok(())
 }
 
 pub(crate) fn run_vision_command<W: Write>(

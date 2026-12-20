@@ -5,6 +5,7 @@ pub mod apps;
 pub mod audio;
 pub mod cpu;
 pub mod credentials;
+pub mod cursor;
 pub mod dpi;
 pub mod drives;
 pub mod dwm;
@@ -29,11 +30,15 @@ pub use cpu::{
     CpuTopology, HighResTimer, MmcssAudioGuard, cpu_topology, ort_p_core_thread_config,
     pin_current_thread_to_p_cores, sleep_precise,
 };
+pub use cursor::{
+    AgentCursorHandle, hide_agent_cursor, last_agent_cursor_pos, move_agent_cursor,
+    pulse_agent_cursor, shutdown_agent_cursor,
+};
 pub use dpi::{enable_per_monitor_v2_dpi, virtual_screen_bounds, window_dpi};
 pub use drives::fixed_non_system_drive_roots;
 pub use dwm::{
-    WindowBackdrop, WindowChromeOptions, apply_window_chrome, show_error_dialog,
-    system_prefers_reduced_motion, system_uses_dark_mode,
+    WindowBackdrop, WindowChromeOptions, apply_window_chrome, is_windows_11_or_newer,
+    show_error_dialog, system_prefers_reduced_motion, system_uses_dark_mode,
 };
 pub use metrics::{ProcessResourceSnapshot, current_process_resources};
 pub use net::is_tcp_port_listening_local;
@@ -44,9 +49,10 @@ pub use notch::{
 };
 pub use ocr::{OcrLineResult, recognize_frame_text, recognize_frame_text_shared};
 pub use overlay::{
-    HighlightShape, OverlayArrow, OverlayCue, OverlayHandle, OverlayIntent, OverlayTarget,
-    TypewriterReveal, choose_highlight_shape, compute_arrow_endpoints,
-    compute_compact_callout_rect, poll_left_click_inside_rect,
+    HighlightShape, OverlayAction, OverlayActions, OverlayArrow, OverlayCue, OverlayHandle,
+    OverlayIntent, OverlayTarget, TypewriterReveal, choose_highlight_shape,
+    compute_arrow_endpoints, compute_centered_callout_rect, compute_compact_callout_rect,
+    poll_left_click_inside_rect,
 };
 pub use uia::UiaClient;
 pub use window::{

@@ -34,25 +34,37 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_LBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SetTimer, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CLOSE,
-    WM_DESTROY, WM_NCDESTROY, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW, IDC_HAND, KillTimer,
+    LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETWORKAREA, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::dpi::virtual_screen_bounds;
+use crate::window::primary_monitor_rect;
 
 const WM_APP_UPDATE_CUE: u32 = WM_APP + 1;
 const WM_APP_CLEAR: u32 = WM_APP + 2;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const HOTKEY_DISMISS_ID: i32 = 1;
+const HOTKEY_APPROVE_ID: i32 = 2;
+const HOTKEY_DENY_ID: i32 = 3;
 const TIMER_TYPEWRITER_ID: usize = 1;
 const TIMER_TYPEWRITER_MS: u32 = 24;
 const CHARS_PER_TICK: usize = 2;
-const CARD_MAX_WIDTH: f32 = 340.0;
-const CARD_MIN_WIDTH: f32 = 170.0;
+const CARD_MAX_WIDTH: f32 = 360.0;
+const CARD_MIN_WIDTH: f32 = 190.0;
+const ACTION_BAR_H: f32 = 38.0;
 
 /// Highlight shape drawn over a target desktop/browser region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +102,23 @@ pub struct OverlayArrow {
     pub label: Option<String>,
 }
 
+/// Action emitted when the user clicks an overlay button or presses its global hotkey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayAction {
+    Dismiss,
+    Approve,
+    Deny,
+}
+
+/// Interactive controls attached to an overlay card (or compact pill when card-less).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayActions {
+    #[default]
+    None,
+    Dismiss,
+    ConfirmYesNo,
+}
+
 /// Complete instruction, annotation, or user-question cue pushed to [`OverlayHandle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayCue {
@@ -101,6 +130,8 @@ pub struct OverlayCue {
     pub targets: Vec<OverlayTarget>,
     pub arrows: Vec<OverlayArrow>,
     pub animate_typing: bool,
+    pub centered: bool,
+    pub actions: OverlayActions,
 }
 
 /// Incremental UTF-8 typewriter text animation state (`0%` CPU once complete).
@@ -318,19 +349,90 @@ impl std::fmt::Debug for OverlayHandle {
     }
 }
 
+/// Computes a centered callout rect inside `work_area` (used for Yes/No confirmation overlays).
+#[must_use]
+pub fn compute_centered_callout_rect(work_area: Rect, content_w: i32, content_h: i32) -> Rect {
+    let margin = 16i32;
+    let max_w = (work_area.width() - margin * 2).max(160);
+    let max_h = (work_area.height() - margin * 2).max(80);
+    let w = content_w.clamp(160, max_w);
+    let h = content_h.clamp(80, max_h);
+    let left = work_area.left + (work_area.width() - w) / 2;
+    let top = work_area.top + (work_area.height() - h) / 2;
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+fn overlay_work_area() -> Rect {
+    let mut rc = RECT::default();
+    // SAFETY: Standard Win32 query writing into valid stack `RECT`.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut rc).cast()),
+            Default::default(),
+        )
+    };
+    if ok.is_ok() && rc.right > rc.left && rc.bottom > rc.top {
+        return Rect {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+    }
+    let primary = primary_monitor_rect();
+    if primary.right > primary.left && primary.bottom > primary.top {
+        return primary;
+    }
+    let b = virtual_screen_bounds().unwrap_or(VirtualScreenBounds {
+        left: 0,
+        top: 0,
+        width: 1920,
+        height: 1080,
+    });
+    Rect {
+        left: b.left,
+        top: b.top,
+        right: b.left + b.width,
+        bottom: b.top + b.height,
+    }
+}
+
 impl OverlayHandle {
     /// Spawns the `seadive-overlay` Win32 message-loop thread (`SW_HIDE` until first cue).
     pub fn spawn() -> Result<Self, DesktopError> {
+        Self::spawn_with_actions(|_| {})
+    }
+
+    /// Spawns the `seadive-overlay` thread with a callback receiving button clicks & global hotkeys.
+    pub fn spawn_with_actions(
+        on_action: impl Fn(OverlayAction) + Send + 'static,
+    ) -> Result<Self, DesktopError> {
         crate::dpi::enable_per_monitor_v2_dpi();
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&alive);
         let shared_cue: Arc<Mutex<Option<OverlayCue>>> = Arc::new(Mutex::new(None));
         let worker_cue = Arc::clone(&shared_cue);
+        let action_cb: Arc<dyn Fn(OverlayAction) + Send + Sync> = {
+            let guarded = Mutex::new(on_action);
+            Arc::new(move |action| {
+                let cb = guarded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cb(action);
+            })
+        };
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<isize, DesktopError>>(1);
 
         let worker = std::thread::Builder::new()
             .name("seadive-overlay".to_string())
-            .spawn(move || run_overlay_thread(worker_alive, worker_cue, init_tx))
+            .spawn(move || run_overlay_thread(worker_alive, worker_cue, action_cb, init_tx))
             .map_err(|err| DesktopError::PlatformError {
                 operation: "OverlayHandle::spawn",
                 detail: err.to_string(),
@@ -680,9 +782,21 @@ struct WindowState {
     alive: Arc<AtomicBool>,
     ncdestroy_freed: Arc<AtomicBool>,
     shared_cue: Arc<Mutex<Option<OverlayCue>>>,
+    on_action: Arc<dyn Fn(OverlayAction) + Send + Sync>,
     active_cue: Option<OverlayCue>,
     typewriter: Option<TypewriterReveal>,
     hwnd_shown: bool,
+    parent_hwnd: HWND,
+    ctrl_hwnd: HWND,
+    ctrl_shown: bool,
+    ctrl_buttons: Vec<(Rect, OverlayAction, &'static str)>,
+    ctrl_hover: Option<usize>,
+    ctrl_pressed: Option<usize>,
+    ctrl_tracking_leave: bool,
+    ctrl_dib: Option<CachedDib>,
+    ctrl_renderer: Option<ID2D1DCRenderTarget>,
+    ctrl_brush: Option<ID2D1SolidColorBrush>,
+    registered_actions: OverlayActions,
     renderer: RendererResources,
 }
 
@@ -873,9 +987,248 @@ fn expand_union(union: &mut Option<Rect>, r: Rect) {
     });
 }
 
+fn sync_overlay_hotkeys(hwnd: HWND, state: &mut WindowState, next: OverlayActions) {
+    if state.registered_actions == next {
+        return;
+    }
+    // SAFETY: Manages hotkeys registered on our own overlay HWND.
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DISMISS_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_APPROVE_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DENY_ID);
+        match next {
+            OverlayActions::None => {}
+            OverlayActions::Dismiss => {
+                let _ = RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_DISMISS_ID,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    u32::from(b'X'),
+                );
+            }
+            OverlayActions::ConfirmYesNo => {
+                let _ = RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_APPROVE_ID,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    u32::from(b'Y'),
+                );
+                let _ = RegisterHotKey(
+                    Some(hwnd),
+                    HOTKEY_DENY_ID,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    u32::from(b'N'),
+                );
+            }
+        }
+    }
+    state.registered_actions = next;
+}
+
+fn ensure_ctrl_dib(slot: &mut Option<CachedDib>, dw: i32, dh: i32) -> Option<HDC> {
+    if let Some(existing) = slot.as_ref()
+        && existing.width == dw
+        && existing.height == dh
+    {
+        return Some(existing.hdc);
+    }
+    *slot = None;
+    // SAFETY: Allocates a top-down 32bpp BGRA DIB for the clickable overlay buttons bar.
+    unsafe {
+        let hdc = CreateCompatibleDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dw,
+                biHeight: -dh,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbmp = match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(b) => b,
+            Err(_) => {
+                let _ = DeleteDC(hdc);
+                return None;
+            }
+        };
+        let prev_bmp = SelectObject(hdc, hbmp.into());
+        *slot = Some(CachedDib {
+            hdc,
+            hbmp,
+            prev_bmp,
+            width: dw,
+            height: dh,
+        });
+        Some(hdc)
+    }
+}
+
+fn hide_ctrl_window(state: &mut WindowState) {
+    state.ctrl_shown = false;
+    state.ctrl_buttons.clear();
+    state.ctrl_hover = None;
+    state.ctrl_pressed = None;
+    state.ctrl_tracking_leave = false;
+    state.ctrl_dib = None;
+    if !state.ctrl_hwnd.0.is_null() {
+        // SAFETY: Hides sibling interactive buttons bar cleanly.
+        unsafe {
+            let _ = ShowWindow(state.ctrl_hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn render_ctrl_bar(
+    state: &mut WindowState,
+    bar_screen_x: i32,
+    bar_screen_y: i32,
+    bar_w: i32,
+    bar_h: i32,
+) {
+    if state.ctrl_hwnd.0.is_null() || state.ctrl_buttons.is_empty() || bar_w <= 0 || bar_h <= 0 {
+        hide_ctrl_window(state);
+        return;
+    }
+    let Some(hdc_mem) = ensure_ctrl_dib(&mut state.ctrl_dib, bar_w, bar_h) else {
+        return;
+    };
+    let (Some(rt), Some(brush)) = (state.ctrl_renderer.as_ref(), state.ctrl_brush.as_ref()) else {
+        return;
+    };
+    let local_rc = RECT {
+        left: 0,
+        top: 0,
+        right: bar_w,
+        bottom: bar_h,
+    };
+    // SAFETY: Draws crisp Direct2D interactive buttons on our sibling non-click-through layered HWND.
+    unsafe {
+        if rt.BindDC(hdc_mem, &local_rc).is_ok() {
+            rt.BeginDraw();
+            rt.Clear(Some(&d2d_color(0.0, 0.0, 0.0, 0.0)));
+            for (idx, (rect, action, label)) in state.ctrl_buttons.iter().enumerate() {
+                let hovered = state.ctrl_hover == Some(idx);
+                let pressed = state.ctrl_pressed == Some(idx);
+                let accent = match action {
+                    OverlayAction::Approve => d2d_color(0.20, 0.83, 0.60, 1.0), // Emerald
+                    OverlayAction::Deny => d2d_color(0.98, 0.44, 0.52, 1.0),    // Coral
+                    OverlayAction::Dismiss => d2d_color(0.22, 0.74, 0.97, 1.0), // Cyan
+                };
+                let bg_alpha = if pressed {
+                    0.96
+                } else if hovered {
+                    0.94
+                } else {
+                    0.88
+                };
+                let tint = if pressed {
+                    0.34
+                } else if hovered {
+                    0.26
+                } else {
+                    0.16
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.left as f32,
+                        top: rect.top as f32,
+                        right: rect.right as f32,
+                        bottom: rect.bottom as f32,
+                    },
+                    radiusX: (rect.height() as f32 * 0.5).min(14.0),
+                    radiusY: (rect.height() as f32 * 0.5).min(14.0),
+                };
+                brush.SetColor(&d2d_color(
+                    0.06 + accent.r * tint,
+                    0.09 + accent.g * tint,
+                    0.16 + accent.b * tint,
+                    bg_alpha,
+                ));
+                rt.FillRoundedRectangle(&rr, brush);
+                brush.SetColor(&d2d_color(
+                    accent.r,
+                    accent.g,
+                    accent.b,
+                    if hovered { 0.95 } else { 0.72 },
+                ));
+                rt.DrawRoundedRectangle(&rr, brush, 1.4, None);
+
+                let wide: Vec<u16> = label.encode_utf16().collect();
+                if let Ok(layout) = state.renderer.dwrite_factory.CreateTextLayout(
+                    &wide,
+                    &state.renderer.badge_format,
+                    rect.width().max(24) as f32,
+                    rect.height().max(18) as f32,
+                ) {
+                    let mut m = DWRITE_TEXT_METRICS::default();
+                    let th = layout.GetMetrics(&mut m).ok().map_or(14.0, |()| m.height);
+                    let org = d2d_pt(
+                        rect.left as f32,
+                        rect.top as f32 + (rect.height() as f32 - th) * 0.5 - 0.5,
+                    )
+                    .into();
+                    brush.SetColor(&d2d_color(0.97, 0.99, 1.0, 1.0));
+                    rt.DrawTextLayout(org.point, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+            if rt.EndDraw(None, None).is_err() {
+                return;
+            }
+        }
+        let wnd_pos = POINT {
+            x: bar_screen_x,
+            y: bar_screen_y,
+        };
+        let wnd_size = SIZE {
+            cx: bar_w,
+            cy: bar_h,
+        };
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let _ = UpdateLayeredWindow(
+            state.ctrl_hwnd,
+            None,
+            Some(&wnd_pos),
+            Some(&wnd_size),
+            Some(hdc_mem),
+            Some(&src_pt),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        if !state.ctrl_shown {
+            state.ctrl_shown = true;
+            let _ = ShowWindow(state.ctrl_hwnd, SW_SHOWNOACTIVATE);
+        }
+        let _ = SetWindowPos(
+            state.ctrl_hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 fn run_overlay_thread(
     alive: Arc<AtomicBool>,
     shared_cue: Arc<Mutex<Option<OverlayCue>>>,
+    on_action: Arc<dyn Fn(OverlayAction) + Send + Sync>,
     init_tx: mpsc::SyncSender<Result<isize, DesktopError>>,
 ) {
     // SAFETY: Standard Win32 STA COM + HWND message loop isolated to `seadive-overlay`.
@@ -891,6 +1244,21 @@ fn run_overlay_thread(
                 return;
             }
         };
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let ctrl_renderer = renderer.d2d_factory.CreateDCRenderTarget(&rt_props).ok();
+        let ctrl_brush = ctrl_renderer
+            .as_ref()
+            .and_then(|rt| make_brush(rt, d2d_color(1.0, 1.0, 1.0, 1.0), "ctrl_brush").ok());
 
         let hinstance = match GetModuleHandleW(None) {
             Ok(m) => m,
@@ -916,18 +1284,38 @@ fn run_overlay_thread(
         };
         let _ = RegisterClassExW(&wc);
 
+        let ctrl_class = w!("SeadiveOverlayControlsClass");
+        let ctrl_wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(overlay_ctrl_wndproc),
+            hInstance: hinstance.into(),
+            lpszClassName: PCWSTR(ctrl_class.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&ctrl_wc);
+
         let ncdestroy_freed = Arc::new(AtomicBool::new(false));
         let boxed_state = Box::new(RefCell::new(WindowState {
             alive: Arc::clone(&alive),
             ncdestroy_freed: Arc::clone(&ncdestroy_freed),
             shared_cue,
+            on_action,
             active_cue: None,
             typewriter: None,
             hwnd_shown: false,
+            parent_hwnd: HWND::default(),
+            ctrl_hwnd: HWND::default(),
+            ctrl_shown: false,
+            ctrl_buttons: Vec::new(),
+            ctrl_hover: None,
+            ctrl_pressed: None,
+            ctrl_tracking_leave: false,
+            ctrl_dib: None,
+            ctrl_renderer,
+            ctrl_brush,
+            registered_actions: OverlayActions::None,
             renderer,
         }));
-        // Transfer ownership to raw pointer BEFORE `CreateWindowExW` so any synchronous messages
-        // during creation never alias a live stack `Box` (avoiding Stacked Borrows UB & double-free).
         let raw_ptr = Box::into_raw(boxed_state);
 
         let hwnd = match CreateWindowExW(
@@ -961,6 +1349,28 @@ fn run_overlay_thread(
             }
         };
 
+        // Sibling non-click-through window hosting ONLY the clickable Turn Off / Yes / No buttons.
+        if let Ok(mut state) = (*raw_ptr).try_borrow_mut() {
+            state.parent_hwnd = hwnd;
+        }
+        if let Ok(ctrl_hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            ctrl_class,
+            w!("Seadive Overlay Controls"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hinstance.into()),
+            Some(raw_ptr.cast::<c_void>()),
+        ) && let Ok(mut state) = (*raw_ptr).try_borrow_mut()
+        {
+            state.ctrl_hwnd = ctrl_hwnd;
+        }
+
         let _ = init_tx.send(Ok(hwnd.0 as isize));
 
         let mut msg = Default::default();
@@ -974,16 +1384,175 @@ fn run_overlay_thread(
     }
 }
 
+unsafe extern "system" fn overlay_ctrl_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_CREATE {
+        unsafe {
+            let cs = &*(lparam.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
+        return LRESULT(0);
+    }
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RefCell<WindowState> };
+    if !state_ptr.is_null() {
+        let cell = unsafe { &*state_ptr };
+        match msg {
+            WM_SETCURSOR => {
+                let over_btn = cell.try_borrow().is_ok_and(|s| s.ctrl_hover.is_some());
+                let cursor_id = if over_btn { IDC_HAND } else { IDC_ARROW };
+                unsafe {
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                        let _ = SetCursor(Some(cur));
+                    }
+                }
+                return LRESULT(1);
+            }
+            WM_MOUSEMOVE => {
+                let lx = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
+                let ly = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if !state.ctrl_tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                            state.ctrl_tracking_leave = true;
+                        }
+                    }
+                    let next = state
+                        .ctrl_buttons
+                        .iter()
+                        .position(|(r, _, _)| r.contains(lx, ly));
+                    if next != state.ctrl_hover {
+                        state.ctrl_hover = next;
+                        let mut wr = RECT::default();
+                        if unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr)
+                        }
+                        .is_ok()
+                        {
+                            render_ctrl_bar(
+                                &mut state,
+                                wr.left,
+                                wr.top,
+                                wr.right - wr.left,
+                                wr.bottom - wr.top,
+                            );
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSELEAVE_MSG => {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.ctrl_tracking_leave = false;
+                    if state.ctrl_hover.take().is_some() {
+                        state.ctrl_pressed = None;
+                        let mut wr = RECT::default();
+                        if unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr)
+                        }
+                        .is_ok()
+                        {
+                            render_ctrl_bar(
+                                &mut state,
+                                wr.left,
+                                wr.top,
+                                wr.right - wr.left,
+                                wr.bottom - wr.top,
+                            );
+                        }
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                let lx = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
+                let ly = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.ctrl_pressed = state
+                        .ctrl_buttons
+                        .iter()
+                        .position(|(r, _, _)| r.contains(lx, ly));
+                    let mut wr = RECT::default();
+                    if unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr)
+                    }
+                    .is_ok()
+                    {
+                        render_ctrl_bar(
+                            &mut state,
+                            wr.left,
+                            wr.top,
+                            wr.right - wr.left,
+                            wr.bottom - wr.top,
+                        );
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let lx = (lparam.0 as u32 & 0xFFFF) as i16 as i32;
+                let ly = ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32;
+                let triggered = {
+                    let Ok(mut state) = cell.try_borrow_mut() else {
+                        return LRESULT(0);
+                    };
+                    let pressed = state.ctrl_pressed.take();
+                    let hit = state
+                        .ctrl_buttons
+                        .iter()
+                        .position(|(r, _, _)| r.contains(lx, ly));
+                    if let Some(idx) = pressed
+                        && hit == Some(idx)
+                        && let Some((_, act, _)) = state.ctrl_buttons.get(idx).copied()
+                    {
+                        Some((act, Arc::clone(&state.on_action)))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((act, cb)) = triggered {
+                    if let Ok(mut state) = cell.try_borrow_mut() {
+                        if let Ok(mut g) = state.shared_cue.lock() {
+                            *g = None;
+                        }
+                        let parent = state.parent_hwnd;
+                        if !parent.0.is_null() {
+                            clear_overlay_window(parent, &mut state);
+                        } else {
+                            hide_ctrl_window(&mut state);
+                        }
+                    }
+                    cb(act);
+                }
+                return LRESULT(0);
+            }
+            WM_NCDESTROY => {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
 unsafe extern "system" fn overlay_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CREATESTRUCTW, GWLP_USERDATA, GetWindowLongPtrW, SetWindowLongPtrW, WM_CREATE,
-    };
-
     if msg == WM_CREATE {
         // SAFETY: `lparam` points to `CREATESTRUCTW` passed from `CreateWindowExW`.
         unsafe {
@@ -1005,8 +1574,10 @@ unsafe extern "system" fn overlay_wndproc(
                         Some(c) => {
                             let anim = TypewriterReveal::new(c.message.clone(), c.animate_typing);
                             let needs_timer = !anim.is_finished();
+                            let actions = c.actions;
                             state.active_cue = Some(c);
                             state.typewriter = Some(anim);
+                            sync_overlay_hotkeys(hwnd, &mut state, actions);
                             render_overlay_window(hwnd, &mut state);
                             if needs_timer {
                                 unsafe {
@@ -1024,6 +1595,30 @@ unsafe extern "system" fn overlay_wndproc(
                             }
                         }
                         None => clear_overlay_window(hwnd, &mut state),
+                    }
+                }
+                return LRESULT(0);
+            }
+            WM_HOTKEY => {
+                let triggered = match wparam.0 as i32 {
+                    HOTKEY_DISMISS_ID => Some(OverlayAction::Dismiss),
+                    HOTKEY_APPROVE_ID => Some(OverlayAction::Approve),
+                    HOTKEY_DENY_ID => Some(OverlayAction::Deny),
+                    _ => None,
+                };
+                if let Some(act) = triggered {
+                    let cb = if let Ok(mut state) = cell.try_borrow_mut() {
+                        if let Ok(mut g) = state.shared_cue.lock() {
+                            *g = None;
+                        }
+                        let cb = Arc::clone(&state.on_action);
+                        clear_overlay_window(hwnd, &mut state);
+                        Some(cb)
+                    } else {
+                        None
+                    };
+                    if let Some(cb) = cb {
+                        cb(act);
                     }
                 }
                 return LRESULT(0);
@@ -1050,16 +1645,27 @@ unsafe extern "system" fn overlay_wndproc(
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                if let Ok(mut state) = cell.try_borrow_mut() {
+                let ctrl = if let Ok(mut state) = cell.try_borrow_mut() {
                     clear_overlay_window(hwnd, &mut state);
-                }
+                    let c = state.ctrl_hwnd;
+                    state.ctrl_hwnd = HWND::default();
+                    c
+                } else {
+                    HWND::default()
+                };
                 unsafe {
+                    if !ctrl.0.is_null() {
+                        let _ = DestroyWindow(ctrl);
+                    }
                     let _ = DestroyWindow(hwnd);
                 }
                 return LRESULT(0);
             }
             WM_DESTROY => {
                 unsafe {
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DISMISS_ID);
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_APPROVE_ID);
+                    let _ = UnregisterHotKey(Some(hwnd), HOTKEY_DENY_ID);
                     let _ = KillTimer(Some(hwnd), TIMER_TYPEWRITER_ID);
                     PostQuitMessage(0);
                 }
@@ -1084,6 +1690,8 @@ unsafe extern "system" fn overlay_wndproc(
 }
 
 fn clear_overlay_window(hwnd: HWND, state: &mut WindowState) {
+    sync_overlay_hotkeys(hwnd, state, OverlayActions::None);
+    hide_ctrl_window(state);
     state.active_cue = None;
     state.typewriter = None;
     state.hwnd_shown = false;
@@ -1177,12 +1785,20 @@ fn render_overlay_window(hwnd: HWND, state: &mut WindowState) {
             None => (None, DWRITE_TEXT_METRICS::default()),
         };
 
+        let actions_mode = cue.actions;
+        let centered = cue.centered;
+        let min_actions_w = match actions_mode {
+            OverlayActions::None => 0.0,
+            OverlayActions::Dismiss => 190.0,
+            OverlayActions::ConfirmYesNo => 316.0,
+        };
         let measured_w = title_metrics
             .widthIncludingTrailingWhitespace
             .max(body_metrics.widthIncludingTrailingWhitespace)
-            .max(hint_metrics.widthIncludingTrailingWhitespace);
+            .max(hint_metrics.widthIncludingTrailingWhitespace)
+            .max(min_actions_w - 32.0);
         let card_w = (measured_w + 32.0)
-            .clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH)
+            .clamp(CARD_MIN_WIDTH.max(min_actions_w), CARD_MAX_WIDTH)
             .ceil() as i32;
         let hint_extra = if hint_layout.is_some() {
             hint_metrics.height + 6.0
@@ -1194,7 +1810,17 @@ fn render_overlay_window(hwnd: HWND, state: &mut WindowState) {
         } else {
             title_metrics.height + 6.0
         };
-        let card_h = (12.0 + title_extra + body_metrics.height.min(260.0) + hint_extra + 14.0)
+        let actions_extra = if actions_mode != OverlayActions::None {
+            ACTION_BAR_H
+        } else {
+            0.0
+        };
+        let card_h = (12.0
+            + title_extra
+            + body_metrics.height.min(260.0)
+            + hint_extra
+            + actions_extra
+            + 14.0)
             .ceil()
             .max(58.0) as i32;
 
@@ -1212,8 +1838,13 @@ fn render_overlay_window(hwnd: HWND, state: &mut WindowState) {
                     bottom: a.to.y.saturating_add(12),
                 })
             });
-        let mut callout =
-            has_card.then(|| compute_compact_callout_rect(bounds, primary_target, card_w, card_h));
+        let mut callout = has_card.then(|| {
+            if centered {
+                compute_centered_callout_rect(overlay_work_area(), card_w, card_h)
+            } else {
+                compute_compact_callout_rect(bounds, primary_target, card_w, card_h)
+            }
+        });
 
         let mut pills: Vec<(MeasuredPill, String)> = Vec::new();
         for t in &cue.targets {
@@ -1640,6 +2271,77 @@ fn render_overlay_window(hwnd: HWND, state: &mut WindowState) {
         if !state.hwnd_shown {
             state.hwnd_shown = true;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        // Re-assert HWND_TOPMOST on every render so overlays always stay above other apps.
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+
+        // Position & render sibling clickable button strip strictly above the overlay.
+        match actions_mode {
+            OverlayActions::None => hide_ctrl_window(state),
+            OverlayActions::Dismiss => {
+                let bw = 166i32;
+                let bh = 28i32;
+                let (bar_x, bar_y) = match callout {
+                    Some(c) => (c.left + (c.width() - bw) / 2, c.bottom - bh - 10),
+                    None => {
+                        let wa = overlay_work_area();
+                        (wa.right - bw - 20, wa.top + 20)
+                    }
+                };
+                state.ctrl_buttons = vec![(
+                    Rect {
+                        left: 0,
+                        top: 0,
+                        right: bw,
+                        bottom: bh,
+                    },
+                    OverlayAction::Dismiss,
+                    "Turn Off  [Ctrl+Alt+X]",
+                )];
+                render_ctrl_bar(state, bar_x, bar_y, bw, bh);
+            }
+            OverlayActions::ConfirmYesNo => {
+                let btn_w = 136i32;
+                let gap = 10i32;
+                let bh = 30i32;
+                let total_w = btn_w * 2 + gap;
+                let c = callout.unwrap_or_else(|| {
+                    compute_centered_callout_rect(overlay_work_area(), total_w + 28, 96)
+                });
+                let bar_x = c.left + (c.width() - total_w) / 2;
+                let bar_y = c.bottom - bh - 10;
+                state.ctrl_buttons = vec![
+                    (
+                        Rect {
+                            left: 0,
+                            top: 0,
+                            right: btn_w,
+                            bottom: bh,
+                        },
+                        OverlayAction::Approve,
+                        "Yes  [Ctrl+Alt+Y]",
+                    ),
+                    (
+                        Rect {
+                            left: btn_w + gap,
+                            top: 0,
+                            right: total_w,
+                            bottom: bh,
+                        },
+                        OverlayAction::Deny,
+                        "No  [Ctrl+Alt+N]",
+                    ),
+                ];
+                render_ctrl_bar(state, bar_x, bar_y, total_w, bh);
+            }
         }
     }
 }

@@ -591,3 +591,48 @@ fn onboarding_modal_opens_with_f1_navigates_steps_and_skips()
     assert!(state.provider_modal.is_none());
     Ok(())
 }
+
+#[test]
+fn f3_opens_settings_modal_and_persists_approval_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("seadive_tui_f3_settings_{nanos}"));
+    std::fs::create_dir_all(&dir)?;
+    let cfg_path = dir.join("config.toml");
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
+    let (tx, _rx) = mpsc::channel();
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 0, true, ApprovalMode::Confirm)
+        .with_runtime_env(Some(cfg_path.clone()), HashMap::new());
+
+    handle_key_event(KeyCode::F(3), KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Settings { selected: 0 })
+    ));
+
+    // Advance Approval Mode from Confirm -> AutoUi and verify it persisted to config.toml.
+    handle_key_event(KeyCode::Right, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert_eq!(state.session.approval_mode, ApprovalMode::AutoUi);
+    let reloaded = seadive_core::load_config(
+        Some(&cfg_path),
+        true,
+        |_| None,
+        &seadive_core::CliOverrides::default(),
+    )?;
+    assert_eq!(
+        seadive_session::resolve_saved_approval_mode(&reloaded.config),
+        ApprovalMode::AutoUi
+    );
+
+    handle_key_event(KeyCode::Esc, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(state.provider_modal.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}

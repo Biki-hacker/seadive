@@ -8,10 +8,10 @@ pub mod task;
 
 pub use config::{
     AppConfig, CliOverrides, ConfigSource, CustomProviderProfile, IntelligenceConfig, LoadedConfig,
-    LogFormat, LogLevel, LoggingConfig, ParsedUrl, PathsConfig, ProviderKind, default_config_path,
-    extract_url_host, is_allowed_provider_url, is_loopback_host, is_loopback_provider_url,
-    is_secret_key_name, is_valid_http_url, load_config, load_config_from_env, parse_url_authority,
-    save_config,
+    LogFormat, LogLevel, LoggingConfig, ParsedUrl, PathsConfig, PreferencesConfig, ProviderKind,
+    ThinkingMode, default_config_path, extract_url_host, is_allowed_provider_url, is_loopback_host,
+    is_loopback_provider_url, is_secret_key_name, is_valid_http_url, load_config,
+    load_config_from_env, parse_url_authority, save_config,
 };
 pub use desktop::{
     CapturedFrame, Rect, ScreenPoint, UiElementInfo, UiQuery, UiTargetRef, UiTreeNode,

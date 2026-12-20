@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+reqwest.workspace = true
 seadive-agent.workspace = true
 seadive-capture.workspace = true
 seadive-core.workspace = true

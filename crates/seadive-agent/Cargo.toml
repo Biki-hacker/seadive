@@ -19,13 +19,13 @@ seadive-perception.workspace = true
 seadive-runtime.workspace = true
 seadive-safety.workspace = true
 seadive-windows.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
-serde_json.workspace = true
 tokio-tungstenite.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",

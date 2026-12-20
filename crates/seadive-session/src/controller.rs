@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use seadive_agent::{
@@ -11,7 +11,8 @@ use seadive_agent::{
     live_precondition_context,
 };
 use seadive_core::{
-    ActionStep, AppConfig, CustomProviderProfile, TaskId, TaskState, is_loopback_provider_url,
+    ActionStep, AppConfig, CustomProviderProfile, TaskId, TaskState, ThinkingMode,
+    is_loopback_provider_url, save_config,
 };
 use seadive_intelligence::{
     ListedModel, LocalMoonshineStt, OpenAiProvider, SteeringCommand, missing_moonshine_model_files,
@@ -22,8 +23,9 @@ use seadive_memory::{MemoryStore, default_database_path};
 use seadive_runtime::{CancelToken, TaskControl};
 use seadive_safety::{ApprovalDecision, ApprovalHandler, ApprovalMode, PolicyApprovalHandler};
 use seadive_windows::{
-    EscAbortGuard, MicRecorder, NotchAction, NotchHandle, NotchSnapshot, NotchStatus, OverlayCue,
-    OverlayIntent, active_window, current_process_resources, microphone_device_count,
+    EscAbortGuard, MicRecorder, NotchAction, NotchHandle, NotchSnapshot, NotchStatus,
+    OverlayAction, OverlayActions, OverlayCue, OverlayIntent, active_window,
+    current_process_resources, hide_agent_cursor, microphone_device_count, shutdown_agent_cursor,
 };
 
 use crate::diagnostics::{format_user_error, persist_task_execution};
@@ -74,6 +76,7 @@ pub enum SessionEvent {
         runtime: Box<HandsFreeRuntime>,
     },
     Notch(NotchAction),
+    Overlay(OverlayAction),
     ApprovalNeeded {
         step: Box<ActionStep>,
         fingerprint: String,
@@ -228,6 +231,7 @@ pub struct SessionState {
     pub vad_model_path: PathBuf,
     pub data_dir: Option<PathBuf>,
     pub pending_approval: Option<PendingApproval>,
+    pending_approval_slot: Arc<Mutex<Option<SyncSender<ApprovalDecision>>>>,
     pub active_overlay: Option<Arc<LazyWindowsUiOverlaySink>>,
     pub sticky_overlay_active: bool,
     pub task_counter: u64,
@@ -336,6 +340,7 @@ impl SessionState {
             vad_model_path,
             data_dir: config.paths.data_dir.clone(),
             pending_approval: None,
+            pending_approval_slot: Arc::new(Mutex::new(None)),
             active_overlay: None,
             sticky_overlay_active: false,
             task_counter: 0,
@@ -532,6 +537,35 @@ impl SessionState {
         self.vision_enabled
     }
 
+    fn persist_active_config(&self) {
+        if let Some(path) = &self.config_path
+            && let Err(err) = save_config(path, &self.active_config)
+        {
+            tracing::warn!(error = %err, "failed persisting config.toml preferences");
+        }
+    }
+
+    /// Sets and persists the user's preferred approval mode in `config.toml`.
+    pub fn set_approval_mode(&mut self, mode: ApprovalMode) {
+        self.approval_mode = mode;
+        self.active_config.preferences.approval_mode = Some(mode.as_str().to_string());
+        self.persist_active_config();
+    }
+
+    /// Sets and persists the provider- and model-specific thinking mode in `config.toml`.
+    pub fn set_thinking_mode(&mut self, rt: &Arc<tokio::runtime::Runtime>, mode: ThinkingMode) {
+        self.active_config.intelligence.thinking_mode = mode;
+        self.persist_active_config();
+        self.rebuild_shared_provider(Some(rt));
+        self.push_log(format!("Thinking mode set -> {}", mode.label()));
+    }
+
+    /// Sets and persists the automatic update check preference in `config.toml`.
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.active_config.preferences.auto_check_updates = enabled;
+        self.persist_active_config();
+    }
+
     /// Cycles the active approval policy when no task or voice capture is in progress.
     pub fn cycle_approval_mode(&mut self) -> ApprovalMode {
         if self.is_busy() || self.recording.is_some() || self.pending_approval.is_some() {
@@ -540,12 +574,13 @@ impl SessionState {
             );
             return self.approval_mode;
         }
-        self.approval_mode = self.approval_mode.cycle();
+        let next = self.approval_mode.cycle();
+        self.set_approval_mode(next);
         self.push_log(format!(
             "Mode switched -> {} [Press F6 to cycle]",
-            approval_mode_description(self.approval_mode)
+            approval_mode_description(next)
         ));
-        self.approval_mode
+        next
     }
 
     /// Dismisses any persistent screen annotation overlay.
@@ -559,6 +594,7 @@ impl SessionState {
     /// Requests cancellation of the currently running task and clears any pending overlay.
     pub fn cancel_active_task(&mut self, reason: &str) {
         self.clear_overlay();
+        hide_agent_cursor();
         if let Some(cancel) = &self.running_cancel {
             cancel.cancel();
             self.sync_pause_state(false, false);
@@ -580,6 +616,9 @@ impl SessionState {
 
     /// Resolves a pending safety approval prompt cleanly.
     pub fn respond_approval(&mut self, approve: bool, deny_reason: &str) -> bool {
+        if let Ok(mut slot) = self.pending_approval_slot.lock() {
+            slot.take();
+        }
         let Some(pending) = self.pending_approval.take() else {
             return false;
         };
@@ -819,6 +858,7 @@ impl SessionState {
         }
         self.clear_overlay();
         self.stop_hands_free();
+        shutdown_agent_cursor();
     }
 
     /// Routes mid-flight text/voice into an active [`TaskControl`]; returns `false` if no task is active.
@@ -1289,12 +1329,26 @@ impl SessionState {
                     }
                     self.refresh_system_metrics();
                     self.push_log(
-                        "[F7] Hands-Free English ON — Moonshine + Silero VAD active (higher CPU/RAM while ON).",
+                        "[F7] Hands-Free English ON — shortcuts: Ctrl+Alt+M Mute | Ctrl+Alt+P Pause | Ctrl+Alt+S Stop | Ctrl+Alt+T Type.",
                     );
                 } else {
                     drop_hands_free_async(*runtime);
                 }
             }
+            SessionEvent::Overlay(action) => match action {
+                OverlayAction::Dismiss => {
+                    self.sticky_overlay_active = false;
+                    self.push_log("Screen overlay turned off.");
+                }
+                OverlayAction::Approve => {
+                    let _ = self.respond_approval(true, "");
+                    self.push_log("Action approved via overlay.");
+                }
+                OverlayAction::Deny => {
+                    let _ = self.respond_approval(false, "denied by user via overlay");
+                    self.push_log("Action denied via overlay.");
+                }
+            },
             SessionEvent::Notch(action) => {
                 if !self.hands_free_enabled {
                     return None;
@@ -1572,13 +1626,13 @@ impl SessionState {
                 self.stage = "AWAITING APPROVAL".to_string();
                 if self.hands_free_enabled {
                     self.set_notch(
-                        format!(
-                            "Confirm in console: {}",
-                            ellipsize(&step.action.target_summary(), 90)
-                        ),
+                        format!("Confirm: {}", ellipsize(&step.action.target_summary(), 90)),
                         NotchStatus::Paused,
                         true,
                     );
+                }
+                if let Ok(mut slot) = self.pending_approval_slot.lock() {
+                    *slot = Some(responder.clone());
                 }
                 if let Some(overlay) = &self.active_overlay {
                     UiOverlaySink::show(
@@ -1590,14 +1644,14 @@ impl SessionState {
                                 step.action.permission_class(),
                                 step.action.target_summary()
                             ),
-                            hint: Some(
-                                "Press [Y] or Enter to approve, [N] or Esc to deny".to_string(),
-                            ),
+                            hint: Some("Click Yes/No or press Ctrl+Alt+Y / Ctrl+Alt+N".to_string()),
                             intent: OverlayIntent::UserQuestion,
                             step_progress: None,
                             targets: Vec::new(),
                             arrows: Vec::new(),
-                            animate_typing: true,
+                            animate_typing: false,
+                            centered: true,
+                            actions: OverlayActions::ConfirmYesNo,
                         },
                     );
                 }
@@ -1613,6 +1667,10 @@ impl SessionState {
                 summary,
                 error,
             } => {
+                if let Ok(mut slot) = self.pending_approval_slot.lock() {
+                    slot.take();
+                }
+                hide_agent_cursor();
                 self.running_cancel = None;
                 self.running_control = None;
                 self.pending_approval = None;
@@ -1733,56 +1791,38 @@ impl SessionState {
         let overlay = match &self.active_overlay {
             Some(existing) => Some(Arc::clone(existing)),
             None => {
-                let lazy = Arc::new(LazyWindowsUiOverlaySink::new());
+                let approval_slot = Arc::clone(&self.pending_approval_slot);
+                let overlay_tx = ev_tx.clone();
+                let lazy = Arc::new(LazyWindowsUiOverlaySink::with_actions(move |act| {
+                    // Respond immediately even while the GUI window is minimized/occluded.
+                    match act {
+                        OverlayAction::Approve => {
+                            if let Ok(mut g) = approval_slot.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(ApprovalDecision::Approve);
+                            }
+                        }
+                        OverlayAction::Deny => {
+                            if let Ok(mut g) = approval_slot.lock()
+                                && let Some(tx) = g.take()
+                            {
+                                let _ = tx.send(ApprovalDecision::Deny {
+                                    reason: "denied by user via overlay".to_string(),
+                                });
+                            }
+                        }
+                        OverlayAction::Dismiss => {}
+                    }
+                    let _ = overlay_tx.send(SessionEvent::Overlay(act));
+                }));
                 self.active_overlay = Some(Arc::clone(&lazy));
                 Some(lazy)
             }
         };
         let cdp_opt = (cdp_port > 0).then_some(cdp_port);
-        let cached_observer = match &self.shared_observer {
-            Some(existing) => Arc::clone(existing),
-            None => match DesktopLoopObserver::connect_with_vision_flag(cdp_opt, vision_flag) {
-                Ok(o) => {
-                    let arc = Arc::new(o);
-                    self.shared_observer = Some(Arc::clone(&arc));
-                    arc
-                }
-                Err(err) => {
-                    let _ = ev_tx.send(SessionEvent::TaskFinished {
-                        final_state: TaskState::Failed,
-                        turns_executed: 0,
-                        summary: String::new(),
-                        error: Some(err.to_string()),
-                    });
-                    self.running_cancel = None;
-                    self.running_control = None;
-                    return;
-                }
-            },
-        };
-        let cached_executor = match &self.shared_executor {
-            Some(existing) => Arc::clone(existing),
-            None => match DesktopExecutor::connect_with_user_scope(&cfg_clone.paths.fs_roots) {
-                Ok(e) => {
-                    let hint = e.filesystem_scope().map(|s| s.summary_hint().to_string());
-                    self.shared_user_paths_hint = hint;
-                    let arc = Arc::new(e);
-                    self.shared_executor = Some(Arc::clone(&arc));
-                    arc
-                }
-                Err(err) => {
-                    let _ = ev_tx.send(SessionEvent::TaskFinished {
-                        final_state: TaskState::Failed,
-                        turns_executed: 0,
-                        summary: String::new(),
-                        error: Some(err.to_string()),
-                    });
-                    self.running_cancel = None;
-                    self.running_control = None;
-                    return;
-                }
-            },
-        };
+        let cached_observer = self.shared_observer.clone();
+        let cached_executor = self.shared_executor.clone();
         let user_paths_hint = self.shared_user_paths_hint.clone();
         let cached_memory = self.shared_memory.clone();
         let cached_provider = match &self.shared_provider {
@@ -1815,6 +1855,85 @@ impl SessionState {
                 move || esc_cancel.cancel()
             })
             .ok();
+            // Lazily connect COM/UIA off the UI thread so early submits never freeze the GUI.
+            let observer = match cached_observer {
+                Some(o) => o,
+                None => {
+                    let vf = Arc::clone(&vision_flag);
+                    match tokio::task::spawn_blocking(move || {
+                        DesktopLoopObserver::connect_with_vision_flag(cdp_opt, vf)
+                            .map(Arc::new)
+                            .map_err(Box::new)
+                    })
+                    .await
+                    {
+                        Ok(Ok(o)) => o,
+                        Ok(Err(err)) => {
+                            let _ = ev_tx.send(SessionEvent::TaskFinished {
+                                final_state: TaskState::Failed,
+                                turns_executed: 0,
+                                summary: String::new(),
+                                error: Some(err.to_string()),
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = ev_tx.send(SessionEvent::TaskFinished {
+                                final_state: TaskState::Failed,
+                                turns_executed: 0,
+                                summary: String::new(),
+                                error: Some(format!("observer init failed: {err}")),
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+            let (executor, effective_paths_hint) = match cached_executor {
+                Some(e) => (e, user_paths_hint),
+                None => {
+                    let roots = cfg_clone.paths.fs_roots.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        DesktopExecutor::connect_with_user_scope(&roots)
+                            .map(|e| {
+                                let hint =
+                                    e.filesystem_scope().map(|s| s.summary_hint().to_string());
+                                (Arc::new(e), hint)
+                            })
+                            .map_err(Box::new)
+                    })
+                    .await
+                    {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(err)) => {
+                            let _ = ev_tx.send(SessionEvent::TaskFinished {
+                                final_state: TaskState::Failed,
+                                turns_executed: 0,
+                                summary: String::new(),
+                                error: Some(err.to_string()),
+                            });
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = ev_tx.send(SessionEvent::TaskFinished {
+                                final_state: TaskState::Failed,
+                                turns_executed: 0,
+                                summary: String::new(),
+                                error: Some(format!("executor init failed: {err}")),
+                            });
+                            return;
+                        }
+                    }
+                }
+            };
+            let _ = ev_tx.send(SessionEvent::RuntimeWarmed {
+                observer: Some(Arc::clone(&observer)),
+                executor: Some(Arc::clone(&executor)),
+                user_paths_hint: effective_paths_hint.clone(),
+                memory: None,
+                warnings: Vec::new(),
+            });
+
             let recent_context: Vec<String> = Vec::new();
             let chrome_profile_dir: Option<PathBuf> = cfg_clone
                 .paths
@@ -1827,7 +1946,7 @@ impl SessionState {
                 max_uia_elements: 48,
                 cdp_port: cdp_opt,
                 chrome_profile_dir,
-                user_paths_hint,
+                user_paths_hint: effective_paths_hint,
                 som_enabled,
                 data_dir: cfg_clone.paths.data_dir.clone(),
                 guide_mode: approval_mode == ApprovalMode::Guide,
@@ -1848,9 +1967,9 @@ impl SessionState {
                     &instruction_owned,
                     &recent_context,
                     &loop_cfg,
-                    cached_observer.as_ref(),
+                    observer.as_ref(),
                     cached_provider.as_ref(),
-                    cached_executor.as_ref(),
+                    executor.as_ref(),
                     Some(&approver),
                     Some(&sink),
                     &control,
@@ -1982,6 +2101,17 @@ impl SessionState {
             }
         });
     }
+}
+
+/// Resolves the persisted approval mode from `config.toml`, falling back to `Confirm`.
+#[must_use]
+pub fn resolve_saved_approval_mode(config: &AppConfig) -> ApprovalMode {
+    config
+        .preferences
+        .approval_mode
+        .as_deref()
+        .and_then(|raw| raw.parse::<ApprovalMode>().ok())
+        .unwrap_or(ApprovalMode::Confirm)
 }
 
 /// Formats turn progress for header/status bars.

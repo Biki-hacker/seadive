@@ -32,9 +32,17 @@ base_url = "https://api.openai.com/v1"
 timeout_ms = 120000
 max_retries = 2
 vision_enabled = true
+# Provider- and model-specific reasoning depth: auto | off | minimal | low | medium | high | xhigh
+thinking_mode = "auto"
 credential_target = "Seadive/OpenAI/api_key"
 # Set auth_optional = true for local no-auth servers (loopback URLs automatically allow empty keys).
 auth_optional = false
+
+[preferences]
+# Persisted approval mode shared by CLI and GUI: confirm | auto-ui | full-auto | guide
+# approval_mode = "confirm"
+# Check GitHub Releases automatically when launching Seadive
+auto_check_updates = true
 
 # Saved custom OpenAI-compatible providers (remote HTTPS or local loopback HTTP):
 # [[intelligence.custom_providers]]

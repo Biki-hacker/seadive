@@ -10,7 +10,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_ROUND,
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
 };
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, MB_ICONERROR, MB_OK, MessageBoxW, SPI_GETCLIENTAREAANIMATION,
@@ -193,6 +195,34 @@ pub fn system_uses_dark_mode() -> bool {
         )
     };
     if status.is_ok() { value == 0 } else { true }
+}
+
+/// Returns `true` on Windows 11 (build 22000+) where Mica system backdrop is supported.
+#[must_use]
+pub fn is_windows_11_or_newer() -> bool {
+    let mut buf = [0u16; 32];
+    let mut bytes = (buf.len() * size_of::<u16>()) as u32;
+    // SAFETY: Reading `CurrentBuildNumber` into a fixed stack UTF-16 buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    if status.is_err() {
+        return false;
+    }
+    let len = (bytes as usize / size_of::<u16>()).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len]);
+    s.trim_end_matches('\0')
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|build| build >= 22_000)
 }
 
 /// Returns `true` when Windows reports that client-area animations are disabled

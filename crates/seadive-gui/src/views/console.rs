@@ -351,7 +351,7 @@ pub fn render(
                         "Download STT",
                         p.warning,
                         false,
-                        "Download on-device Moonshine Medium CPU STT (F3)",
+                        "Download on-device Moonshine Medium CPU STT (Settings)",
                     )
                     .clicked()
                 {

@@ -176,6 +176,113 @@ pub struct CustomProviderProfile {
     pub default_model: Option<String>,
 }
 
+/// Provider- and model-specific reasoning/thinking depth preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThinkingMode {
+    #[default]
+    Auto,
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ThinkingMode {
+    /// Returns `true` when set to `Auto` (omitted from serialized TOML defaults).
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// Returns the canonical lowercase name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    /// Returns a concise human-readable label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Off => "Off",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::XHigh => "XHigh",
+        }
+    }
+}
+
+impl fmt::Display for ThinkingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThinkingMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            "minimal" => Ok(Self::Minimal),
+            "low" => Ok(Self::Low),
+            "medium" | "med" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            "xhigh" | "max" => Ok(Self::XHigh),
+            other => Err(format!(
+                "expected one of `auto`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, got `{other}`"
+            )),
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Shared CLI & GUI user preferences persisted in `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PreferencesConfig {
+    /// Persisted execution approval mode (`confirm`, `auto-ui`, `full-auto`, `guide`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_mode: Option<String>,
+    /// Automatically check GitHub releases on app launch.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+}
+
+impl Default for PreferencesConfig {
+    fn default() -> Self {
+        Self {
+            approval_mode: None,
+            auto_check_updates: true,
+        }
+    }
+}
+
+impl PreferencesConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.approval_mode.is_none() && self.auto_check_updates
+    }
+}
+
 /// Non-secret configuration for the hybrid intelligence subsystem (`SPEC.md` §5.6, §6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -189,6 +296,8 @@ pub struct IntelligenceConfig {
     pub timeout_ms: u64,
     pub max_retries: usize,
     pub vision_enabled: bool,
+    #[serde(default, skip_serializing_if = "ThinkingMode::is_auto")]
+    pub thinking_mode: ThinkingMode,
     pub credential_target: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub auth_optional: bool,
@@ -206,6 +315,7 @@ impl Default for IntelligenceConfig {
             timeout_ms: DEFAULT_PROVIDER_TIMEOUT_MS,
             max_retries: 2,
             vision_enabled: true,
+            thinking_mode: ThinkingMode::Auto,
             credential_target: "Seadive/OpenAI/api_key".to_string(),
             auth_optional: false,
             custom_providers: Vec::new(),
@@ -220,6 +330,8 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     pub paths: PathsConfig,
     pub intelligence: IntelligenceConfig,
+    #[serde(default, skip_serializing_if = "PreferencesConfig::is_default")]
+    pub preferences: PreferencesConfig,
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -318,6 +430,29 @@ impl AppConfig {
                     field: "intelligence.custom_providers",
                     reason: format!(
                         "custom provider `{trimmed_name}` default_model must not be empty when set"
+                    ),
+                });
+            }
+        }
+        if let Some(mode) = &self.preferences.approval_mode {
+            let norm = mode.trim().to_ascii_lowercase();
+            if !matches!(
+                norm.as_str(),
+                "confirm"
+                    | "auto-ui"
+                    | "autoui"
+                    | "auto_ui"
+                    | "full-auto"
+                    | "fullauto"
+                    | "full_auto"
+                    | "guide"
+                    | "show-me"
+                    | "show_me"
+            ) {
+                return Err(ConfigError::Validation {
+                    field: "preferences.approval_mode",
+                    reason: format!(
+                        "expected one of `confirm`, `auto-ui`, `full-auto`, `guide`, got `{mode}`"
                     ),
                 });
             }

@@ -70,7 +70,7 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         cmd: PaletteCommand::NavSettings,
         icon: Icon::Settings,
         label: "Go to Settings",
-        shortcut: "Ctrl+,",
+        shortcut: "F3",
         group: "Navigate",
     },
     PaletteEntry {
@@ -119,7 +119,7 @@ const PALETTE_ENTRIES: &[PaletteEntry] = &[
         cmd: PaletteCommand::PrepareStt,
         icon: Icon::Download,
         label: "Prepare / Download Moonshine STT",
-        shortcut: "F3",
+        shortcut: "",
         group: "Agent",
     },
     PaletteEntry {

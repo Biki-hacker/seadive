@@ -670,16 +670,56 @@ fn is_chromium_exe_path(path: &Path) -> bool {
     )
 }
 
-fn filter_cdp_args(args: &[String], supports_cdp_flags: bool) -> Vec<&String> {
-    if supports_cdp_flags {
-        args.iter().collect()
-    } else {
-        args.iter()
+fn filter_cdp_args(exe_path: &Path, args: &[String], supports_cdp_flags: bool) -> Vec<String> {
+    if !supports_cdp_flags {
+        return args
+            .iter()
             .filter(|a| {
-                !a.starts_with("--remote-debugging-port=") && !a.starts_with("--user-data-dir=")
+                !a.starts_with("--remote-debugging-port=")
+                    && !a.starts_with("--user-data-dir=")
+                    && !a.eq_ignore_ascii_case("--guest")
             })
-            .collect()
+            .cloned()
+            .collect();
     }
+    // Never launch Chromium in guest mode or with a blank Seadive profile dir; use the real logged-in profile.
+    let uses_blank_seadive_profile = args.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        lower.starts_with("--user-data-dir=")
+            && (lower.contains(r"\seadive\chrome-profile")
+                || lower.contains("/seadive/chrome-profile"))
+    });
+    let mut out: Vec<String> = args
+        .iter()
+        .filter(|a| {
+            let lower = a.to_ascii_lowercase();
+            if lower == "--guest" {
+                return false;
+            }
+            if uses_blank_seadive_profile
+                && (lower.starts_with("--user-data-dir=")
+                    || lower.starts_with("--remote-debugging-port="))
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    let has_profile_flag = out
+        .iter()
+        .any(|a| a.to_ascii_lowercase().starts_with("--profile-directory="));
+    let has_custom_user_data = out
+        .iter()
+        .any(|a| a.to_ascii_lowercase().starts_with("--user-data-dir="));
+    if !has_profile_flag
+        && !has_custom_user_data
+        && let Some(profile_dir) =
+            crate::helpers::resolve_chromium_profile_directory(exe_path, None)
+    {
+        out.insert(0, format!("--profile-directory={profile_dir}"));
+    }
+    out
 }
 
 fn resolve_known_executable(executable: &str) -> (PathBuf, bool) {
@@ -714,9 +754,9 @@ fn resolve_and_activate_start_app(
         });
     if let Some(entry) = exact_entry.or_else(|| match_start_app(query, &apps)) {
         if let Some(exe) = resolve_known_folder_executable(&entry.aumid) {
-            let filtered = filter_cdp_args(args, is_chromium_exe_path(&exe));
+            let filtered = filter_cdp_args(&exe, args, is_chromium_exe_path(&exe));
             let mut cmd = std::process::Command::new(&exe);
-            cmd.args(filtered);
+            cmd.args(&filtered);
             if let Some(dir) = cwd {
                 cmd.current_dir(dir);
             }
@@ -826,7 +866,7 @@ pub fn launch_application(
     }
 
     let mut cmd = std::process::Command::new(&resolved_exe);
-    cmd.args(filter_cdp_args(args, supports_cdp_flags));
+    cmd.args(filter_cdp_args(&resolved_exe, args, supports_cdp_flags));
     if let Some(dir) = &cwd {
         cmd.current_dir(dir);
     }

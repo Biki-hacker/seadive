@@ -27,13 +27,16 @@ pub use seadive_session::{
 };
 
 use crate::commands::{
-    run_ask_command, run_history_command, run_vision_command, run_voice_command,
-    run_workflow_command, write_benchmark_report, write_doctor_report, write_observation,
-    write_windows,
+    run_ask_command, run_history_command, run_update_command, run_vision_command,
+    run_voice_command, run_workflow_command, write_benchmark_report, write_doctor_report,
+    write_observation, write_windows,
 };
 use crate::providers::{run_credentials_command, run_provider_command, run_setup_command};
 use crate::tui::run_interactive_ui;
-use seadive_session::{build_doctor_report, collect_provider_env_keys, run_native_benchmarks};
+use seadive_session::{
+    build_doctor_report, cleanup_old_update_artifacts, collect_provider_env_keys,
+    resolve_saved_approval_mode, run_native_benchmarks,
+};
 
 /// CLI selectable approval policy (`confirm`, `auto-ui`, `full-auto`, or `guide`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
@@ -173,9 +176,9 @@ pub enum Command {
         /// Local Chrome DevTools Protocol port for DOM inspection and actions (0 disables).
         #[arg(long, default_value_t = 9222)]
         cdp_port: u16,
-        /// Execution approval policy (`confirm`, `auto-ui`, `full-auto`, or `guide`).
-        #[arg(long, value_enum, default_value_t = CliApprovalMode::Confirm)]
-        mode: CliApprovalMode,
+        /// Execution approval policy override (`confirm`, `auto-ui`, `full-auto`, or `guide`). Defaults to saved preference.
+        #[arg(long, value_enum)]
+        mode: Option<CliApprovalMode>,
         /// Emit plan and execution report as formatted JSON.
         #[arg(long)]
         json: bool,
@@ -241,9 +244,9 @@ pub enum Command {
         /// Optional safety ceiling on observe -> plan -> execute turns (0 = unlimited/default).
         #[arg(long, default_value_t = 0)]
         max_turns: usize,
-        /// Initial execution approval policy (`confirm`, `auto-ui`, `full-auto`, or `guide`).
-        #[arg(long, value_enum, default_value_t = CliApprovalMode::Confirm)]
-        mode: CliApprovalMode,
+        /// Initial execution approval policy override (`confirm`, `auto-ui`, `full-auto`, or `guide`). Defaults to saved preference.
+        #[arg(long, value_enum)]
+        mode: Option<CliApprovalMode>,
     },
     /// Run the interactive first-time setup wizard (provider, API key, model, safety mode).
     Setup,
@@ -256,6 +259,12 @@ pub enum Command {
     Vision {
         #[command(subcommand)]
         action: VisionAction,
+    },
+    /// Check GitHub Releases and self-update the Seadive CLI binary.
+    Update {
+        /// Only check if a newer release is available without installing.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -438,6 +447,7 @@ where
     W: Write,
 {
     enable_per_monitor_v2_dpi();
+    cleanup_old_update_artifacts();
 
     let (config_path, explicit_file) = match cli.config {
         Some(path) => (Some(path), true),
@@ -537,6 +547,9 @@ where
                 vision || loaded.config.intelligence.vision_enabled
             };
             let env_keys = collect_provider_env_keys(&env_lookup);
+            let effective_mode = mode
+                .map(ApprovalMode::from)
+                .unwrap_or_else(|| resolve_saved_approval_mode(&loaded.config));
             run_ask_command(
                 &loaded.config,
                 env_keys,
@@ -546,7 +559,7 @@ where
                 no_som,
                 max_turns,
                 cdp_port,
-                mode.into(),
+                effective_mode,
                 json,
                 out,
             )
@@ -608,6 +621,9 @@ where
                 vision || loaded.config.intelligence.vision_enabled
             };
             let env_keys = collect_provider_env_keys(&env_lookup);
+            let effective_mode = mode
+                .map(ApprovalMode::from)
+                .unwrap_or_else(|| resolve_saved_approval_mode(&loaded.config));
             run_interactive_ui(
                 &loaded.config,
                 config_path,
@@ -617,7 +633,7 @@ where
                 hands_free,
                 cdp_port,
                 max_turns,
-                mode.into(),
+                effective_mode,
                 setup || !loaded.source.config_file_loaded,
             )
         }
@@ -626,9 +642,11 @@ where
             run_voice_command(&loaded.config, model_override.as_deref(), action, out)
         }
         Some(Command::Vision { action }) => run_vision_command(&loaded.config, action, out),
+        Some(Command::Update { check }) => run_update_command(check, out),
         None => {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                 let env_keys = collect_provider_env_keys(&env_lookup);
+                let saved_mode = resolve_saved_approval_mode(&loaded.config);
                 return run_interactive_ui(
                     &loaded.config,
                     config_path,
@@ -638,7 +656,7 @@ where
                     false,
                     9222,
                     0,
-                    ApprovalMode::Confirm,
+                    saved_mode,
                     !loaded.source.config_file_loaded,
                 );
             }

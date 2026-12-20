@@ -6,13 +6,64 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
-use seadive_intelligence::find_provider_preset;
+use seadive_intelligence::{find_provider_preset, supported_thinking_modes};
 use seadive_session::{
-    ProviderTarget, build_provider_summaries, filter_listed_models, resolve_key_for_provider,
+    ProviderTarget, build_provider_summaries, check_latest_release, filter_listed_models,
+    install_release_update, prepare_moonshine_model, resolve_key_for_provider,
 };
 
 use super::render::centered_rect;
-use super::{ProviderModalView, TuiState, UiEvent};
+use super::{ProviderModalView, TuiState, TuiUpdateEvent, UiEvent};
+
+const SETTINGS_ROW_COUNT: usize = 11;
+
+pub(crate) fn open_settings_modal(state: &mut TuiState) {
+    state.provider_modal = Some(ProviderModalView::Settings { selected: 0 });
+}
+
+fn cycle_log_level(cur: seadive_core::LogLevel, forward: bool) -> seadive_core::LogLevel {
+    use seadive_core::LogLevel::*;
+    let order = [Error, Warn, Info, Debug];
+    let idx = order.iter().position(|&l| l == cur).unwrap_or(2);
+    let next = if forward {
+        (idx + 1) % order.len()
+    } else {
+        (idx + order.len() - 1) % order.len()
+    };
+    order[next]
+}
+
+fn cycle_timeout(cur: u64, forward: bool) -> u64 {
+    let order = [30_000_u64, 60_000, 120_000, 240_000];
+    let idx = order.iter().position(|&t| t == cur).unwrap_or(2);
+    let next = if forward {
+        (idx + 1) % order.len()
+    } else {
+        (idx + order.len() - 1) % order.len()
+    };
+    order[next]
+}
+
+fn cycle_retries(cur: usize, forward: bool) -> usize {
+    let order = [0_usize, 1, 2, 3, 5];
+    let idx = order.iter().position(|&r| r == cur).unwrap_or(2);
+    let next = if forward {
+        (idx + 1) % order.len()
+    } else {
+        (idx + order.len() - 1) % order.len()
+    };
+    order[next]
+}
+
+fn save_tui_config(state: &mut TuiState) {
+    if let Some(path) = state.session.config_path.clone()
+        && let Err(err) = seadive_core::save_config(&path, &state.session.active_config)
+    {
+        state
+            .session
+            .push_log(format!("Failed saving config.toml: {err}"));
+    }
+}
 
 pub(crate) fn open_onboarding_modal(state: &mut TuiState) {
     if state.session.is_busy() || state.session.recording.is_some() {
@@ -118,6 +169,133 @@ pub(crate) fn handle_provider_modal_key(
     };
 
     match view {
+        ProviderModalView::Settings { mut selected } => {
+            selected = selected.min(SETTINGS_ROW_COUNT - 1);
+            match code {
+                KeyCode::Esc => {
+                    return;
+                }
+                KeyCode::Up => {
+                    selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    if selected + 1 < SETTINGS_ROW_COUNT {
+                        selected += 1;
+                    }
+                }
+                KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Char(' ') => {
+                    let forward = !matches!(code, KeyCode::Left);
+                    let is_activate = matches!(code, KeyCode::Enter | KeyCode::Char(' '));
+                    match selected {
+                        0 => {
+                            let next = if forward {
+                                state.session.approval_mode.cycle()
+                            } else {
+                                state.session.approval_mode.cycle().cycle().cycle()
+                            };
+                            state.session.set_approval_mode(next);
+                        }
+                        1 => {
+                            let opts = supported_thinking_modes(
+                                &state.session.active_config.intelligence.base_url,
+                                &state.session.active_config.intelligence.model,
+                            );
+                            if opts.len() > 1 {
+                                let cur = state.session.active_config.intelligence.thinking_mode;
+                                let idx = opts.iter().position(|&m| m == cur).unwrap_or(0);
+                                let next = if forward {
+                                    (idx + 1) % opts.len()
+                                } else {
+                                    (idx + opts.len() - 1) % opts.len()
+                                };
+                                state.session.set_thinking_mode(rt, opts[next]);
+                            }
+                        }
+                        2 => {
+                            let _ = state.session.toggle_vision();
+                        }
+                        3 => {
+                            state.session.som_enabled = !state.session.som_enabled;
+                        }
+                        4 => {
+                            let cur = state.session.active_config.intelligence.timeout_ms;
+                            state.session.active_config.intelligence.timeout_ms =
+                                cycle_timeout(cur, forward);
+                            save_tui_config(state);
+                            state.session.rebuild_shared_provider(Some(rt));
+                        }
+                        5 => {
+                            let cur = state.session.active_config.intelligence.max_retries;
+                            state.session.active_config.intelligence.max_retries =
+                                cycle_retries(cur, forward);
+                            save_tui_config(state);
+                            state.session.rebuild_shared_provider(Some(rt));
+                        }
+                        6 => {
+                            let cur = state.session.active_config.logging.level;
+                            state.session.active_config.logging.level =
+                                cycle_log_level(cur, forward);
+                            save_tui_config(state);
+                        }
+                        7 if is_activate => {
+                            prepare_moonshine_model(rt, &mut state.session, ev_tx.clone());
+                        }
+                        8 => {
+                            let next = !state.session.active_config.preferences.auto_check_updates;
+                            state.session.set_auto_check_updates(next);
+                        }
+                        9 if is_activate => {
+                            if !state.update_checking
+                                && !state.update_installing
+                                && let Some(tx) = state.update_tx.clone()
+                            {
+                                if let Some(rel) = state
+                                    .update_available
+                                    .clone()
+                                    .filter(|r| r.update_available)
+                                    && state.update_ready_version.is_none()
+                                {
+                                    state.update_installing = true;
+                                    state.update_status_msg = Some(format!(
+                                        "Downloading & verifying v{}...",
+                                        rel.latest_version
+                                    ));
+                                    rt.spawn(async move {
+                                        let res = install_release_update(
+                                            &rel,
+                                            false,
+                                            &seadive_runtime::CancelToken::new(),
+                                        )
+                                        .await;
+                                        let _ = tx.send(TuiUpdateEvent::Installed(res));
+                                    });
+                                } else {
+                                    state.update_checking = true;
+                                    state.update_status_msg =
+                                        Some("Checking GitHub Releases...".to_string());
+                                    let ver = state.session.version.clone();
+                                    rt.spawn(async move {
+                                        let res = check_latest_release(
+                                            &ver,
+                                            &seadive_runtime::CancelToken::new(),
+                                        )
+                                        .await;
+                                        let _ = tx.send(TuiUpdateEvent::Checked(res));
+                                    });
+                                }
+                            }
+                        }
+                        10 if is_activate => {
+                            open_provider_modal(state);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            state.provider_modal = Some(ProviderModalView::Settings { selected });
+        }
         ProviderModalView::Providers {
             mut selected,
             mut status_msg,
@@ -784,7 +962,7 @@ pub(crate) fn handle_provider_modal_key(
                 0 => match code {
                     KeyCode::Esc => {}
                     KeyCode::Char('1') => {
-                        state.session.approval_mode = modes[0];
+                        state.session.set_approval_mode(modes[0]);
                         state.provider_modal = Some(ProviderModalView::Onboarding {
                             step,
                             selected_provider,
@@ -798,7 +976,7 @@ pub(crate) fn handle_provider_modal_key(
                         });
                     }
                     KeyCode::Char('2') => {
-                        state.session.approval_mode = modes[1];
+                        state.session.set_approval_mode(modes[1]);
                         state.provider_modal = Some(ProviderModalView::Onboarding {
                             step,
                             selected_provider,
@@ -812,7 +990,7 @@ pub(crate) fn handle_provider_modal_key(
                         });
                     }
                     KeyCode::Char('3') => {
-                        state.session.approval_mode = modes[2];
+                        state.session.set_approval_mode(modes[2]);
                         state.provider_modal = Some(ProviderModalView::Onboarding {
                             step,
                             selected_provider,
@@ -826,7 +1004,7 @@ pub(crate) fn handle_provider_modal_key(
                         });
                     }
                     KeyCode::Char('4') => {
-                        state.session.approval_mode = modes[3];
+                        state.session.set_approval_mode(modes[3]);
                         state.provider_modal = Some(ProviderModalView::Onboarding {
                             step,
                             selected_provider,
@@ -1170,6 +1348,160 @@ pub(crate) fn draw_provider_modal(
     f.render_widget(Clear, popup);
 
     match modal {
+        ProviderModalView::Settings { selected } => {
+            let thinking_opts = supported_thinking_modes(
+                &state.session.active_config.intelligence.base_url,
+                &state.session.active_config.intelligence.model,
+            );
+            let thinking_val = if thinking_opts.len() <= 1 {
+                "Standard (non-thinking)".to_string()
+            } else {
+                state
+                    .session
+                    .active_config
+                    .intelligence
+                    .thinking_mode
+                    .label()
+                    .to_string()
+            };
+            let stt_val = if state.session.downloading_stt {
+                "Downloading..."
+            } else if state.session.local_stt.is_some() {
+                "Loaded (Enter to refresh)"
+            } else if state.session.stt_ready {
+                "Installed (Enter to preload)"
+            } else {
+                "Missing (Enter to download)"
+            };
+            let upd_val = if let Some(ver) = &state.update_ready_version {
+                format!("v{ver} installed — restart Seadive")
+            } else if state.update_installing {
+                "Downloading & verifying...".to_string()
+            } else if state.update_checking {
+                "Checking GitHub Releases...".to_string()
+            } else if let Some(rel) = state
+                .update_available
+                .as_ref()
+                .filter(|r| r.update_available)
+            {
+                format!("v{} available (Enter to install)", rel.latest_version)
+            } else {
+                "Enter to check GitHub Releases".to_string()
+            };
+            let rows: Vec<(&str, String)> = vec![
+                (
+                    "Approval Mode",
+                    state.session.approval_mode.label().to_string(),
+                ),
+                ("Thinking Mode", thinking_val),
+                (
+                    "Vision Capture (F4)",
+                    if state.session.vision_enabled {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                    .to_string(),
+                ),
+                (
+                    "Set-of-Marks Grounding",
+                    if state.session.som_enabled {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                    .to_string(),
+                ),
+                (
+                    "Request Timeout",
+                    format!(
+                        "{} s",
+                        state.session.active_config.intelligence.timeout_ms / 1000
+                    ),
+                ),
+                (
+                    "Max Retries",
+                    state
+                        .session
+                        .active_config
+                        .intelligence
+                        .max_retries
+                        .to_string(),
+                ),
+                (
+                    "Log Level",
+                    state
+                        .session
+                        .active_config
+                        .logging
+                        .level
+                        .as_str()
+                        .to_string(),
+                ),
+                ("Moonshine STT (CPU)", stt_val.to_string()),
+                (
+                    "Auto-check Updates",
+                    if state.session.active_config.preferences.auto_check_updates {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                    .to_string(),
+                ),
+                ("Updates", upd_val),
+                (
+                    "Providers & Models",
+                    format!(
+                        "{} · {} (Enter)",
+                        state.session.provider_label, state.session.model
+                    ),
+                ),
+            ];
+            let inner = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(5), Constraint::Length(3)])
+                .margin(1)
+                .split(popup);
+            f.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(format!(
+                        "Settings [F3] — Seadive v{}",
+                        state.session.version
+                    )),
+                popup,
+            );
+            let items: Vec<ListItem<'_>> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let style = if i == *selected {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    ListItem::new(Line::from(Span::styled(format!(" {k:<24} {v}"), style)))
+                })
+                .collect();
+            f.render_widget(List::new(items), inner[0]);
+            let status_line = state
+                .update_status_msg
+                .as_deref()
+                .unwrap_or("Saved automatically to config.toml.");
+            let footer = Paragraph::new(vec![
+                Line::from(status_line),
+                Line::from(Span::styled(
+                    "[Up/Down] Select  [Left/Right/Enter] Change/Run  [Esc] Close",
+                    Style::default().fg(Color::Green),
+                )),
+            ])
+            .style(Style::default().fg(Color::DarkGray));
+            f.render_widget(footer, inner[1]);
+        }
         ProviderModalView::Providers {
             selected,
             status_msg,
@@ -1722,7 +2054,7 @@ pub(crate) fn draw_provider_modal(
                         Style::default().fg(Color::Green),
                     )));
                     lines.push(Line::from(Span::styled(
-                        "Optional later: [F3] Download Moonshine CPU voice STT (~192 MB).",
+                        "Optional later: [F3] Settings -> Moonshine CPU voice STT (~192 MB).",
                         Style::default().fg(Color::DarkGray),
                     )));
                     f.render_widget(

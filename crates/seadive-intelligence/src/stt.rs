@@ -736,38 +736,55 @@ fn ort_cpu_environment_with_threads(threads: usize) -> Result<Environment, Intel
         return Ok(env.clone());
     }
     let pool_threads = threads.clamp(1, 8);
+    let enable_spin = cfg!(target_arch = "x86_64") && pool_threads >= 3;
     tracing::debug!(
         pool_threads,
-        "initializing ORT CPU global P-core environment"
+        enable_spin,
+        "initializing ORT CPU global environment"
     );
-    let mut tp = GlobalThreadPoolOptions::default()
-        .with_intra_threads(pool_threads)
-        .and_then(|o| o.with_inter_threads(1))
-        .and_then(|o| o.with_spin_control(true))
-        .map_err(|err| IntelligenceError::ProviderUnavailable {
-            detail: format!("failed configuring ONNX Runtime global thread pool: {err}"),
-        })?;
+    let build_env = |with_affinity: bool| -> Result<Environment, IntelligenceError> {
+        let mut tp = GlobalThreadPoolOptions::default()
+            .with_intra_threads(pool_threads)
+            .and_then(|o| o.with_inter_threads(1))
+            .and_then(|o| o.with_spin_control(enable_spin))
+            .map_err(|err| IntelligenceError::ProviderUnavailable {
+                detail: format!("failed configuring ONNX Runtime global thread pool: {err}"),
+            })?;
 
-    if let Some(hint) = ORT_HW_HINT.get()
-        && let Some(raw_aff) = hint.intra_op_affinities.as_deref()
-        && let Some(sliced) = slice_affinities_for_threads(raw_aff, pool_threads)
-    {
-        tp = tp.with_intra_affinity(sliced).map_err(|err| {
-            IntelligenceError::ProviderUnavailable {
-                detail: format!("failed setting ORT global P-core affinity: {err}"),
-            }
-        })?;
-    }
+        if with_affinity
+            && let Some(hint) = ORT_HW_HINT.get()
+            && let Some(raw_aff) = hint.intra_op_affinities.as_deref()
+            && let Some(sliced) = slice_affinities_for_threads(raw_aff, pool_threads)
+        {
+            tp = tp.with_intra_affinity(sliced).map_err(|err| {
+                IntelligenceError::ProviderUnavailable {
+                    detail: format!("failed setting ORT global P-core affinity: {err}"),
+                }
+            })?;
+        }
 
-    let env = ort::init()
-        .with_name("seadive-cpu-ort")
-        .with_telemetry(false)
-        .with_global_thread_pool(tp)
-        .with_execution_providers([ep::CPU::default().with_arena_allocator(true).build()])
-        .build()
-        .map_err(|err| IntelligenceError::ProviderUnavailable {
-            detail: format!("failed initializing ONNX Runtime CPU environment: {err}"),
-        })?;
+        ort::init()
+            .with_name("seadive-cpu-ort")
+            .with_telemetry(false)
+            .with_global_thread_pool(tp)
+            .with_execution_providers([ep::CPU::default().with_arena_allocator(true).build()])
+            .build()
+            .map_err(|err| IntelligenceError::ProviderUnavailable {
+                detail: format!("failed initializing ONNX Runtime CPU environment: {err}"),
+            })
+    };
+
+    // Fall back without explicit CPU affinity on AMD/ARM64/restricted-affinity systems.
+    let env = match build_env(true) {
+        Ok(env) => env,
+        Err(first_err) => {
+            tracing::warn!(
+                error = %first_err,
+                "ORT affinity init failed; retrying without explicit core affinity"
+            );
+            build_env(false)?
+        }
+    };
     *guard = Some(env.clone());
     tracing::debug!("ORT CPU environment ready");
     Ok(env)
@@ -811,9 +828,9 @@ pub(crate) fn load_cpu_session_file(
             .with_intra_op_spinning(false)
             .map_err(ort_err("disable single-thread spinning"))?;
     } else {
-        // Share the single P-core global thread pool across all ASR sub-graphs (no 5x pool duplication).
+        // Share the single global thread pool across all ASR sub-graphs (avoid spinning on ARM/low-core CPUs).
         builder = builder
-            .with_intra_op_spinning(true)
+            .with_intra_op_spinning(cfg!(target_arch = "x86_64") && threads >= 3)
             .map_err(ort_err("configure intra-op spinning"))?;
     }
 

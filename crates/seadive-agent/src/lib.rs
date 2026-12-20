@@ -12,7 +12,10 @@ pub mod system;
 
 pub use error::AgentError;
 pub use executor::{ActionExecutor, ActionOutput, DesktopExecutor};
-pub use helpers::{extract_approval_records, live_precondition_context};
+pub use helpers::{
+    extract_approval_records, live_precondition_context, resolve_chromium_profile_directory,
+    select_chromium_profile_from_local_state,
+};
 pub use loop_runner::{AgentLoopConfig, AgentLoopReport};
 pub use observer::{
     DesktopLoopObserver, LoopObserver, TurnSnapshot, default_chrome_profile_dir,

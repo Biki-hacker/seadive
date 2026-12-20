@@ -29,10 +29,10 @@ use seadive_perception::compute_frame_diff_bbox;
 use seadive_runtime::{CancelToken, RuntimeError, TaskControl};
 use seadive_safety::{ApprovalHandler, AuditEntry};
 use seadive_windows::{
-    DesktopIconInfo, OverlayCue, OverlayIntent, OverlayTarget, choose_highlight_shape,
-    cursor_position, enumerate_windows, focus_window, is_uri_scheme_registered,
-    match_installed_start_app, poll_left_click_inside_rect, resolve_browser_executable,
-    resolve_known_folder_executable,
+    DesktopIconInfo, OverlayActions, OverlayCue, OverlayIntent, OverlayTarget,
+    choose_highlight_shape, cursor_position, enumerate_windows, focus_window,
+    is_uri_scheme_registered, match_installed_start_app, poll_left_click_inside_rect,
+    resolve_browser_executable, resolve_known_folder_executable,
 };
 
 /// Configuration for iterative observe -> plan -> execute runs.
@@ -644,9 +644,11 @@ impl crate::orchestrator::Orchestrator {
                         ));
                     } else if let Some(browser) = &resolved_browser_info {
                         let args = build_browser_launch_args(
+                            &browser.executable,
                             browser.supports_cdp,
                             config,
                             Some(url.as_str()),
+                            Some(instruction),
                         );
                         fast_step = Some((
                             ActionStep {
@@ -727,9 +729,11 @@ impl crate::orchestrator::Orchestrator {
                         ));
                     } else if let Some(browser) = &resolved_browser_info {
                         let args = build_browser_launch_args(
+                            &browser.executable,
                             browser.supports_cdp,
                             config,
                             br_int.url_hint.as_deref(),
+                            Some(instruction),
                         );
                         let desc = match &br_int.url_hint {
                             Some(url) => format!("Opened {url} in {}", browser.name),
@@ -1095,13 +1099,15 @@ impl crate::orchestrator::Orchestrator {
                 recent_window.push(format!("user_paths_hint: {paths_hint}"));
             }
             if snapshot.browser.is_none()
-                && let Some(cdp_port) = config.cdp_port
-                && cdp_port > 0
-                && let Some(profile) = &config.chrome_profile_dir
+                && let Some(browser) = &resolved_browser_info
+                && browser.supports_cdp
+                && let Some(profile_dir) = crate::helpers::resolve_chromium_profile_directory(
+                    &browser.executable,
+                    Some(instruction),
+                )
             {
                 recent_window.push(format!(
-                    "optional_browser_launch_args: --remote-debugging-port={cdp_port} --user-data-dir={}",
-                    profile.display()
+                    "optional_browser_launch_args: --profile-directory={profile_dir}"
                 ));
             }
 
@@ -1735,6 +1741,8 @@ impl crate::orchestrator::Orchestrator {
                         targets: Vec::new(),
                         arrows: Vec::new(),
                         animate_typing: true,
+                        centered: false,
+                        actions: OverlayActions::Dismiss,
                     });
                     emit(AgentEvent::OverlayUpdated { active: true });
                 }
@@ -1991,6 +1999,8 @@ impl crate::orchestrator::Orchestrator {
                         targets: Vec::new(),
                         arrows: Vec::new(),
                         animate_typing: false,
+                        centered: false,
+                        actions: OverlayActions::Dismiss,
                     });
                     emit(AgentEvent::OverlayUpdated { active: true });
                     tokio::select! {
@@ -2119,6 +2129,8 @@ impl crate::orchestrator::Orchestrator {
                             targets,
                             arrows: Vec::new(),
                             animate_typing: true,
+                            centered: false,
+                            actions: OverlayActions::Dismiss,
                         });
                         emit(AgentEvent::OverlayUpdated { active: true });
                     }

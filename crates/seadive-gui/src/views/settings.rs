@@ -1,8 +1,10 @@
 use eframe::egui::{self, Align, Layout, Margin, RichText, ScrollArea, Ui, vec2};
-use seadive_core::LogLevel;
+use seadive_core::{LogLevel, ThinkingMode};
+use seadive_intelligence::supported_thinking_modes;
 use seadive_safety::ApprovalMode;
 use seadive_session::{
-    BenchmarkReport, DoctorReport, VisionStatusReport, VoiceStatusReport, approval_mode_description,
+    BenchmarkReport, DoctorReport, ReleaseCheckResult, VisionStatusReport, VoiceStatusReport,
+    approval_mode_description,
 };
 
 use crate::components::{
@@ -24,6 +26,11 @@ pub struct RuntimeConfigDraft {
 pub enum SettingsAction {
     PrefsChanged,
     SetApprovalMode(ApprovalMode),
+    SetThinkingMode(ThinkingMode),
+    SetAutoCheckUpdates(bool),
+    CheckUpdates,
+    InstallUpdate,
+    RestartApp,
     ToggleVision,
     ToggleSom(bool),
     SaveRuntimeConfig,
@@ -34,6 +41,15 @@ pub enum SettingsAction {
     OpenOnboarding,
 }
 
+pub struct UpdateUiState<'a> {
+    pub auto_check: bool,
+    pub checking: bool,
+    pub installing: bool,
+    pub available: Option<&'a ReleaseCheckResult>,
+    pub ready_version: Option<&'a str>,
+    pub status_msg: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
@@ -42,6 +58,7 @@ pub fn render(
     system_dark: bool,
     system_reduced: bool,
     approval_mode: ApprovalMode,
+    thinking_mode: ThinkingMode,
     vision_enabled: bool,
     som_enabled: bool,
     cdp_port: u16,
@@ -53,6 +70,7 @@ pub fn render(
     icon_status_msg: Option<&str>,
     benchmark_running: bool,
     benchmark_result: Option<&Result<BenchmarkReport, String>>,
+    update: UpdateUiState<'_>,
     memory_label: &str,
     mic_devices: u32,
     renderer_label: &str,
@@ -229,6 +247,33 @@ pub fn render(
                     // ── Intelligence Runtime (`config.toml`) ──────────────────
                     section_heading(ui, p, "Intelligence Runtime");
                     surface_card(ui, p, Margin::same(16), |ui| {
+                        let thinking_opts_raw = supported_thinking_modes(
+                            &doctor.config.intelligence.base_url,
+                            &doctor.config.intelligence.model,
+                        );
+                        let thinking_opts: Vec<(ThinkingMode, &'static str)> = thinking_opts_raw
+                            .iter()
+                            .map(|&m| (m, m.label()))
+                            .collect();
+                        let thinking_note = if thinking_opts.len() <= 1 {
+                            "Current provider/model uses standard non-thinking mode."
+                        } else {
+                            "Provider- and model-specific reasoning depth (persisted to config.toml)."
+                        };
+                        settings_row(ui, p, "Thinking Mode", thinking_note, |ui| {
+                            if thinking_opts.len() <= 1 {
+                                badge(ui, p, "Standard", p.text_muted);
+                            } else if let Some(next) =
+                                segmented_control(ui, p, &thinking_opts, thinking_mode)
+                                && next != thinking_mode
+                            {
+                                actions.push(SettingsAction::SetThinkingMode(next));
+                            }
+                        });
+                        ui.add_space(SPACE_3);
+                        hairline(ui, p);
+                        ui.add_space(SPACE_3);
+
                         settings_row(
                             ui,
                             p,
@@ -517,6 +562,96 @@ pub fn render(
                                     ui.label(text_secondary(err, p.error));
                                 }
                             }
+                        }
+                    });
+
+                    ui.add_space(SPACE_4);
+
+                    // ── Updates (GitHub Releases) ─────────────────────────────
+                    section_heading(ui, p, "Updates");
+                    surface_card(ui, p, Margin::same(16), |ui| {
+                        let auto_opts = [(true, "On"), (false, "Off")];
+                        settings_row(
+                            ui,
+                            p,
+                            "Check automatically on startup",
+                            "Checks GitHub Releases (Biki-hacker/seadive) when Seadive opens.",
+                            |ui| {
+                                if let Some(next) =
+                                    segmented_control(ui, p, &auto_opts, update.auto_check)
+                                    && next != update.auto_check
+                                {
+                                    actions.push(SettingsAction::SetAutoCheckUpdates(next));
+                                }
+                            },
+                        );
+                        ui.add_space(SPACE_3);
+                        hairline(ui, p);
+                        ui.add_space(SPACE_3);
+
+                        settings_row(
+                            ui,
+                            p,
+                            "Manual Check & Install",
+                            "Updates seadive-gui.exe (and seadive.exe if installed) with SHA-256 verification.",
+                            |ui| {
+                                if let Some(ready_ver) = update.ready_version {
+                                    badge(ui, p, &format!("v{ready_ver} ready"), p.success);
+                                    if button(
+                                        ui,
+                                        p,
+                                        "Restart App",
+                                        Some(Icon::Refresh),
+                                        BtnVariant::Primary,
+                                        26.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(SettingsAction::RestartApp);
+                                    }
+                                } else {
+                                    ui.add_enabled_ui(!update.checking && !update.installing, |ui| {
+                                        if button(
+                                            ui,
+                                            p,
+                                            if update.checking {
+                                                "Checking…"
+                                            } else {
+                                                "Check for Updates"
+                                            },
+                                            Some(Icon::Refresh),
+                                            BtnVariant::Secondary,
+                                            26.0,
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(SettingsAction::CheckUpdates);
+                                        }
+                                        if let Some(rel) = update.available
+                                            && rel.update_available
+                                            && button(
+                                                ui,
+                                                p,
+                                                if update.installing {
+                                                    "Updating…"
+                                                } else {
+                                                    "Update Now"
+                                                },
+                                                Some(Icon::Download),
+                                                BtnVariant::Primary,
+                                                26.0,
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(SettingsAction::InstallUpdate);
+                                        }
+                                    });
+                                }
+                            },
+                        );
+                        if let Some(msg) = update.status_msg {
+                            ui.add_space(4.0);
+                            ui.label(text_caption(msg, p.text_secondary));
                         }
                     });
 

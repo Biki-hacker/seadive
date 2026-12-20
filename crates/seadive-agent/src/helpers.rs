@@ -924,18 +924,162 @@ pub(crate) fn resolve_open_window_for_query<'a>(
         .map(|(_, w)| w)
 }
 
+fn chromium_user_data_dir(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    let local = std::path::PathBuf::from(local);
+    let stem = exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let rel = match stem.as_str() {
+        "chrome" => r"Google\Chrome\User Data",
+        "msedge" => r"Microsoft\Edge\User Data",
+        "brave" => r"BraveSoftware\Brave-Browser\User Data",
+        "chromium" => r"Chromium\User Data",
+        "vivaldi" => r"Vivaldi\User Data",
+        "arc" => r"Arc\User Data",
+        "thorium" => r"Thorium\User Data",
+        _ => return None,
+    };
+    Some(local.join(rel))
+}
+
+#[derive(Debug, Clone)]
+struct ChromiumProfileMeta {
+    dir_name: String,
+    display_name: String,
+    gaia_name: String,
+    user_name: String,
+}
+
+fn dir_sort_key(dir_name: &str) -> (u8, String) {
+    if dir_name.eq_ignore_ascii_case("Default") {
+        (0, String::new())
+    } else {
+        (1, dir_name.to_ascii_lowercase())
+    }
+}
+
+/// Selects the matching Chromium profile directory from `Local State` JSON.
+/// Uses `instruction` if it mentions a profile name/directory/email; otherwise selects
+/// the first logged-in profile (`user_name` or `gaia_name` non-empty), then `Default`, then first.
+pub fn select_chromium_profile_from_local_state(
+    local_state_json: &str,
+    instruction: Option<&str>,
+) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(local_state_json).ok()?;
+    let cache = parsed.pointer("/profile/info_cache")?.as_object()?;
+    let mut profiles: Vec<ChromiumProfileMeta> = cache
+        .iter()
+        .filter_map(|(dir, info)| {
+            if dir.trim().is_empty() || dir.eq_ignore_ascii_case("System Profile") {
+                return None;
+            }
+            let obj = info.as_object()?;
+            Some(ChromiumProfileMeta {
+                dir_name: dir.clone(),
+                display_name: obj
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                gaia_name: obj
+                    .get("gaia_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+                user_name: obj
+                    .get("user_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string(),
+            })
+        })
+        .collect();
+    if profiles.is_empty() {
+        return None;
+    }
+    profiles.sort_by_key(|a| dir_sort_key(&a.dir_name));
+
+    if let Some(hint) = instruction.map(|s| s.trim().to_ascii_lowercase())
+        && !hint.is_empty()
+    {
+        // Prefer exact directory name (`Profile 1`, `Default`) or explicit profile/email/display match.
+        if let Some(matched) = profiles.iter().find(|p| {
+            let dir_l = p.dir_name.to_ascii_lowercase();
+            let disp_l = p.display_name.to_ascii_lowercase();
+            let gaia_l = p.gaia_name.to_ascii_lowercase();
+            let user_l = p.user_name.to_ascii_lowercase();
+            let mentions_dir = dir_l != "default" && hint.contains(&dir_l);
+            let mentions_user = !user_l.is_empty() && hint.contains(&user_l);
+            let mentions_gaia = gaia_l.len() >= 3 && hint.contains(&gaia_l);
+            let mentions_disp =
+                disp_l.len() >= 3 && hint.contains("profile") && hint.contains(&disp_l);
+            let mentions_default = dir_l == "default"
+                && (hint.contains("default profile") || hint.contains("profile default"));
+            mentions_dir || mentions_user || mentions_gaia || mentions_disp || mentions_default
+        }) {
+            return Some(matched.dir_name.clone());
+        }
+    }
+
+    profiles
+        .iter()
+        .find(|p| !p.user_name.is_empty() || !p.gaia_name.is_empty())
+        .or_else(|| {
+            profiles
+                .iter()
+                .find(|p| p.dir_name.eq_ignore_ascii_case("Default"))
+        })
+        .or_else(|| profiles.first())
+        .map(|p| p.dir_name.clone())
+}
+
+/// Resolves the user's primary (or requested) logged-in Chromium profile directory name.
+#[must_use]
+pub fn resolve_chromium_profile_directory(
+    exe_path: &std::path::Path,
+    instruction: Option<&str>,
+) -> Option<String> {
+    let user_data = chromium_user_data_dir(exe_path)?;
+    if let Ok(raw) = std::fs::read_to_string(user_data.join("Local State"))
+        && let Some(chosen) = select_chromium_profile_from_local_state(&raw, instruction)
+    {
+        return Some(chosen);
+    }
+    if user_data.join("Default").join("Preferences").is_file() {
+        return Some("Default".to_string());
+    }
+    let mut dirs: Vec<String> = std::fs::read_dir(&user_data)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            (name.starts_with("Profile ") && e.path().join("Preferences").is_file()).then_some(name)
+        })
+        .collect();
+    dirs.sort_by_key(|d| dir_sort_key(d));
+    dirs.into_iter().next()
+}
+
 pub(crate) fn build_browser_launch_args(
+    exe_path: &std::path::Path,
     supports_cdp: bool,
-    config: &AgentLoopConfig,
+    _config: &AgentLoopConfig,
     url: Option<&str>,
+    instruction: Option<&str>,
 ) -> Vec<String> {
     let mut args = Vec::new();
+    // Use the user's real logged-in profile instead of a blank Seadive `--user-data-dir`
+    // (Chrome 136+ blocks remote debugging on the default `User Data` directory anyway).
     if supports_cdp
-        && let Some(port) = config.cdp_port.filter(|&p| p > 0)
-        && let Some(profile) = &config.chrome_profile_dir
+        && let Some(profile_dir) = resolve_chromium_profile_directory(exe_path, instruction)
     {
-        args.push(format!("--remote-debugging-port={port}"));
-        args.push(format!("--user-data-dir={}", profile.display()));
+        args.push(format!("--profile-directory={profile_dir}"));
     }
     if let Some(target_url) = url {
         args.push(target_url.to_string());
@@ -1556,6 +1700,42 @@ mod tests {
                 &CloseGuard::new("Close these two tabs")
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn chrome_profile_selector_prefers_requested_or_primary_logged_in_profile() {
+        let state = r#"{
+            "profile": {
+                "info_cache": {
+                    "Default": { "name": "Person 1", "user_name": "", "gaia_name": "" },
+                    "Profile 1": { "name": "Personal", "user_name": "me@gmail.com", "gaia_name": "Alex" },
+                    "Profile 2": { "name": "Work", "user_name": "work@corp.com", "gaia_name": "Alex Corp" }
+                }
+            }
+        }"#;
+        // No hint: skips logged-out Default and picks first logged-in profile (Profile 1).
+        assert_eq!(
+            select_chromium_profile_from_local_state(state, Some("open chrome")).as_deref(),
+            Some("Profile 1")
+        );
+        // Explicit user profile request matches Work -> Profile 2.
+        assert_eq!(
+            select_chromium_profile_from_local_state(state, Some("open chrome with Work profile"))
+                .as_deref(),
+            Some("Profile 2")
+        );
+        // Explicit directory name matches directly.
+        assert_eq!(
+            select_chromium_profile_from_local_state(state, Some("open Profile 2 in Chrome"))
+                .as_deref(),
+            Some("Profile 2")
+        );
+        // Email match works too.
+        assert_eq!(
+            select_chromium_profile_from_local_state(state, Some("open chrome work@corp.com"))
+                .as_deref(),
+            Some("Profile 2")
         );
     }
 }

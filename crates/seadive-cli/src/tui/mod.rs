@@ -19,11 +19,13 @@ pub use seadive_session::{
     HandsFreeRuntime, PendingApproval, SessionEvent as UiEvent, SessionState,
 };
 use seadive_session::{
-    prepare_moonshine_model, recall_history_next, recall_history_prev, record_command_history,
-    toggle_hands_free_mode, toggle_voice_capture,
+    ReleaseCheckResult, UpdateInstallReport, check_latest_release, recall_history_next,
+    recall_history_prev, record_command_history, toggle_hands_free_mode, toggle_voice_capture,
 };
 
-use modal::{handle_provider_modal_key, open_onboarding_modal, open_provider_modal};
+use modal::{
+    handle_provider_modal_key, open_onboarding_modal, open_provider_modal, open_settings_modal,
+};
 use render::draw_frame;
 #[cfg(test)]
 use render::wrap_text;
@@ -33,8 +35,16 @@ mod render;
 #[cfg(test)]
 mod tests;
 
-/// Interactive `[F9]` modal state for choosing Top-10 or custom OpenAI-compatible providers and models.
+pub enum TuiUpdateEvent {
+    Checked(Result<ReleaseCheckResult, String>),
+    Installed(Result<UpdateInstallReport, String>),
+}
+
+/// Interactive `[F9]`/`[F3]` modal state for providers, onboarding, and settings.
 pub enum ProviderModalView {
+    Settings {
+        selected: usize,
+    },
     Providers {
         selected: usize,
         status_msg: Option<String>,
@@ -99,6 +109,12 @@ pub struct TuiState {
     pub session: SessionState,
     pub provider_modal: Option<ProviderModalView>,
     steering_paused: bool,
+    pub update_tx: Option<Sender<TuiUpdateEvent>>,
+    pub update_checking: bool,
+    pub update_installing: bool,
+    pub update_available: Option<ReleaseCheckResult>,
+    pub update_ready_version: Option<String>,
+    pub update_status_msg: Option<String>,
 }
 
 impl std::ops::Deref for TuiState {
@@ -137,6 +153,12 @@ impl TuiState {
             ),
             provider_modal: None,
             steering_paused: false,
+            update_tx: None,
+            update_checking: false,
+            update_installing: false,
+            update_available: None,
+            update_ready_version: None,
+            update_status_msg: None,
         }
     }
 
@@ -245,6 +267,17 @@ pub fn run_interactive_ui(
     }
 
     let (ev_tx, ev_rx) = mpsc::channel::<UiEvent>();
+    let (upd_tx, upd_rx) = mpsc::channel::<TuiUpdateEvent>();
+    state.update_tx = Some(upd_tx.clone());
+    if state.session.active_config.preferences.auto_check_updates {
+        state.update_checking = true;
+        let ver = state.session.version.clone();
+        let tx = upd_tx;
+        rt.spawn(async move {
+            let res = check_latest_release(&ver, &seadive_runtime::CancelToken::new()).await;
+            let _ = tx.send(TuiUpdateEvent::Checked(res));
+        });
+    }
     state.session.spawn_warmup(&rt, ev_tx.clone(), hands_free);
 
     let mut last_metrics = Instant::now();
@@ -252,6 +285,49 @@ pub fn run_interactive_ui(
     let mut dirty = true;
 
     loop {
+        while let Ok(upd) = upd_rx.try_recv() {
+            dirty = true;
+            match upd {
+                TuiUpdateEvent::Checked(Ok(rel)) => {
+                    state.update_checking = false;
+                    if rel.update_available {
+                        state.update_status_msg = Some(format!(
+                            "Update v{} available (current v{}).",
+                            rel.latest_version, rel.current_version
+                        ));
+                        state.session.push_log(format!(
+                            "Update v{} available — press [F3] Settings to install.",
+                            rel.latest_version
+                        ));
+                    } else {
+                        state.update_status_msg =
+                            Some(format!("Up to date (v{}).", rel.current_version));
+                    }
+                    state.update_available = Some(rel);
+                }
+                TuiUpdateEvent::Checked(Err(err)) => {
+                    state.update_checking = false;
+                    state.update_status_msg = Some(format!("Update check failed: {err}"));
+                }
+                TuiUpdateEvent::Installed(Ok(rep)) => {
+                    state.update_installing = false;
+                    state.update_ready_version = Some(rep.version.clone());
+                    state.update_status_msg = Some(format!(
+                        "Installed v{}! Restart Seadive to use it.",
+                        rep.version
+                    ));
+                    state.session.push_log(format!(
+                        "Updated CLI to v{} — restart to finish.",
+                        rep.version
+                    ));
+                }
+                TuiUpdateEvent::Installed(Err(err)) => {
+                    state.update_installing = false;
+                    state.update_status_msg = Some(format!("Update failed: {err}"));
+                    state.session.push_log(format!("Update failed: {err}"));
+                }
+            }
+        }
         while let Ok(ev) = ev_rx.try_recv() {
             dirty = true;
             if let Some(spoken_cmd) = state.apply_event(ev) {
@@ -393,7 +469,7 @@ fn handle_key_event(
             toggle_voice_capture(rt, &mut state.session, ev_tx.clone());
         }
         KeyCode::F(3) => {
-            prepare_moonshine_model(rt, &mut state.session, ev_tx.clone());
+            open_settings_modal(state);
         }
         KeyCode::Char('r' | 'R') if modifiers.contains(KeyModifiers::CONTROL) => {
             toggle_voice_capture(rt, &mut state.session, ev_tx.clone());

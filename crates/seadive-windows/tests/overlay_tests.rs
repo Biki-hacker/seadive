@@ -1,8 +1,8 @@
 use seadive_core::{Rect, ScreenPoint, VirtualScreenBounds};
 use seadive_windows::{
-    HighlightShape, OverlayArrow, OverlayCue, OverlayHandle, OverlayIntent, OverlayTarget,
-    TypewriterReveal, choose_highlight_shape, compute_arrow_endpoints,
-    compute_compact_callout_rect,
+    HighlightShape, OverlayActions, OverlayArrow, OverlayCue, OverlayHandle, OverlayIntent,
+    OverlayTarget, TypewriterReveal, choose_highlight_shape, compute_arrow_endpoints,
+    compute_centered_callout_rect, compute_compact_callout_rect,
 };
 
 #[test]
@@ -51,6 +51,21 @@ fn compact_callout_placement_avoids_target_and_clamps_to_screen_bounds() {
     let (start, end) = compute_arrow_endpoints(placed, bottom_target);
     assert_eq!(start.y, placed.bottom);
     assert_eq!(end.y, bottom_target.top);
+
+    let centered = compute_centered_callout_rect(
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        },
+        360,
+        140,
+    );
+    assert_eq!(centered.left, 780);
+    assert_eq!(centered.top, 470);
+    assert_eq!(centered.width(), 360);
+    assert_eq!(centered.height(), 140);
 }
 
 #[test]
@@ -96,6 +111,8 @@ fn direct2d_layered_overlay_creates_renders_animates_and_cleans_up() {
         }],
         arrows: Vec::new(),
         animate_typing: true,
+        centered: false,
+        actions: OverlayActions::Dismiss,
     });
     assert!(res.is_ok(), "overlay show guide failed: {res:?}");
     std::thread::sleep(std::time::Duration::from_millis(80));
@@ -109,6 +126,8 @@ fn direct2d_layered_overlay_creates_renders_animates_and_cleans_up() {
         targets: Vec::new(),
         arrows: Vec::new(),
         animate_typing: true,
+        centered: true,
+        actions: OverlayActions::ConfirmYesNo,
     });
     assert!(q_res.is_ok(), "overlay show question failed: {q_res:?}");
     std::thread::sleep(std::time::Duration::from_millis(60));
@@ -182,6 +201,8 @@ fn direct2d_overlay_renders_circles_boxes_arrows_and_free_text() {
             },
         ],
         animate_typing: false,
+        centered: false,
+        actions: OverlayActions::Dismiss,
     });
     assert!(res.is_ok(), "freeform overlay render failed: {res:?}");
     std::thread::sleep(std::time::Duration::from_millis(60));

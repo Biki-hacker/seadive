@@ -21,13 +21,14 @@ use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use seadive_core::{CliOverrides, default_config_path, load_config};
 use seadive_intelligence::configure_ort_hardware_hint;
-use seadive_safety::ApprovalMode;
-use seadive_session::collect_provider_env_keys;
+use seadive_session::{
+    cleanup_old_update_artifacts, collect_provider_env_keys, resolve_saved_approval_mode,
+};
 use seadive_telemetry::init_logging;
 use seadive_windows::{
     WindowBackdrop, WindowChromeOptions, apply_window_chrome, enable_per_monitor_v2_dpi,
-    ort_p_core_thread_config, show_error_dialog, system_prefers_reduced_motion,
-    system_uses_dark_mode,
+    is_windows_11_or_newer, ort_p_core_thread_config, show_error_dialog,
+    system_prefers_reduced_motion, system_uses_dark_mode,
 };
 
 const ICON_PNG: &[u8] = include_bytes!("../../../assets/seadive-icon.png");
@@ -71,15 +72,23 @@ fn append_crash_log(line: &str) {
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let msg = format!("Seadive GUI panic: {info}");
-        append_crash_log(&msg);
-        show_error_dialog(
-            "Seadive encountered an error",
-            &format!(
-                "{msg}\n\nDetails were logged to:\n{}\n\nTip: try launching with SEADIVE_GUI_RENDERER=glow if this is a graphics driver issue.",
-                crash_log_path().display()
-            ),
+        let thread = std::thread::current();
+        let is_main = thread.name() == Some("main");
+        let msg = format!(
+            "Seadive GUI panic on thread `{}`: {info}",
+            thread.name().unwrap_or("unnamed")
         );
+        append_crash_log(&msg);
+        // Only show a blocking MessageBox on the main thread so worker panics never freeze the UI.
+        if is_main {
+            show_error_dialog(
+                "Seadive encountered an error",
+                &format!(
+                    "{msg}\n\nDetails were logged to:\n{}\n\nTip: try launching with SEADIVE_GUI_RENDERER=glow if this is a graphics driver issue.",
+                    crash_log_path().display()
+                ),
+            );
+        }
         default_hook(info);
     }));
 }
@@ -131,11 +140,12 @@ fn run_with_renderer(
         eframe::Renderer::Glow => "eframe/glow",
     };
 
+    let mica_enabled = launch.prefs.use_mica && is_windows_11_or_newer();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Seadive")
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([860.0, 540.0])
-        .with_transparent(launch.prefs.use_mica);
+        .with_transparent(mica_enabled);
     if let Some(icon) = launch.app_icon.clone() {
         viewport = viewport.with_icon(icon);
     }
@@ -159,7 +169,7 @@ fn run_with_renderer(
             theme::apply_palette(&cc.egui_ctx, &initial_palette);
 
             let hwnd = extract_win32_hwnd(cc);
-            let backdrop = if launch.prefs.use_mica {
+            let backdrop = if mica_enabled {
                 WindowBackdrop::Mica
             } else {
                 WindowBackdrop::None
@@ -173,10 +183,11 @@ fn run_with_renderer(
                     text_rgb: Some(initial_palette.text_rgb()),
                     backdrop,
                     round_corners: true,
-                    extend_frame: launch.prefs.use_mica,
+                    extend_frame: mica_enabled,
                 },
             );
 
+            let initial_approval_mode = resolve_saved_approval_mode(&launch.config);
             let app = app::SeadiveGuiApp::new(
                 &cc.egui_ctx,
                 launch.app_icon.as_ref(),
@@ -191,7 +202,7 @@ fn run_with_renderer(
                 launch.model_dir_override,
                 9222,
                 0,
-                ApprovalMode::Confirm,
+                initial_approval_mode,
                 renderer_label,
                 launch.force_onboarding,
             )?;
@@ -226,6 +237,7 @@ fn run() -> anyhow::Result<()> {
     }
 
     enable_per_monitor_v2_dpi();
+    cleanup_old_update_artifacts();
 
     let config_path = default_config_path();
     let env_lookup = |key: &str| std::env::var(key).ok();

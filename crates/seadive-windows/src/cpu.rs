@@ -140,8 +140,8 @@ fn detect_cpu_topology() -> CpuTopology {
 
     for &(id, group, lp, core, eff) in &entries {
         if eff == max_eff {
-            // Keep Group 0 affinity IDs for ONNX intra-op strings; CpuSet IDs already span groups.
-            if group == 0 {
+            // Keep Group 0 IDs < 64 for ORT intra-op affinity strings; CpuSet IDs already span groups.
+            if group == 0 && lp < 64 {
                 p_logical.push(lp);
                 if seen_cores.insert((group, core)) {
                     p_primary.push(lp);

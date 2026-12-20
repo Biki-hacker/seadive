@@ -13,14 +13,16 @@ use seadive_memory::{MemoryStore, TaskDetail, TaskRecord, WorkflowRecord, defaul
 use seadive_runtime::CancelToken;
 use seadive_safety::ApprovalMode;
 use seadive_session::{
-    BenchmarkReport, DoctorReport, ProviderSummary, ProviderTarget, SessionEvent, SessionState,
-    VisionStatusReport, VoiceStatusReport, build_doctor_report, build_provider_summaries,
-    build_vision_status_report, build_voice_status_report, prepare_moonshine_model,
-    record_command_history, run_native_benchmarks, toggle_hands_free_mode, toggle_voice_capture,
+    BenchmarkReport, DoctorReport, ProviderSummary, ProviderTarget, ReleaseCheckResult,
+    SessionEvent, SessionState, UpdateInstallReport, VisionStatusReport, VoiceStatusReport,
+    build_doctor_report, build_provider_summaries, build_vision_status_report,
+    build_voice_status_report, check_latest_release, install_release_update,
+    prepare_moonshine_model, record_command_history, run_native_benchmarks, spawn_restarted_app,
+    toggle_hands_free_mode, toggle_voice_capture,
 };
 use seadive_windows::{
-    WindowBackdrop, WindowChromeOptions, apply_window_chrome, system_prefers_reduced_motion,
-    system_uses_dark_mode,
+    WindowBackdrop, WindowChromeOptions, apply_window_chrome, is_windows_11_or_newer,
+    system_prefers_reduced_motion, system_uses_dark_mode,
 };
 
 use crate::components::{
@@ -90,6 +92,8 @@ impl AppTab {
 enum ExtraEvent {
     BenchmarkFinished(Box<Result<BenchmarkReport, String>>),
     IconDetectFinished(Result<PathBuf, String>),
+    UpdateChecked(Box<Result<ReleaseCheckResult, String>>),
+    UpdateInstalled(Box<Result<UpdateInstallReport, String>>),
 }
 
 pub struct SeadiveGuiApp {
@@ -165,6 +169,14 @@ pub struct SeadiveGuiApp {
     icon_downloading: bool,
     icon_status_msg: Option<String>,
     model_dir_override: Option<String>,
+
+    // GitHub Releases self-updater state
+    update_checking: bool,
+    update_installing: bool,
+    update_available: Option<ReleaseCheckResult>,
+    update_ready_version: Option<String>,
+    update_status_msg: Option<String>,
+    restart_requested: bool,
 }
 
 impl SeadiveGuiApp {
@@ -255,7 +267,7 @@ impl SeadiveGuiApp {
         } else {
             SIDEBAR_EXPANDED_W
         };
-        let mica_active = prefs.use_mica;
+        let mica_active = prefs.use_mica && is_windows_11_or_newer();
         let brand_logo = app_icon.map(|icon| {
             let color_image = egui::ColorImage::from_rgba_unmultiplied(
                 [icon.width as usize, icon.height as usize],
@@ -343,8 +355,17 @@ impl SeadiveGuiApp {
             icon_downloading: false,
             icon_status_msg: None,
             model_dir_override,
+            update_checking: false,
+            update_installing: false,
+            update_available: None,
+            update_ready_version: None,
+            update_status_msg: None,
+            restart_requested: false,
         };
         app.refresh_recent_home_tasks();
+        if app.session.active_config.preferences.auto_check_updates {
+            app.check_for_updates(true);
+        }
         Ok(app)
     }
 
@@ -533,6 +554,58 @@ impl SeadiveGuiApp {
                         }
                     }
                 }
+                ExtraEvent::UpdateChecked(res) => {
+                    self.update_checking = false;
+                    match *res {
+                        Ok(rel) if rel.update_available => {
+                            self.update_status_msg = Some(format!(
+                                "Update v{} available (current v{}).",
+                                rel.latest_version, rel.current_version
+                            ));
+                            self.toasts.push(
+                                ToastKind::Info,
+                                format!(
+                                    "Update v{} available — open Settings to install",
+                                    rel.latest_version
+                                ),
+                            );
+                            self.update_available = Some(rel);
+                        }
+                        Ok(rel) => {
+                            self.update_status_msg =
+                                Some(format!("You are up to date (v{}).", rel.current_version));
+                            self.update_available = Some(rel);
+                        }
+                        Err(err) => {
+                            self.update_status_msg = Some(format!("Update check failed: {err}"));
+                        }
+                    }
+                }
+                ExtraEvent::UpdateInstalled(res) => {
+                    self.update_installing = false;
+                    match *res {
+                        Ok(rep) => {
+                            let mut note = format!(
+                                "Installed v{}. Click Restart App to finish updating.",
+                                rep.version
+                            );
+                            if let Some(extra) = rep.cli_note {
+                                note.push_str(&format!(" {extra}"));
+                            }
+                            self.update_ready_version = Some(rep.version.clone());
+                            self.update_status_msg = Some(note);
+                            self.toasts.push(
+                                ToastKind::Success,
+                                format!("Updated to v{} — click Restart App", rep.version),
+                            );
+                        }
+                        Err(err) => {
+                            self.update_status_msg = Some(format!("Update failed: {err}"));
+                            self.toasts
+                                .push(ToastKind::Error, format!("Update failed: {err}"));
+                        }
+                    }
+                }
             }
         }
     }
@@ -680,6 +753,38 @@ impl SeadiveGuiApp {
         }
     }
 
+    fn check_for_updates(&mut self, silent: bool) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        if !silent {
+            self.update_status_msg = Some("Checking GitHub Releases…".to_string());
+        }
+        let version = self.session.version.clone();
+        let tx = self.extra_tx.clone();
+        self.rt.spawn(async move {
+            let res = check_latest_release(&version, &CancelToken::new()).await;
+            let _ = tx.send(ExtraEvent::UpdateChecked(Box::new(res)));
+        });
+    }
+
+    fn install_pending_update(&mut self) {
+        if self.update_installing {
+            return;
+        }
+        let Some(rel) = self.update_available.clone().filter(|r| r.update_available) else {
+            return;
+        };
+        self.update_installing = true;
+        self.update_status_msg = Some(format!("Downloading & verifying v{}…", rel.latest_version));
+        let tx = self.extra_tx.clone();
+        self.rt.spawn(async move {
+            let res = install_release_update(&rel, true, &CancelToken::new()).await;
+            let _ = tx.send(ExtraEvent::UpdateInstalled(Box::new(res)));
+        });
+    }
+
     fn run_benchmark(&mut self) {
         if self.benchmark_running {
             return;
@@ -750,7 +855,7 @@ impl SeadiveGuiApp {
             toggle_voice_capture(&self.rt, &mut self.session, self.ev_tx.clone());
         }
         if ctx.input(|i| i.key_pressed(Key::F3)) {
-            prepare_moonshine_model(&self.rt, &mut self.session, self.ev_tx.clone());
+            self.switch_tab(AppTab::Settings);
         }
         if ctx.input(|i| i.key_pressed(Key::F4)) {
             let on = self.session.toggle_vision();
@@ -891,7 +996,7 @@ impl SeadiveGuiApp {
                     self.persist_prefs();
                 }
                 OnboardingAction::SetApprovalMode(mode) => {
-                    self.session.approval_mode = mode;
+                    self.session.set_approval_mode(mode);
                 }
                 OnboardingAction::FetchModels => {
                     let Some(mut ob) = self.onboarding.take() else {
@@ -1430,6 +1535,22 @@ impl SeadiveGuiApp {
                 {
                     self.switch_tab(AppTab::Providers);
                 }
+
+                // In `right_to_left` layout, items added after the model pill appear to its LEFT.
+                if let Some(ready_ver) = self.update_ready_version.as_deref()
+                    && button(
+                        ui,
+                        p,
+                        "Restart App",
+                        Some(Icon::Refresh),
+                        BtnVariant::Primary,
+                        26.0,
+                    )
+                    .on_hover_text(format!("Restart Seadive to apply update v{ready_ver}"))
+                    .clicked()
+                {
+                    self.restart_requested = true;
+                }
             });
         });
     }
@@ -1628,11 +1749,33 @@ impl SeadiveGuiApp {
                     self.motion.reduced = self.prefs.motion_mode.is_reduced(self.system_reduced);
                 }
                 SettingsAction::SetApprovalMode(mode) => {
-                    self.session.approval_mode = mode;
+                    self.session.set_approval_mode(mode);
                     self.session
                         .push_log(format!("Mode switched to {}", mode.label()));
                     self.toasts
                         .push(ToastKind::Info, format!("Approval mode: {}", mode.label()));
+                }
+                SettingsAction::SetThinkingMode(mode) => {
+                    self.session.set_thinking_mode(&self.rt, mode);
+                    self.refresh_diagnostics();
+                    self.toasts
+                        .push(ToastKind::Info, format!("Thinking mode: {}", mode.label()));
+                }
+                SettingsAction::SetAutoCheckUpdates(enabled) => {
+                    self.session.set_auto_check_updates(enabled);
+                    self.toasts.push(
+                        ToastKind::Info,
+                        if enabled {
+                            "Auto update checks enabled"
+                        } else {
+                            "Auto update checks disabled"
+                        },
+                    );
+                }
+                SettingsAction::CheckUpdates => self.check_for_updates(false),
+                SettingsAction::InstallUpdate => self.install_pending_update(),
+                SettingsAction::RestartApp => {
+                    self.restart_requested = true;
                 }
                 SettingsAction::ToggleVision => {
                     let on = self.session.toggle_vision();
@@ -1984,6 +2127,7 @@ impl eframe::App for SeadiveGuiApp {
                             self.system_dark,
                             self.system_reduced,
                             self.session.approval_mode,
+                            self.session.active_config.intelligence.thinking_mode,
                             self.session.vision_enabled,
                             self.session.som_enabled,
                             self.session.cdp_port,
@@ -1995,6 +2139,18 @@ impl eframe::App for SeadiveGuiApp {
                             self.icon_status_msg.as_deref(),
                             self.benchmark_running,
                             self.benchmark_result.as_ref(),
+                            settings::UpdateUiState {
+                                auto_check: self
+                                    .session
+                                    .active_config
+                                    .preferences
+                                    .auto_check_updates,
+                                checking: self.update_checking,
+                                installing: self.update_installing,
+                                available: self.update_available.as_ref(),
+                                ready_version: self.update_ready_version.as_deref(),
+                                status_msg: self.update_status_msg.as_deref(),
+                            },
                             &self.session.memory_label,
                             self.session.mic_devices,
                             self.renderer_label,
@@ -2069,6 +2225,17 @@ impl eframe::App for SeadiveGuiApp {
         }
 
         let toast_busy = self.toasts.render(&ctx, &p, reduced);
+
+        if self.restart_requested {
+            self.restart_requested = false;
+            match spawn_restarted_app(&[]) {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(err) => {
+                    self.toasts
+                        .push(ToastKind::Error, format!("Restart failed: {err}"));
+                }
+            }
+        }
 
         // Zero-idle repaint scheduling: wake at ~60 FPS solely while animations or active states run.
         if motion_busy || toast_busy {
