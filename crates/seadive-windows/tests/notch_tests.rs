@@ -1,6 +1,8 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+static NOTCH_WINDOW_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 use seadive_core::{Rect, VirtualScreenBounds};
 use seadive_windows::{
@@ -178,6 +180,9 @@ fn notch_hit_testing_and_resize_math_anchor_opposite_edge_and_clamp() {
 
 #[test]
 fn notch_window_spawns_updates_animates_hides_and_drops_cleanly() {
+    let _guard = NOTCH_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let audio = Arc::new(AtomicU32::new(0.25f32.to_bits()));
     let handle = match NotchHandle::spawn(Arc::clone(&audio), |_action| {}) {
         Ok(h) => h,
@@ -216,6 +221,9 @@ fn notch_window_spawns_updates_animates_hides_and_drops_cleanly() {
 
 #[test]
 fn notch_button_clicks_emit_mute_pause_stop_and_open_type() {
+    let _guard = NOTCH_WINDOW_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use seadive_windows::NotchAction;
     use std::sync::mpsc;
     use windows::Win32::Foundation::{LPARAM, POINT, RECT, WPARAM};
@@ -256,17 +264,30 @@ fn notch_button_clicks_emit_mute_pause_stop_and_open_type() {
     }
     let layout = compute_notch_layout(420, 72, false);
 
-    let click_btn = |target: NotchButton| {
+    let mut click_btn = |target: NotchButton| {
         let Some((_, r)) = layout.buttons.iter().find(|(b, _)| *b == target) else {
             panic!("missing button {target:?} in layout");
         };
         let cx = r.left + r.width() / 2;
         let cy = r.top + r.height() / 2;
-        let screen_pt = POINT {
-            x: wr.left + cx,
-            y: wr.top + cy,
+        // Wait briefly for slide/layered-alpha settling on loaded CI runners before hit-testing.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut hit_hwnd = unsafe {
+            WindowFromPoint(POINT {
+                x: wr.left + cx,
+                y: wr.top + cy,
+            })
         };
-        let hit_hwnd = unsafe { WindowFromPoint(screen_pt) };
+        while hit_hwnd != hwnd && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+            hit_hwnd = unsafe {
+                WindowFromPoint(POINT {
+                    x: wr.left + cx,
+                    y: wr.top + cy,
+                })
+            };
+        }
         assert_eq!(hit_hwnd, hwnd, "{target:?} button should hit notch window");
         let lparam = LPARAM(((cy as u32 & 0xFFFF) << 16 | (cx as u32 & 0xFFFF)) as isize);
         unsafe {
