@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use seadive_core::{DesktopError, UiQuery, UiTargetRef, WindowId};
-use seadive_windows::{HighResTimer, UiaClient, active_window, inspect_window};
+use seadive_windows::{HighResTimer, UiaClient, active_window_id, validate_window};
 
 /// Declarative post-action verification condition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,14 +61,14 @@ pub fn verify_condition(
     match condition {
         VerificationCondition::WindowActive(id) => {
             verify_until(format!("window {id} active"), timeout, poll, || {
-                Ok(active_window().map(|w| w.id == *id).unwrap_or(false))
+                Ok(active_window_id() == Some(*id))
             })
         }
         VerificationCondition::WindowClosed(id) => verify_until(
             format!("window {id} closed"),
             timeout,
             poll,
-            || match inspect_window(*id) {
+            || match validate_window(*id) {
                 Err(DesktopError::WindowNotFound { .. }) => Ok(true),
                 Ok(_) => Ok(false),
                 Err(other) => Err(other),

@@ -16,6 +16,9 @@ pub const GITHUB_REPO: &str = "Biki-hacker/seadive";
 pub const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Biki-hacker/seadive/releases/latest";
 
+/// Inno Setup `AppId` (matches `scripts/installer/seadive.iss`).
+pub const INSTALLER_APP_ID: &str = "{6D2B4C18-7F9A-4E33-9C4D-9B7A2C8E4F11}";
+
 const USER_AGENT: &str = concat!("seadive/", env!("CARGO_PKG_VERSION"));
 const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
 
@@ -44,6 +47,7 @@ pub struct UpdateInstallReport {
     pub primary_path: PathBuf,
     pub cli_updated: bool,
     pub cli_note: Option<String>,
+    pub registry_note: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -406,11 +410,32 @@ pub async fn install_release_update(
         }
     }
 
+    let mut registry_note = None;
+    if is_gui
+        && let Some(install_dir) = current_exe.parent()
+        && let Some((major, minor, _patch)) = parse_semver(&release.latest_version)
+        && let (Ok(major_u32), Ok(minor_u32)) = (u32::try_from(major), u32::try_from(minor))
+    {
+        let clean_version = release.latest_version.trim().trim_start_matches(['v', 'V']);
+        if let Err(err) = seadive_windows::sync_installed_app_version(
+            INSTALLER_APP_ID,
+            "Seadive",
+            install_dir,
+            clean_version,
+            major_u32,
+            minor_u32,
+        ) {
+            tracing::warn!(%err, "failed updating Windows Uninstall version metadata");
+            registry_note = Some(format!("Control Panel version could not be updated: {err}"));
+        }
+    }
+
     Ok(UpdateInstallReport {
         version: release.latest_version.clone(),
         primary_path: current_exe,
         cli_updated,
         cli_note,
+        registry_note,
     })
 }
 

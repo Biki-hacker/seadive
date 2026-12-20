@@ -109,3 +109,31 @@ async fn task_control_cancel_aborts_paused_waiter() {
         .expect_err("cancel must unblock paused waiter");
     assert!(matches!(err, RuntimeError::Cancelled));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_control_notify_does_not_lose_wakeups_under_race() {
+    for _ in 0..200 {
+        let ctrl = TaskControl::default();
+        ctrl.pause();
+        let waiter = ctrl.clone();
+        let w = tokio::spawn(async move { waiter.wait_if_paused_or_steered().await });
+        tokio::task::yield_now().await;
+        ctrl.resume();
+        let res = tokio::time::timeout(Duration::from_millis(500), w)
+            .await
+            .expect("resume wakeup must not be lost")
+            .expect("join ok")
+            .expect("not cancelled");
+        assert!(!res);
+
+        let interrupt_ctrl = TaskControl::default();
+        let waiter = interrupt_ctrl.clone();
+        let w = tokio::spawn(async move { waiter.wait_for_interrupt().await });
+        tokio::task::yield_now().await;
+        interrupt_ctrl.pause();
+        tokio::time::timeout(Duration::from_millis(500), w)
+            .await
+            .expect("interrupt wakeup must not be lost")
+            .expect("join ok");
+    }
+}

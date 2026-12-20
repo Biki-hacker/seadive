@@ -571,7 +571,8 @@ impl crate::orchestrator::Orchestrator {
                         || prompt_needs_desktop_capture(&active_instruction)));
             next_turn_needs_vision = false;
             let effective_prefer_dom = prefer_dom_over_vision;
-            let suppress_uia_vision = suppress_next_vision;
+            let suppress_uia_vision = suppress_next_vision
+                && !(visual_verification_required && !visual_verification_confirmed);
             suppress_next_vision = false;
             let turn_obs_plan = if turn == 1 {
                 let mut p = analysis.observation_plan.clone();
@@ -1347,8 +1348,9 @@ impl crate::orchestrator::Orchestrator {
             if snapshot.screenshot.is_some() {
                 overlay_verification_pending = false;
             }
-            let verification_screenshot_available =
-                force_vision_this_turn && snapshot.screenshot.is_some();
+            let verification_screenshot_available = (force_vision_this_turn
+                || visual_verification_required)
+                && snapshot.screenshot.is_some();
             let context_sig =
                 observation_signature(&snapshot.observation, snapshot.browser.as_ref());
 
@@ -1613,7 +1615,9 @@ impl crate::orchestrator::Orchestrator {
                 ctx = ctx.with_browser(to_compact_browser(br));
             }
             let cached_icon_labels = match (
-                raw_snapshot_for_diff.is_some() && config.som_enabled,
+                raw_snapshot_for_diff.is_some()
+                    && config.som_enabled
+                    && reused_cached_som.is_none(),
                 active_proc_name.as_deref(),
             ) {
                 (true, Some(proc_name)) => {
@@ -1646,7 +1650,7 @@ impl crate::orchestrator::Orchestrator {
                         let origin = *raw_orig;
                         let data_dir = config.data_dir.clone();
                         let mut sess_slot = icon_session.take();
-                        let labels_for_som = cached_icon_labels.clone();
+                        let labels_for_som = cached_icon_labels;
                         // Run frame downscaling concurrently with OCR/ONNX SoM grounding.
                         let enriched = tokio::task::spawn_blocking(move || {
                             let scale_res = std::thread::scope(|scope| {
@@ -3040,7 +3044,10 @@ impl crate::orchestrator::Orchestrator {
                         &mut overlay_guard.clear_on_drop,
                         &emit,
                     );
-                    if plan_has_overlay_annotation(executed_slice) {
+                    if overlay.is_some()
+                        && observer.vision_enabled()
+                        && plan_has_overlay_annotation(executed_slice)
+                    {
                         tokio::select! {
                             biased;
                             () = cancel.cancelled() => {}
@@ -3175,16 +3182,20 @@ impl crate::orchestrator::Orchestrator {
                                     _ => false,
                                 }
                         });
-                        let has_type_and_click = executed_slice.iter().any(|s| {
+                        let last_type_idx = executed_slice.iter().rposition(|s| {
                             matches!(
                                 s.action,
                                 ActionKind::TypeText { .. } | ActionKind::BrowserType { .. }
                             )
-                        }) && executed_slice.iter().any(|s| {
-                            matches!(
-                                s.action,
-                                ActionKind::Click { .. } | ActionKind::BrowserClick { .. }
-                            )
+                        });
+                        let has_type_and_click = last_type_idx.is_some_and(|type_idx| {
+                            executed_slice.iter().enumerate().any(|(idx, s)| {
+                                idx > type_idx
+                                    && matches!(
+                                        s.action,
+                                        ActionKind::Click { .. } | ActionKind::BrowserClick { .. }
+                                    )
+                            })
                         });
                         let needs_submit_verify = !turn_plan.blocked
                             && submit_confirmation_requests < 1
@@ -3209,7 +3220,8 @@ impl crate::orchestrator::Orchestrator {
                             turn_notes.push(format!(
                                 "turn {turn} needs confirmation: verify the updated screen/DOM confirms the action succeeded before returning done:true — do NOT repeat already-executed typing/sending/clicking"
                             ));
-                            next_turn_needs_vision = observer.vision_enabled();
+                            next_turn_needs_vision = observer.vision_enabled()
+                                && (!had_browser_step || snapshot.browser.is_none());
                             if max_turns > 0
                                 && turn >= turn_budget
                                 && turn_budget < max_turns + max_turn_budget_extensions
@@ -3268,7 +3280,10 @@ impl crate::orchestrator::Orchestrator {
                             &mut overlay_guard.clear_on_drop,
                             &emit,
                         );
-                        if plan_has_overlay_annotation(&verified_steps) {
+                        if overlay.is_some()
+                            && observer.vision_enabled()
+                            && plan_has_overlay_annotation(&verified_steps)
+                        {
                             tokio::select! {
                                 biased;
                                 () = cancel.cancelled() => {}

@@ -1230,6 +1230,27 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
 
+fn fetch_taskbar_items(uia: Option<UiaClient>) -> Vec<(String, Rect)> {
+    let mut items = Vec::new();
+    if let Some(tb_id) = find_taskbar_window()
+        && let Ok(client) = uia.map_or_else(UiaClient::connect, Ok)
+        && let Ok(nodes) = client.shallow_tree(tb_id, 8, 64)
+    {
+        for n in &nodes {
+            let ct = n.element.control_type_name.to_ascii_lowercase();
+            let raw_name = n.element.name.trim();
+            if raw_name.is_empty() || !is_valid_rect(n.element.bounding_rect) || ct != "button" {
+                continue;
+            }
+            let short_name = raw_name.lines().next().unwrap_or(raw_name).trim();
+            if !short_name.is_empty() {
+                items.push((short_name.to_string(), n.element.bounding_rect));
+            }
+        }
+    }
+    items
+}
+
 pub(crate) async fn build_desktop_icons_hint(
     obs: &DesktopObservation,
     instruction: &str,
@@ -1239,16 +1260,25 @@ pub(crate) async fn build_desktop_icons_hint(
     uia: Option<UiaClient>,
 ) -> (Vec<String>, Vec<(String, Rect)>) {
     let lower = instruction.to_ascii_lowercase();
-    let asks_taskbar = lower.contains("taskbar")
-        || lower.contains("start")
-        || lower.contains("explorer")
-        || lower.contains("tray");
+    let has_word = |needle: &str| {
+        lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == needle)
+    };
+    let asks_taskbar = has_word("taskbar")
+        || lower.contains("start menu")
+        || lower.contains("start button")
+        || lower.contains("click start")
+        || has_word("explorer")
+        || has_word("tray");
     let asks_desktop_or_icon = force_for_annotation
         || asks_taskbar
-        || lower.contains("desktop")
-        || lower.contains("icon")
-        || lower.contains("shortcut")
-        || (lower.contains("circle") && (lower.contains("screen") || lower.contains("where")))
+        || has_word("desktop")
+        || has_word("icon")
+        || has_word("icons")
+        || has_word("shortcut")
+        || has_word("shortcuts")
+        || (has_word("circle") && (has_word("screen") || has_word("where")))
         || lower.contains("point out");
     let target_is_desktop = obs
         .target_window
@@ -1258,14 +1288,36 @@ pub(crate) async fn build_desktop_icons_hint(
         return (Vec::new(), Vec::new());
     }
 
+    let need_icons = cached_icons.is_none();
+    let need_taskbar = asks_desktop_or_icon && cached_taskbar.is_none();
+    match (need_icons, need_taskbar) {
+        (true, true) => {
+            let (icons_res, taskbar_res) = tokio::join!(
+                tokio::task::spawn_blocking(enumerate_desktop_icons),
+                tokio::task::spawn_blocking(move || fetch_taskbar_items(uia)),
+            );
+            *cached_icons = Some(icons_res.unwrap_or_default());
+            *cached_taskbar = Some(taskbar_res.unwrap_or_default());
+        }
+        (true, false) => {
+            *cached_icons = Some(
+                tokio::task::spawn_blocking(enumerate_desktop_icons)
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        (false, true) => {
+            *cached_taskbar = Some(
+                tokio::task::spawn_blocking(move || fetch_taskbar_items(uia))
+                    .await
+                    .unwrap_or_default(),
+            );
+        }
+        (false, false) => {}
+    }
+
     let mut out = Vec::with_capacity(2);
     let mut raw_icons: Vec<(String, Rect)> = Vec::new();
-    if cached_icons.is_none() {
-        let fetched = tokio::task::spawn_blocking(enumerate_desktop_icons)
-            .await
-            .unwrap_or_default();
-        *cached_icons = Some(fetched);
-    }
     let icons = cached_icons.as_deref().unwrap_or(&[]);
     if !icons.is_empty() {
         let covering_win = obs.target_window.as_ref().filter(|w| {
@@ -1301,34 +1353,6 @@ pub(crate) async fn build_desktop_icons_hint(
     }
 
     if asks_desktop_or_icon {
-        if cached_taskbar.is_none() {
-            let fetched = tokio::task::spawn_blocking(move || {
-                let mut items = Vec::new();
-                if let Some(tb_id) = find_taskbar_window()
-                    && let Ok(client) = uia.map_or_else(UiaClient::connect, Ok)
-                    && let Ok(nodes) = client.shallow_tree(tb_id, 8, 64)
-                {
-                    for n in &nodes {
-                        let ct = n.element.control_type_name.to_ascii_lowercase();
-                        let raw_name = n.element.name.trim();
-                        if raw_name.is_empty()
-                            || !is_valid_rect(n.element.bounding_rect)
-                            || ct != "button"
-                        {
-                            continue;
-                        }
-                        let short_name = raw_name.lines().next().unwrap_or(raw_name).trim();
-                        if !short_name.is_empty() {
-                            items.push((short_name.to_string(), n.element.bounding_rect));
-                        }
-                    }
-                }
-                items
-            })
-            .await
-            .unwrap_or_default();
-            *cached_taskbar = Some(fetched);
-        }
         let tb_items = cached_taskbar.as_deref().unwrap_or(&[]);
         if !tb_items.is_empty() {
             let mut tb_parts = Vec::with_capacity(tb_items.len().min(16));

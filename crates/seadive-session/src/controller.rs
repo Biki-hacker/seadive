@@ -36,8 +36,8 @@ use crate::key_store::{
 use crate::providers::{
     EnvCredResolver, ProviderTarget, active_provider_display_name,
     add_custom_provider_in_config_at, fetch_models_for_target_at,
-    remove_custom_provider_in_config_at, resolve_key_for_provider, resolve_keys_for_provider_at,
-    store_credential_at, switch_provider_in_config,
+    remove_custom_provider_in_config_at, resolve_keys_for_provider_at, store_credential_at,
+    switch_provider_in_config,
 };
 use crate::voice::{HandsFreeRuntime, PushToTalkStream, drop_hands_free_async};
 
@@ -259,13 +259,38 @@ impl SessionState {
         if let Some(k) = env_api_key.filter(|s| !s.trim().is_empty()) {
             env_keys.insert("OPENAI_API_KEY".to_string(), k.to_string());
         }
-        let credential_present = resolve_key_for_provider(
+        Self::new_with_runtime_env(
+            config,
+            None,
+            env_keys,
+            cdp_port,
+            max_turns,
+            vision,
+            approval_mode,
+        )
+    }
+
+    /// Initializes shared session state with the resolved `config_path` and `env_keys` so
+    /// DPAPI key resolution and [`OpenAiProvider`] construction happen exactly once.
+    #[must_use]
+    pub fn new_with_runtime_env(
+        config: &AppConfig,
+        config_path: Option<PathBuf>,
+        env_keys: HashMap<String, String>,
+        cdp_port: u16,
+        max_turns: usize,
+        vision: bool,
+        approval_mode: ApprovalMode,
+    ) -> Self {
+        let keys_path = resolve_keys_path(config_path.as_deref());
+        let credential_present = !resolve_keys_for_provider_at(
+            keys_path.as_deref(),
             &env_keys,
             &config.intelligence.base_url,
             config.intelligence.preset.as_deref(),
             &config.intelligence.credential_target,
         )
-        .is_some();
+        .is_empty();
         let auth_optional = config.intelligence.auth_optional
             || is_loopback_provider_url(&config.intelligence.base_url);
         let mic_devices = microphone_device_count();
@@ -275,7 +300,11 @@ impl SessionState {
         let vad_model_path = resolve_silero_vad_model_path(config.paths.data_dir.as_deref());
         let shared_provider = OpenAiProvider::new(
             config.intelligence.clone(),
-            Arc::new(EnvCredResolver::new(&config.intelligence, env_keys.clone())),
+            Arc::new(EnvCredResolver::new_with_config_path(
+                &config.intelligence,
+                env_keys.clone(),
+                config_path.as_deref(),
+            )),
         )
         .ok()
         .map(|p| {
@@ -292,7 +321,7 @@ impl SessionState {
             credential_present,
             auth_optional,
             active_config: config.clone(),
-            config_path: None,
+            config_path,
             env_keys,
             provider_fetch_seq: 0,
             provider_fetch_cancel: None,
@@ -1214,7 +1243,6 @@ impl SessionState {
                 } else {
                     self.transcribing = false;
                 }
-                self.refresh_system_metrics();
                 let timing = match load_ms {
                     Some(l) => format!(
                         "loaded {l}ms + {inference_ms}ms CPU for {audio_duration_ms}ms audio"
@@ -1255,7 +1283,6 @@ impl SessionState {
                 } else {
                     self.transcribing = false;
                 }
-                self.refresh_system_metrics();
                 let timing = match load_ms {
                     Some(l) => format!(" (loaded {l}ms + {inference_ms}ms CPU)"),
                     None => format!(" ({inference_ms}ms CPU)"),

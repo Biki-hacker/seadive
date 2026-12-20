@@ -34,3 +34,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 seadive-capture.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

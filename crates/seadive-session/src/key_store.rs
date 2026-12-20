@@ -88,7 +88,7 @@ pub fn resolve_keys_path(config_path: Option<&Path>) -> Option<PathBuf> {
     Some(dir.join(KEY_STORE_FILENAME))
 }
 
-fn bucket_key(credential_target: &str) -> String {
+pub(crate) fn bucket_key(credential_target: &str) -> String {
     credential_target.trim().to_ascii_lowercase()
 }
 
@@ -135,6 +135,32 @@ fn save_store(path: &Path, store: &KeyStoreFile) -> Result<(), KeyStoreError> {
         return Err(KeyStoreError::Io(format!("atomic replace failed: {err}")));
     }
     Ok(())
+}
+
+/// Lists saved keys (redacted metadata, in execution priority order) for all providers in one decrypt.
+pub fn list_all_provider_keys(
+    keys_path: &Path,
+) -> Result<BTreeMap<String, Vec<ProviderKeyMeta>>, KeyStoreError> {
+    let _guard = KEY_STORE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let store = load_store(keys_path)?;
+    Ok(store
+        .providers
+        .into_iter()
+        .map(|(bucket, entries)| {
+            let metas = entries
+                .into_iter()
+                .map(|entry| ProviderKeyMeta {
+                    id: entry.id,
+                    name: entry.name,
+                    enabled: entry.enabled,
+                    masked: mask_api_key(&entry.key),
+                })
+                .collect();
+            (bucket, metas)
+        })
+        .collect())
 }
 
 /// Lists saved keys (redacted metadata, in execution priority order) for `credential_target`.

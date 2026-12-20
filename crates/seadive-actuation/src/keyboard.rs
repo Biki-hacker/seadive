@@ -320,12 +320,23 @@ fn send_vk_batch(vks: &[VIRTUAL_KEY], keyup: bool, reversed: bool) -> Result<(),
 }
 
 fn send_vk_events(vks: &[VIRTUAL_KEY], emit_down: bool, emit_up: bool) -> Result<(), DesktopError> {
+    // Single non-chord taps need no modifier dwell and can be injected atomically in one `SendInput`.
+    if emit_down && emit_up && vks.len() == 1 {
+        let vk = vks[0];
+        return dispatch_keyboard(&[
+            vk_input(vk, KEYBD_EVENT_FLAGS(0)),
+            vk_input(vk, KEYEVENTF_KEYUP),
+        ]);
+    }
     if emit_down {
         send_vk_batch(vks, false, false)?;
     }
     if emit_up {
         if emit_down && !vks.is_empty() {
-            HighResTimer::new().sleep(KEY_COMBO_DWELL);
+            thread_local! {
+                static COMBO_TIMER: HighResTimer = HighResTimer::new();
+            }
+            COMBO_TIMER.with(|t| t.sleep(KEY_COMBO_DWELL));
         }
         send_vk_batch(vks, true, true)?;
     }

@@ -228,6 +228,7 @@ pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, Intellige
             .user_agent(USER_AGENT)
             .pool_max_idle_per_host(8)
             .pool_idle_timeout(Duration::from_secs(90))
+            .connect_timeout(Duration::from_secs(5))
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(30))
             .http2_adaptive_window(true)

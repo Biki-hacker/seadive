@@ -836,6 +836,9 @@ impl OpenAiProvider {
         user_payload: &P,
         cancel: &CancelToken,
     ) -> Result<String, IntelligenceError> {
+        if cancel.is_cancelled() {
+            return Err(IntelligenceError::Cancelled);
+        }
         let user_text =
             serde_json::to_string(user_payload).map_err(|e| IntelligenceError::ContextError {
                 reason: format!("failed to serialize context payload: {e}"),
@@ -912,6 +915,15 @@ impl OpenAiProvider {
         let mut refreshed_keys_from_store = false;
         let mut compat_downgrades = 0u8;
         let mut force_non_stream_once = false;
+        let allow_anthropic_cache = self.is_anthropic
+            || (thinking_provider_family(&self.config.base_url)
+                == ThinkingProviderFamily::OpenRouter
+                && self
+                    .config
+                    .model
+                    .as_bytes()
+                    .windows(6)
+                    .any(|w| w.eq_ignore_ascii_case(b"claude")));
 
         for attempt in 0..=self.config.max_retries {
             'compat_retry: loop {
@@ -929,23 +941,30 @@ impl OpenAiProvider {
                 };
                 let stream = !force_non_stream_once && self.supports_stream.load(Ordering::Relaxed);
 
-                let use_strict_turn_prompt =
-                    matches!(schema_kind, Some(StructuredSchemaKind::TurnPlan))
-                        && active_schema_mode == SCHEMA_MODE_STRICT;
                 let sys_text = match &messages[0].content {
-                    WireMessageContent::Text(t) if use_strict_turn_prompt => {
-                        let strict_sys = plan_turn_system_prompt_strict();
-                        if *t == plan_turn_system_prompt() {
-                            strict_sys
-                        } else {
-                            *t
+                    WireMessageContent::Text(t) if active_schema_mode == SCHEMA_MODE_STRICT => {
+                        match schema_kind {
+                            Some(StructuredSchemaKind::TurnPlan)
+                                if *t == plan_turn_system_prompt() =>
+                            {
+                                plan_turn_system_prompt_strict()
+                            }
+                            Some(StructuredSchemaKind::AgentPlan) if *t == plan_system_prompt() => {
+                                plan_system_prompt_strict()
+                            }
+                            Some(StructuredSchemaKind::RecoveryPlan)
+                                if *t == recover_system_prompt() =>
+                            {
+                                recover_system_prompt_strict()
+                            }
+                            _ => *t,
                         }
                     }
                     WireMessageContent::Text(t) => *t,
                     WireMessageContent::Parts(_) => "",
                 };
                 let send_anthropic_cache =
-                    self.is_anthropic && self.supports_cache_control.load(Ordering::Relaxed);
+                    allow_anthropic_cache && self.supports_cache_control.load(Ordering::Relaxed);
                 let sys_content = if send_anthropic_cache {
                     WireMessageContent::Parts(vec![WireContentPart::Text {
                         text: sys_text,
@@ -1232,7 +1251,9 @@ impl OpenAiProvider {
                             continue 'compat_retry;
                         }
                         if send_anthropic_cache
-                            && (lower.contains("cache_control") || lower.contains("content"))
+                            && (lower.contains("cache_control")
+                                || lower.contains("expected a string")
+                                || lower.contains("must be a string"))
                         {
                             tracing::debug!(
                                 "endpoint rejected Anthropic cache_control block; falling back to plain system text"
@@ -1508,7 +1529,7 @@ fn is_truncated_json_payload(raw: &str) -> bool {
             .strip_suffix("```")
             .map_or(after_lang.trim(), str::trim);
     }
-    serde_json::from_str::<serde_json::Value>(candidate)
+    serde_json::from_str::<serde::de::IgnoredAny>(candidate)
         .err()
         .is_some_and(|e| e.is_eof())
 }
@@ -1536,6 +1557,15 @@ fn plan_system_prompt() -> &'static str {
     PROMPT.get_or_init(|| {
         format!(
             "You are Seadive's Windows desktop planner. Output ONLY valid JSON matching {{\"summary\": string, \"steps\": [ActionStep, ...]}} with 1..=32 steps and NO extra fields.\n{ACTION_SCHEMA_SPEC}"
+        )
+    })
+}
+
+fn plan_system_prompt_strict() -> &'static str {
+    static PROMPT: OnceLock<String> = OnceLock::new();
+    PROMPT.get_or_init(|| {
+        format!(
+            "You are Seadive's Windows desktop planner. Output ONLY valid JSON matching {{\"summary\": string, \"steps\": [ActionStep, ...]}} with 1..=32 steps and NO extra fields.\n{ACTION_SEMANTIC_HINTS}"
         )
     })
 }
@@ -1576,6 +1606,15 @@ fn recover_system_prompt() -> &'static str {
     PROMPT.get_or_init(|| {
         format!(
             "Propose safe recovery for the failed desktop step. Output ONLY valid JSON matching {{\"should_retry\": bool, \"reason\": string, \"replacement_steps\": [ActionStep, ...]}} with NO extra fields.\n{ACTION_SCHEMA_SPEC}"
+        )
+    })
+}
+
+fn recover_system_prompt_strict() -> &'static str {
+    static PROMPT: OnceLock<String> = OnceLock::new();
+    PROMPT.get_or_init(|| {
+        format!(
+            "Propose safe recovery for the failed desktop step. Output ONLY valid JSON matching {{\"should_retry\": bool, \"reason\": string, \"replacement_steps\": [ActionStep, ...]}} with NO extra fields.\n{ACTION_SEMANTIC_HINTS}"
         )
     })
 }

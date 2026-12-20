@@ -250,12 +250,12 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
     // SAFETY: `lparam` points to stack-owned `EnumState` alive for the synchronous `EnumWindows` call.
     let state = unsafe { &mut *(lparam.0 as *mut EnumState) };
 
-    // SAFETY: `IsWindowVisible` and `GetWindowLongW` probe window flags of `hwnd`.
-    if !unsafe { IsWindowVisible(hwnd).as_bool() } || is_window_cloaked(hwnd) {
+    // SAFETY: `IsWindowVisible` and `GetWindowLongW` probe window flags before the DWM cloaked query.
+    if !unsafe { IsWindowVisible(hwnd).as_bool() } {
         return BOOL(1);
     }
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+    if (ex_style & WS_EX_TRANSPARENT.0) != 0 || is_window_cloaked(hwnd) {
         return BOOL(1);
     }
 
@@ -286,6 +286,23 @@ pub fn enumerate_windows() -> Result<Vec<WindowInfo>, DesktopError> {
     )?;
 
     Ok(state.windows)
+}
+
+/// Returns the active foreground [`WindowId`] without querying process paths, titles, or DWM.
+#[must_use]
+pub fn active_window_id() -> Option<WindowId> {
+    // SAFETY: `GetForegroundWindow` returns the active foreground HWND or null.
+    let foreground = unsafe { GetForegroundWindow() };
+    (!foreground.is_invalid()).then_some(WindowId(foreground.0 as isize))
+}
+
+/// Validates `id` and returns `(is_visible, is_minimized, rect)` without opening the target process.
+pub fn window_bounds_state(id: WindowId) -> Result<(bool, bool, Rect), DesktopError> {
+    let hwnd = validate_window(id)?;
+    // SAFETY: `hwnd` was validated by `validate_window`.
+    let (is_visible, is_minimized) =
+        unsafe { (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool()) };
+    Ok((is_visible, is_minimized, window_rect(hwnd)))
 }
 
 /// Returns metadata for the currently active foreground window.

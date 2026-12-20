@@ -815,6 +815,7 @@ pub fn toggle_voice_capture(
             let dropped_cb = Arc::clone(&dropped);
             let abort = Arc::new(AtomicBool::new(false));
             let abort_worker = Arc::clone(&abort);
+            let abort_cb = Arc::clone(&abort);
             let worker = std::thread::Builder::new()
                 .name("seadive-ptt-stream".to_string())
                 .spawn(move || -> anyhow::Result<LocalTranscriptionStats> {
@@ -834,6 +835,7 @@ pub fn toggle_voice_capture(
                 Ok(handle) => match MicRecorder::start_with_handler(move |chunk: &[f32]| {
                     if !chunk.is_empty() && chunk_tx.try_send(chunk.to_vec()).is_err() {
                         dropped_cb.store(true, Ordering::Relaxed);
+                        abort_cb.store(true, Ordering::Release);
                     }
                 }) {
                     Ok(rec) => Ok((

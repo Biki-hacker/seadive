@@ -8,7 +8,7 @@ use seadive_core::{
     DesktopError, ScreenPoint, WindowPoint, normalize_virtual_desktop_point,
     resolve_window_relative_point,
 };
-use seadive_windows::{HighResTimer, cursor_position, inspect_window, virtual_screen_bounds};
+use seadive_windows::{HighResTimer, cursor_position, virtual_screen_bounds, window_bounds_state};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
@@ -203,13 +203,13 @@ pub fn drag_path(points: &[ScreenPoint], button: MouseButton) -> Result<(), Desk
 
 /// Validates target window identity and bounds, then clicks the resolved screen coordinate.
 pub fn click_window_point(point: WindowPoint, button: MouseButton) -> Result<(), DesktopError> {
-    let info = inspect_window(point.window)?;
-    if info.is_minimized || !info.is_visible {
+    let (is_visible, is_minimized, rect) = window_bounds_state(point.window)?;
+    if is_minimized || !is_visible {
         return Err(DesktopError::InvalidCoordinates {
             reason: format!("target window {} is minimized or hidden", point.window),
         });
     }
-    let screen = resolve_window_relative_point(info.rect, point)?;
+    let screen = resolve_window_relative_point(rect, point)?;
     click_screen(screen, button)
 }
 

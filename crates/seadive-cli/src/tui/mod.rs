@@ -132,6 +132,38 @@ impl std::ops::DerefMut for TuiState {
 }
 
 impl TuiState {
+    /// Initializes interactive TUI state backed by [`SessionState`] with resolved runtime env.
+    #[must_use]
+    pub fn new_with_runtime_env(
+        config: &AppConfig,
+        config_path: Option<PathBuf>,
+        env_keys: HashMap<String, String>,
+        cdp_port: u16,
+        max_turns: usize,
+        vision: bool,
+        approval_mode: ApprovalMode,
+    ) -> Self {
+        Self {
+            session: SessionState::new_with_runtime_env(
+                config,
+                config_path,
+                env_keys,
+                cdp_port,
+                max_turns,
+                vision,
+                approval_mode,
+            ),
+            provider_modal: None,
+            steering_paused: false,
+            update_tx: None,
+            update_checking: false,
+            update_installing: false,
+            update_available: None,
+            update_ready_version: None,
+            update_status_msg: None,
+        }
+    }
+
     /// Initializes interactive TUI state backed by [`SessionState`].
     #[must_use]
     pub fn new(
@@ -247,15 +279,15 @@ pub fn run_interactive_ui(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("failed to initialize Ratatui terminal")?;
 
-    let mut state = TuiState::new(
+    let mut state = TuiState::new_with_runtime_env(
         config,
-        env_keys.get("OPENAI_API_KEY").map(String::as_str),
+        config_path,
+        env_keys,
         cdp_port,
         max_turns,
         vision,
         approval_mode,
-    )
-    .with_runtime_env(config_path, env_keys);
+    );
     state.session.som_enabled = som_enabled;
     state.session.refresh_system_metrics();
 

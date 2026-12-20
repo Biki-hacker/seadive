@@ -217,15 +217,15 @@ impl SeadiveGuiApp {
             dirty: false,
         };
 
-        let mut session = SessionState::new(
+        let mut session = SessionState::new_with_runtime_env(
             &config,
-            env_keys.get("OPENAI_API_KEY").map(String::as_str),
+            config_path,
+            env_keys,
             cdp_port,
             max_turns,
             config.intelligence.vision_enabled,
             approval_mode,
-        )
-        .with_runtime_env(config_path, env_keys);
+        );
         session.refresh_system_metrics();
 
         // Event-driven wake bridge: calls `request_repaint()` ONLY when real background events arrive.
@@ -597,6 +597,9 @@ impl SeadiveGuiApp {
                             if let Some(extra) = rep.cli_note {
                                 note.push_str(&format!(" {extra}"));
                             }
+                            if let Some(extra) = rep.registry_note {
+                                note.push_str(&format!(" {extra}"));
+                            }
                             self.update_ready_version = Some(rep.version.clone());
                             self.update_status_msg = Some(note);
                             self.toasts.push(
@@ -615,9 +618,18 @@ impl SeadiveGuiApp {
         }
     }
 
-    fn refresh_recent_home_tasks(&mut self) {
+    fn shared_memory_store(&mut self) -> Result<Arc<MemoryStore>, String> {
+        if let Some(store) = &self.session.shared_memory {
+            return Ok(Arc::clone(store));
+        }
         let db_path = default_database_path(&self.session.active_config);
-        if let Ok(store) = MemoryStore::open(&db_path)
+        let store = Arc::new(MemoryStore::open(&db_path).map_err(|err| err.to_string())?);
+        self.session.shared_memory = Some(Arc::clone(&store));
+        Ok(store)
+    }
+
+    fn refresh_recent_home_tasks(&mut self) {
+        if let Ok(store) = self.shared_memory_store()
             && let Ok(tasks) = store.list_recent_tasks(5)
         {
             self.recent_home_tasks = tasks;
@@ -633,8 +645,7 @@ impl SeadiveGuiApp {
     }
 
     fn refresh_history(&mut self) {
-        let db_path = default_database_path(&self.session.active_config);
-        match MemoryStore::open(&db_path) {
+        match self.shared_memory_store() {
             Ok(store) => match store.list_recent_tasks(100) {
                 Ok(tasks) => {
                     self.history_tasks = tasks;
@@ -642,15 +653,14 @@ impl SeadiveGuiApp {
                 }
                 Err(err) => self.history_error = Some(err.to_string()),
             },
-            Err(err) => self.history_error = Some(err.to_string()),
+            Err(err) => self.history_error = Some(err),
         }
         self.history_loaded = true;
     }
 
     fn load_task_detail(&mut self, task_id: i64) {
         self.history_selected_id = Some(task_id);
-        let db_path = default_database_path(&self.session.active_config);
-        if let Ok(store) = MemoryStore::open(&db_path) {
+        if let Ok(store) = self.shared_memory_store() {
             match store.get_task_detail(task_id) {
                 Ok(detail) => {
                     self.history_detail = Some(detail);
@@ -662,8 +672,7 @@ impl SeadiveGuiApp {
     }
 
     fn refresh_workflows(&mut self) {
-        let db_path = default_database_path(&self.session.active_config);
-        match MemoryStore::open(&db_path) {
+        match self.shared_memory_store() {
             Ok(store) => match store.list_workflows(100) {
                 Ok(list) => {
                     self.workflows = list;
@@ -671,7 +680,7 @@ impl SeadiveGuiApp {
                 }
                 Err(err) => self.workflows_error = Some(err.to_string()),
             },
-            Err(err) => self.workflows_error = Some(err.to_string()),
+            Err(err) => self.workflows_error = Some(err),
         }
         self.workflows_loaded = true;
     }
@@ -2012,9 +2021,12 @@ impl eframe::App for SeadiveGuiApp {
             .set_target(target_sidebar_w, DUR_PANEL_S, reduced);
 
         let stage_kind = classify_stage(&self.session.stage, self.session.recording.is_some());
-        let active_pulse = beacon_needs_animation(stage_kind)
-            || self.session.recording.is_some()
-            || self.session.pending_approval.is_some();
+        let is_focused = ctx.input(|i| i.focused);
+        let hands_free_idle_or_muted =
+            self.session.stage == "HANDS-FREE (MUTED)" || self.session.stage == "HANDS-FREE (EN)";
+        let wants_pulse = !hands_free_idle_or_muted
+            && (beacon_needs_animation(stage_kind) || self.session.pending_approval.is_some());
+        let active_pulse = is_focused && wants_pulse;
 
         let motion_busy = self.motion.step(active_pulse);
         let theme_val = self.motion.theme_dark.value();
@@ -2173,9 +2185,7 @@ impl eframe::App for SeadiveGuiApp {
                                     self.switch_tab(AppTab::Console);
                                 }
                                 WorkflowAction::Delete(name) => {
-                                    let db_path =
-                                        default_database_path(&self.session.active_config);
-                                    if let Ok(store) = MemoryStore::open(&db_path) {
+                                    if let Ok(store) = self.shared_memory_store() {
                                         match store.delete_workflow(&name) {
                                             Ok(()) => {
                                                 self.selected_workflow = None;
@@ -2333,11 +2343,14 @@ impl eframe::App for SeadiveGuiApp {
             }
         }
 
-        // Zero-idle repaint scheduling: wake at ~60 FPS solely while animations or active states run.
+        // Zero-idle repaint scheduling: wake at ~60 FPS only for active focused animations,
+        // 10 Hz for recording timer ticks, and 4 Hz while unfocused during active tasks.
         if motion_busy || toast_busy {
             ctx.request_repaint_after(MotionEngine::frame_interval());
         } else if self.session.recording.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else if wants_pulse {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
 

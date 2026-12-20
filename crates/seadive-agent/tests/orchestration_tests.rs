@@ -2382,6 +2382,174 @@ async fn draw_tasks_require_a_final_visual_verification_screenshot() {
 }
 
 #[tokio::test]
+async fn done_false_draw_turn_accepts_fresh_screenshot_without_extra_round_trip() {
+    struct AlwaysScreenshotObserver;
+    impl LoopObserver for AlwaysScreenshotObserver {
+        fn observe<'a>(
+            &'a self,
+            turn: usize,
+            cancel: &'a CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnSnapshot, AgentError>> + Send + 'a>> {
+            self.observe_with_options(turn, false, false, cancel)
+        }
+
+        fn observe_with_options<'a>(
+            &'a self,
+            turn: usize,
+            _force_vision: bool,
+            _prefer_dom: bool,
+            _cancel: &'a CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnSnapshot, AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                Ok(TurnSnapshot {
+                    observation: DesktopObservation {
+                        active_window: None,
+                        target_window: None,
+                        windows: Vec::new(),
+                        focused_element: None,
+                        tree: Vec::new(),
+                        uia_error: None,
+                        capture: None,
+                        timestamp_ms: turn as u64,
+                    },
+                    screenshot: Some(seadive_core::CapturedFrame {
+                        width: 10,
+                        height: 10,
+                        bgra_pixels: vec![if turn == 1 { 0x80 } else { 0x10 }; 400],
+                    }),
+                    frame_origin: ScreenPoint { x: 0, y: 0 },
+                    browser: None,
+                })
+            })
+        }
+    }
+
+    let exec = ScriptedExecutor {
+        calls: AtomicU32::new(0),
+        fail_first_attempts: 0,
+        verify_already_true: false,
+        step_delay: Duration::ZERO,
+    };
+    let provider = MockProvider::with_turn_plans(vec![
+        TurnPlan {
+            done: false,
+            summary: "Drew the requested line".to_string(),
+            display_text: None,
+            question: None,
+            needs_vision: false,
+            blocked: false,
+            steps: vec![ActionStep {
+                id: ActionId(1),
+                action: ActionKind::Drag {
+                    button: seadive_core::MouseButtonKind::Left,
+                    points: vec![ScreenPoint { x: 10, y: 10 }, ScreenPoint { x: 80, y: 60 }],
+                },
+                timeout_ms: 1000,
+                verification: VerificationSpec::None,
+            }],
+        },
+        TurnPlan {
+            done: true,
+            summary: "Verified visually".to_string(),
+            display_text: None,
+            question: None,
+            needs_vision: false,
+            blocked: false,
+            steps: Vec::new(),
+        },
+    ]);
+    let rep = Orchestrator::default()
+        .execute_interactive_task_with_overlay(
+            TaskId(9531),
+            "Draw a line on the canvas",
+            &[],
+            &AgentLoopConfig {
+                cdp_port: None,
+                ..Default::default()
+            },
+            &AlwaysScreenshotObserver,
+            &provider,
+            &exec,
+            Some(&ApproveAll),
+            None,
+            &TaskControl::default(),
+            None,
+        )
+        .await;
+    assert_eq!(
+        rep.final_state,
+        TaskState::Completed,
+        "unexpected failure: {:?}",
+        rep.error
+    );
+    assert_eq!(
+        rep.turns_executed, 2,
+        "fresh post-action screenshot on turn 2 must satisfy final visual verification without turn 3"
+    );
+}
+
+#[tokio::test]
+async fn click_then_type_does_not_trigger_submit_verification_turn() {
+    let obs = MultiTurnObserver {
+        observed_turns: Arc::new(AtomicU32::new(0)),
+    };
+    let exec = ScriptedExecutor {
+        calls: AtomicU32::new(0),
+        fail_first_attempts: 0,
+        verify_already_true: false,
+        step_delay: Duration::ZERO,
+    };
+    let provider = MockProvider::with_turn_plans(vec![TurnPlan {
+        done: true,
+        summary: "Focused input and typed text".to_string(),
+        display_text: None,
+        question: None,
+        needs_vision: false,
+        blocked: false,
+        steps: vec![
+            ActionStep {
+                id: ActionId(1),
+                action: ActionKind::Click {
+                    button: seadive_core::MouseButtonKind::Left,
+                    target: seadive_core::ActionTarget::ScreenPoint(ScreenPoint { x: 40, y: 40 }),
+                },
+                timeout_ms: 1000,
+                verification: VerificationSpec::None,
+            },
+            ActionStep {
+                id: ActionId(2),
+                action: ActionKind::TypeText {
+                    target: None,
+                    text: "hello".to_string(),
+                },
+                timeout_ms: 1000,
+                verification: VerificationSpec::None,
+            },
+        ],
+    }]);
+    let rep = Orchestrator::default()
+        .execute_interactive_task_with_overlay(
+            TaskId(9532),
+            "Type hello in the editor",
+            &[],
+            &AgentLoopConfig {
+                cdp_port: None,
+                ..Default::default()
+            },
+            &obs,
+            &provider,
+            &exec,
+            Some(&ApproveAll),
+            None,
+            &TaskControl::default(),
+            None,
+        )
+        .await;
+    assert_eq!(rep.final_state, TaskState::Completed);
+    assert_eq!(rep.turns_executed, 1);
+}
+
+#[tokio::test]
 async fn annotation_and_draw_tasks_reject_fake_empty_completion_without_action() {
     let obs = MultiTurnObserver {
         observed_turns: Arc::new(AtomicU32::new(0)),

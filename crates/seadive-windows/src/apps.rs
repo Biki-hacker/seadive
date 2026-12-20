@@ -12,8 +12,9 @@ use windows::Win32::System::Com::{
     CoUninitialize,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_ANY,
-    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ,
+    KEY_SET_VALUE, REG_DWORD, REG_SZ, RRF_RT_ANY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
@@ -839,6 +840,125 @@ impl Drop for RegKeyGuard {
     }
 }
 
+fn encode_wide_nul(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn normalize_windows_dir(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+fn set_reg_sz(key: HKEY, name: &str, value: &str) -> Result<(), String> {
+    let name_w = encode_wide_nul(name);
+    let bytes: Vec<u8> = encode_wide_nul(value)
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    // SAFETY: `key` is an open handle with `KEY_SET_VALUE`, and `bytes` is NUL-terminated UTF-16LE.
+    let err = unsafe { RegSetValueExW(key, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(&bytes)) };
+    if err != ERROR_SUCCESS {
+        return Err(format!(
+            "failed setting registry string `{name}`: Win32 error {}",
+            err.0
+        ));
+    }
+    Ok(())
+}
+
+fn set_reg_dword(key: HKEY, name: &str, value: u32) -> Result<(), String> {
+    let name_w = encode_wide_nul(name);
+    let bytes = value.to_le_bytes();
+    // SAFETY: `key` is an open handle with `KEY_SET_VALUE`, and `bytes` is a 4-byte little-endian DWORD.
+    let err =
+        unsafe { RegSetValueExW(key, PCWSTR(name_w.as_ptr()), None, REG_DWORD, Some(&bytes)) };
+    if err != ERROR_SUCCESS {
+        return Err(format!(
+            "failed setting registry DWORD `{name}`: Win32 error {}",
+            err.0
+        ));
+    }
+    Ok(())
+}
+
+fn sync_uninstall_key_version(
+    root: HKEY,
+    subkey: &str,
+    app_name: &str,
+    install_dir: &Path,
+    version: &str,
+    major: u32,
+    minor: u32,
+) -> Result<bool, String> {
+    let target = normalize_windows_dir(install_dir);
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let matches_install = ["InstallLocation", "Inno Setup: App Path"]
+        .into_iter()
+        .filter_map(|value| read_reg_sz(root, subkey, Some(value)))
+        .any(|recorded| normalize_windows_dir(Path::new(&recorded)) == target);
+    if !matches_install {
+        return Ok(false);
+    }
+
+    let subkey_w = encode_wide_nul(subkey);
+    let mut key = HKEY::default();
+    // SAFETY: Opening existing uninstall key for query/set; wrapped immediately in `RegKeyGuard`.
+    let open_err = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            None,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if open_err != ERROR_SUCCESS || key.is_invalid() {
+        return Err(format!(
+            "failed opening `{subkey}` for write: Win32 error {}",
+            open_err.0
+        ));
+    }
+    let _guard = RegKeyGuard(key);
+
+    let clean_version = version.trim().trim_start_matches(['v', 'V']);
+    set_reg_sz(key, "DisplayName", &format!("{app_name} {clean_version}"))?;
+    set_reg_sz(key, "DisplayVersion", clean_version)?;
+    set_reg_dword(key, "MajorVersion", major)?;
+    set_reg_dword(key, "MinorVersion", minor)?;
+    set_reg_dword(key, "VersionMajor", major)?;
+    set_reg_dword(key, "VersionMinor", minor)?;
+    Ok(true)
+}
+
+/// Updates the Inno Setup Uninstall registry entry (`HKCU`, then `HKLM`) when its recorded
+/// install directory matches `install_dir`, so Control Panel and Settings reflect in-app updates.
+///
+/// Returns `Ok(true)` if a matching entry was updated, `Ok(false)` if no matching entry exists
+/// (for example, a portable copy).
+pub fn sync_installed_app_version(
+    app_id: &str,
+    app_name: &str,
+    install_dir: &Path,
+    version: &str,
+    major: u32,
+    minor: u32,
+) -> Result<bool, String> {
+    let subkey = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{app_id}_is1");
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if sync_uninstall_key_version(root, &subkey, app_name, install_dir, version, major, minor)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read_reg_sz(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
     let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
     let val_w: Option<Vec<u16>> =
@@ -1249,5 +1369,151 @@ mod tests {
             quote_windows_arg(r"C:\trailing dir\"),
             r#""C:\trailing dir\\""#
         );
+    }
+
+    #[test]
+    fn normalizes_windows_dirs_for_uninstall_matching() {
+        use std::path::Path;
+        assert_eq!(
+            super::normalize_windows_dir(Path::new(r"\\?\C:/Users/Test/Seadive\")),
+            r"c:\users\test\seadive"
+        );
+        assert_eq!(
+            super::normalize_windows_dir(Path::new(r"C:\Users\Test\Seadive")),
+            r"c:\users\test\seadive"
+        );
+    }
+
+    #[test]
+    fn syncs_uninstall_registry_version_only_when_install_dir_matches() {
+        use super::{
+            RegKeyGuard, encode_wide_nul, read_reg_sz, set_reg_dword, set_reg_sz,
+            sync_uninstall_key_version,
+        };
+        use std::ffi::c_void;
+        use std::path::Path;
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPEN_CREATE_OPTIONS,
+            RRF_RT_REG_DWORD, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW,
+        };
+        use windows::core::PCWSTR;
+
+        struct TempKeyGuard(String);
+        impl Drop for TempKeyGuard {
+            fn drop(&mut self) {
+                let subkey_w = encode_wide_nul(&self.0);
+                // SAFETY: Deletes the test-only subkey created below under `HKCU\Software`.
+                unsafe {
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
+                }
+            }
+        }
+
+        fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+            let subkey_w = encode_wide_nul(subkey);
+            let name_w = encode_wide_nul(value_name);
+            let mut val: u32 = 0;
+            let mut byte_len = std::mem::size_of::<u32>() as u32;
+            // SAFETY: Read-only DWORD query into stack `val`.
+            let err = unsafe {
+                RegGetValueW(
+                    root,
+                    PCWSTR(subkey_w.as_ptr()),
+                    PCWSTR(name_w.as_ptr()),
+                    RRF_RT_REG_DWORD,
+                    None,
+                    Some((&mut val as *mut u32).cast::<c_void>()),
+                    Some(&mut byte_len),
+                )
+            };
+            (err == ERROR_SUCCESS).then_some(val)
+        }
+
+        let subkey = format!(r"Software\SeadiveTestUninstallSync_{}", std::process::id());
+        let _cleanup = TempKeyGuard(subkey.clone());
+
+        let subkey_w = encode_wide_nul(&subkey);
+        let mut key = HKEY::default();
+        // SAFETY: Creates a disposable test subkey under `HKCU\Software`.
+        let err = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_w.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPEN_CREATE_OPTIONS(0),
+                KEY_QUERY_VALUE | KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        assert_eq!(err, ERROR_SUCCESS);
+        {
+            let _guard = RegKeyGuard(key);
+            assert!(
+                set_reg_sz(
+                    key,
+                    "InstallLocation",
+                    r"C:\Users\Test\AppData\Local\Programs\Seadive\"
+                )
+                .is_ok()
+            );
+            assert!(set_reg_sz(key, "DisplayName", "Seadive 0.1.3").is_ok());
+            assert!(set_reg_sz(key, "DisplayVersion", "0.1.3").is_ok());
+            assert!(set_reg_dword(key, "MajorVersion", 0).is_ok());
+            assert!(set_reg_dword(key, "MinorVersion", 1).is_ok());
+            assert!(set_reg_dword(key, "VersionMajor", 0).is_ok());
+            assert!(set_reg_dword(key, "VersionMinor", 1).is_ok());
+        }
+
+        // Portable copy from another folder must not touch the installed entry.
+        let skipped = sync_uninstall_key_version(
+            HKEY_CURRENT_USER,
+            &subkey,
+            "Seadive",
+            Path::new(r"D:\Portable\Seadive"),
+            "0.2.0",
+            0,
+            2,
+        );
+        assert_eq!(skipped, Ok(false));
+        assert_eq!(
+            read_reg_sz(HKEY_CURRENT_USER, &subkey, Some("DisplayVersion")).as_deref(),
+            Some("0.1.3")
+        );
+
+        // Matching folder (with verbatim prefix & different case) updates all version fields.
+        let updated = sync_uninstall_key_version(
+            HKEY_CURRENT_USER,
+            &subkey,
+            "Seadive",
+            Path::new(r"\\?\c:\users\test\appdata\local\programs\seadive"),
+            "v0.2.5",
+            0,
+            2,
+        );
+        assert_eq!(updated, Ok(true));
+        assert_eq!(
+            read_reg_sz(HKEY_CURRENT_USER, &subkey, Some("DisplayName")).as_deref(),
+            Some("Seadive 0.2.5")
+        );
+        assert_eq!(
+            read_reg_sz(HKEY_CURRENT_USER, &subkey, Some("DisplayVersion")).as_deref(),
+            Some("0.2.5")
+        );
+        for dword_name in ["MajorVersion", "VersionMajor"] {
+            assert_eq!(
+                read_reg_dword(HKEY_CURRENT_USER, &subkey, dword_name),
+                Some(0)
+            );
+        }
+        for dword_name in ["MinorVersion", "VersionMinor"] {
+            assert_eq!(
+                read_reg_dword(HKEY_CURRENT_USER, &subkey, dword_name),
+                Some(2)
+            );
+        }
     }
 }

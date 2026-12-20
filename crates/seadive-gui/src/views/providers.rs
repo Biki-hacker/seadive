@@ -320,8 +320,8 @@ pub fn render(
                                 ScrollArea::vertical()
                                     .id_salt("models_picker_scroll")
                                     .max_height(190.0)
-                                    .show(ui, |ui| {
-                                        for m in filtered {
+                                    .show_rows(ui, 26.0, filtered.len(), |ui, row_range| {
+                                        for m in &filtered[row_range] {
                                             ui.horizontal(|ui| {
                                                 if button(
                                                     ui,
@@ -348,7 +348,6 @@ pub fn render(
                                                     ));
                                                 }
                                             });
-                                            ui.add_space(3.0);
                                         }
                                     });
                                 ui.add_space(SPACE_2);

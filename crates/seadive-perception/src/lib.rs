@@ -3,7 +3,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use seadive_capture::{capture_primary_monitor, capture_window};
+use seadive_capture::{capture_primary_monitor_shared, capture_window_shared};
 use seadive_core::{
     CapturedFrame, DesktopError, Rect, UiElementInfo, UiTreeNode, WindowId, WindowInfo,
 };
@@ -153,9 +153,10 @@ pub fn observe_desktop(
     capture_timeout: Option<Duration>,
 ) -> Result<DesktopObservation, DesktopError> {
     let active = active_window().ok();
-    let target = match target_window {
-        Some(id) => Some(inspect_window(id)?),
-        None => active.clone(),
+    let target = match (target_window, active.as_ref()) {
+        (Some(id), Some(w)) if w.id == id => Some(w.clone()),
+        (Some(id), _) => Some(inspect_window(id)?),
+        (None, _) => active.clone(),
     };
     let target_id = target.as_ref().map(|w| w.id);
 
@@ -181,8 +182,8 @@ pub fn observe_desktop(
         let cap_handle = capture_timeout.map(|timeout| {
             scope.spawn(move || -> Result<CaptureSummary, DesktopError> {
                 let frame = match target_id {
-                    Some(id) => capture_window(id, timeout)?,
-                    None => capture_primary_monitor(timeout)?,
+                    Some(id) => capture_window_shared(id, timeout)?,
+                    None => capture_primary_monitor_shared(timeout)?,
                 };
                 Ok(CaptureSummary {
                     width: frame.width,

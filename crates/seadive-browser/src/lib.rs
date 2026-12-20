@@ -483,30 +483,64 @@ impl CdpSession {
                 });
             }
             if has_loader_id && self.page_events_enabled {
-                // Wait directly for Chromium load events before falling back to readyState eval.
-                let wait_slice = remaining.min(Duration::from_millis(poll_delay_ms));
-                let event_hit = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(BrowserError::Cancelled),
-                    res = tokio::time::timeout(wait_slice, self.stream.next()) => match res {
+                // Drain unrelated CDP events until the slice expires so frame/lifecycle bursts
+                // do not trigger a `Runtime.evaluate` storm on the busy renderer main thread.
+                let slice_deadline =
+                    (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline);
+                let event_hit = loop {
+                    let wait_slice =
+                        slice_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if wait_slice.is_zero() {
+                        break false;
+                    }
+                    let msg_res = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+                        res = tokio::time::timeout(wait_slice, self.stream.next()) => res,
+                    };
+                    match msg_res {
                         Ok(Some(Ok(Message::Text(text)))) => {
-                            if let Ok(val) = serde_json::from_str::<Value>(&text)
-                                && let Some(method) = val.get("method").and_then(Value::as_str)
+                            #[derive(Deserialize)]
+                            struct CdpNavParams<'a> {
+                                #[serde(default, rename = "frameId")]
+                                frame_id: Option<&'a str>,
+                            }
+                            #[derive(Deserialize)]
+                            struct CdpNavEvent<'a> {
+                                #[serde(default)]
+                                method: Option<&'a str>,
+                                #[serde(default)]
+                                params: Option<CdpNavParams<'a>>,
+                            }
+                            if let Ok(ev) = serde_json::from_str::<CdpNavEvent<'_>>(&text)
+                                && let Some(method) = ev.method
                             {
-                                match method {
+                                let matched = match method {
                                     "Page.loadEventFired" | "Page.domContentEventFired" => true,
-                                    "Page.frameStoppedLoading" => nav_frame_id.as_deref().is_some_and(|fid| {
-                                        val.pointer("/params/frameId").and_then(Value::as_str) == Some(fid)
-                                    }),
+                                    "Page.frameStoppedLoading" => {
+                                        nav_frame_id.as_deref().is_some_and(|fid| {
+                                            ev.params.as_ref().and_then(|p| p.frame_id) == Some(fid)
+                                        })
+                                    }
                                     _ => false,
+                                };
+                                if matched {
+                                    break true;
                                 }
-                            } else {
-                                false
                             }
                         }
-                        Ok(Some(Ok(_))) | Err(_) => false,
-                        Ok(Some(Err(e))) => return Err(BrowserError::CdpUnavailable { detail: e.to_string() }),
-                        Ok(None) => return Err(BrowserError::CdpUnavailable { detail: "CDP socket closed".to_string() }),
+                        Ok(Some(Ok(_))) => continue,
+                        Err(_) => break false,
+                        Ok(Some(Err(e))) => {
+                            return Err(BrowserError::CdpUnavailable {
+                                detail: e.to_string(),
+                            });
+                        }
+                        Ok(None) => {
+                            return Err(BrowserError::CdpUnavailable {
+                                detail: "CDP socket closed".to_string(),
+                            });
+                        }
                     }
                 };
                 if event_hit {
@@ -595,6 +629,7 @@ impl CdpSession {
                 cancel,
             )
             .await?;
+        check_eval_exception(&res, "extract_text")?;
 
         res.pointer("/result/value")
             .and_then(|v| v.as_str())
@@ -729,7 +764,7 @@ impl CdpSession {
                 reason: e.to_string(),
             })?;
         let expr = format!(
-            "(() => {{ const el = document.querySelector({quoted}); if (!el) return null; el.scrollIntoView({{block: 'center'}}); const r = el.getBoundingClientRect(); if (r.width <= 0 || r.height <= 0) return null; return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()"
+            "(() => {{ const el = document.querySelector({quoted}); if (!el) return null; let r = el.getBoundingClientRect(); if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); r = el.getBoundingClientRect(); }} if (r.width <= 0 || r.height <= 0) return null; return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()"
         );
         let res = self
             .send_command(
@@ -771,8 +806,11 @@ impl CdpSession {
             "(() => {{\
                 const el = document.querySelector({quoted});\
                 if (!el) return null;\
-                el.scrollIntoView({{ block: 'center', inline: 'center' }});\
-                const r = el.getBoundingClientRect();\
+                let r = el.getBoundingClientRect();\
+                if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {{\
+                    el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});\
+                    r = el.getBoundingClientRect();\
+                }}\
                 if (!r || r.width <= 0 || r.height <= 0) return null;\
                 const dpr = window.devicePixelRatio || 1;\
                 const border = Math.max(0, (window.outerWidth - window.innerWidth) / 2);\
@@ -796,6 +834,7 @@ impl CdpSession {
                 cancel,
             )
             .await?;
+        check_eval_exception(&res, "locate_element_screen_rect")?;
         let parse_coord = |key: &str| -> Option<i32> {
             let val = res.pointer(key)?.as_f64()?;
             if !val.is_finite() {
@@ -848,15 +887,28 @@ impl CdpSession {
             r#"(() => {{
   const cap = {cap};
   const esc = (s) => CSS.escape(s);
+  const attrCounts = Object.create(null);
+  const getAttrCounts = (attr) => {{
+    let m = attrCounts[attr];
+    if (!m) {{
+      m = new Map();
+      for (const n of document.querySelectorAll('[' + attr + ']')) {{
+        const v = n.getAttribute(attr);
+        if (v) m.set(v, (m.get(v) || 0) + 1);
+      }}
+      attrCounts[attr] = m;
+    }}
+    return m;
+  }};
   const attrSel = (attr, val) => {{
     if (!val) return null;
-    const s = '[' + attr + '=' + JSON.stringify(val) + ']';
-    try {{ return document.querySelectorAll(s).length === 1 ? s : null; }} catch {{ return null; }}
+    if (getAttrCounts(attr).get(val) !== 1) return null;
+    return '[' + attr + '=' + JSON.stringify(val) + ']';
   }};
   const buildSelector = (el) => {{
     if (el.id) {{
       const s = '#' + esc(el.id);
-      try {{ if (document.getElementById(el.id) === el && document.querySelectorAll(s).length === 1) return s; }} catch {{}}
+      if (getAttrCounts('id').get(el.id) === 1 && document.getElementById(el.id) === el) return s;
     }}
     for (const attr of ['data-identifier', 'name', 'aria-label', 'placeholder', 'data-tooltip', 'gh']) {{
       const s = attrSel(attr, el.getAttribute(attr));
@@ -893,30 +945,13 @@ impl CdpSession {
     const style = window.getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden';
   }};
-  const query = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="combobox"],[role="link"],[role="menuitem"],[role="menuitemradio"],[role="tab"],[role="switch"],[role="option"],[contenteditable="true"],[data-identifier],[data-tooltip],[aria-label],[title],[class*="button"],[class*="btn"]';
-  const stdQuery = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="combobox"],[role="link"],[role="menuitem"],[role="menuitemradio"],[role="tab"],[role="switch"],[role="option"],[contenteditable="true"],[data-identifier],[data-tooltip]';
-  const inView = [];
-  const offView = [];
-  const vw = window.innerWidth || 0;
-  const vh = window.innerHeight || 0;
-  const seen = new Set();
-  for (const el of document.querySelectorAll(query)) {{
-    if (inView.length >= cap) break;
-    if (seen.has(el)) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 1 || r.height <= 1) continue;
-    const visibleInViewport = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
-    if (!visibleInViewport && offView.length >= cap) continue;
-    if (!isElemVisible(el)) continue;
-    const isStandard = el.matches(stdQuery);
-    if (!isStandard && (r.width > 420 || r.height > 140 || el.children.length > 4)) continue;
+  const toItem = (el) => {{
     const selector = buildSelector(el);
-    if (!selector) continue;
-    seen.add(el);
+    if (!selector) return null;
     const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('data-tooltip') || el.getAttribute('name') || el.getAttribute('data-identifier') || '').trim().slice(0, 80);
     const isPassword = el.tagName === 'INPUT' && ((el.type || '').toLowerCase() === 'password' || /password|cc-/.test((el.getAttribute('autocomplete') || '').toLowerCase()));
     const rawText = isPassword ? '' : (el.value || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    const item = {{
+    return {{
       selector,
       tag: el.tagName.toLowerCase(),
       role: (el.getAttribute('role') || '').slice(0, 32),
@@ -925,10 +960,37 @@ impl CdpSession {
       input_type: (el.getAttribute('type') || '').slice(0, 24),
       visible: true
     }};
-    if (visibleInViewport) inView.push(item);
-    else offView.push(item);
+  }};
+  const query = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="combobox"],[role="link"],[role="menuitem"],[role="menuitemradio"],[role="tab"],[role="switch"],[role="option"],[contenteditable="true"],[data-identifier],[data-tooltip],[aria-label],[title],[class*="button"],[class*="btn"]';
+  const stdQuery = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="combobox"],[role="link"],[role="menuitem"],[role="menuitemradio"],[role="tab"],[role="switch"],[role="option"],[contenteditable="true"],[data-identifier],[data-tooltip]';
+  const inView = [];
+  const offView = [];
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
+  for (const el of document.querySelectorAll(query)) {{
+    if (inView.length >= cap) break;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 1 || r.height <= 1) continue;
+    const visibleInViewport = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+    if (!visibleInViewport && offView.length >= cap) continue;
+    const isStandard = el.matches(stdQuery);
+    if (!isStandard && (r.width > 420 || r.height > 140 || el.children.length > 4)) continue;
+    if (!isElemVisible(el)) continue;
+    if (visibleInViewport) {{
+      const item = toItem(el);
+      if (item) inView.push(item);
+    }} else {{
+      offView.push(el);
+    }}
   }}
-  const out = inView.length >= cap ? inView.slice(0, cap) : inView.concat(offView.slice(0, cap - inView.length));
+  const out = inView.length >= cap ? inView.slice(0, cap) : inView.slice();
+  if (out.length < cap) {{
+    for (const el of offView) {{
+      if (out.length >= cap) break;
+      const item = toItem(el);
+      if (item) out.push(item);
+    }}
+  }}
   const stateParts = ['ready=' + (document.readyState || 'unknown')];
   const mediaEls = Array.from(document.querySelectorAll('video,audio')).slice(0, 2);
   for (const m of mediaEls) {{
@@ -1258,6 +1320,35 @@ pub async fn execute_pooled_target_command(
 
     let targets = discover_targets(port, timeout, cancel).await?;
     let mut selected = select_target_by_id(&targets, target_id)?;
+    // Reuse an already-open WebSocket for the resolved target (e.g. `InspectDom` after `/json/list`)
+    // instead of opening a duplicate handshake and leaking the previous socket.
+    if let Some((_, mut pooled_session)) = take_pooled_entry(port, Some(&selected.id), false).await
+    {
+        match run_pooled_command(&mut pooled_session, command, timeout, cancel).await {
+            Ok(val) => {
+                if let PooledBrowserCommand::Navigate { url } = command {
+                    selected.url = url.to_string();
+                }
+                store_pooled_session(port, selected.clone(), pooled_session).await;
+                return Ok((selected, val));
+            }
+            Err(BrowserError::CdpUnavailable { .. }) => {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(250), pooled_session.close()).await;
+            }
+            Err(
+                err @ (BrowserError::TargetNotFound { .. } | BrowserError::InvalidArgument { .. }),
+            ) => {
+                store_pooled_session(port, selected, pooled_session).await;
+                return Err(err);
+            }
+            Err(err) => {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(250), pooled_session.close()).await;
+                return Err(err);
+            }
+        }
+    }
     let mut session =
         CdpSession::connect(&selected.web_socket_debugger_url, timeout, cancel).await?;
     match run_pooled_command(&mut session, command, timeout, cancel).await {
@@ -1267,6 +1358,10 @@ pub async fn execute_pooled_target_command(
             }
             store_pooled_session(port, selected.clone(), session).await;
             Ok((selected, val))
+        }
+        Err(err @ (BrowserError::TargetNotFound { .. } | BrowserError::InvalidArgument { .. })) => {
+            store_pooled_session(port, selected, session).await;
+            Err(err)
         }
         Err(err) => {
             let _ = tokio::time::timeout(Duration::from_millis(250), session.close()).await;

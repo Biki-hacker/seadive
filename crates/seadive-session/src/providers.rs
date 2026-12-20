@@ -15,8 +15,8 @@ use seadive_runtime::CancelToken;
 use serde::{Deserialize, Serialize};
 
 use crate::key_store::{
-    ProviderKeyMeta, add_provider_key, clear_provider_keys, list_enabled_api_keys,
-    list_provider_keys, resolve_keys_path,
+    ProviderKeyMeta, add_provider_key, bucket_key, clear_provider_keys, list_all_provider_keys,
+    list_enabled_api_keys, resolve_keys_path,
 };
 
 /// Summary row for a built-in or saved custom provider (`seadive provider list`).
@@ -230,11 +230,16 @@ pub fn build_provider_summaries_at(
             .or_else(|| preset_for_base_url(&intel.base_url))
     };
 
+    // Decrypt and parse `keys.dpapi` once instead of once per provider row.
+    let mut all_keys = keys_path
+        .as_deref()
+        .and_then(|kp| list_all_provider_keys(kp).ok())
+        .unwrap_or_default();
+
     let mut out = Vec::with_capacity(POPULAR_PROVIDERS.len() + intel.custom_providers.len());
     for p in POPULAR_PROVIDERS {
-        let keys = keys_path
-            .as_deref()
-            .and_then(|kp| list_provider_keys(kp, p.credential_target).ok())
+        let keys = all_keys
+            .remove(&bucket_key(p.credential_target))
             .unwrap_or_default();
         let enabled_key_count = keys.iter().filter(|k| k.enabled).count();
         let cred_present = enabled_key_count > 0
@@ -257,9 +262,8 @@ pub fn build_provider_summaries_at(
         });
     }
     for c in &intel.custom_providers {
-        let keys = keys_path
-            .as_deref()
-            .and_then(|kp| list_provider_keys(kp, &c.credential_target).ok())
+        let keys = all_keys
+            .remove(&bucket_key(&c.credential_target))
             .unwrap_or_default();
         let enabled_key_count = keys.iter().filter(|k| k.enabled).count();
         let cred_present = enabled_key_count > 0

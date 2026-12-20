@@ -1,39 +1,55 @@
-# Seadive v0.1.4
+# Seadive v0.1.5
 
-Release **v0.1.4** introduces a shared Windows DPAPI-encrypted multi-key store
-with automatic API key failover across GUI and CLI, deterministic close fast
-paths (`CloseTab`, `CloseWindow`, `CloseApp`), stronger steering/loop guards,
-and CI test stability fixes.
+Release **v0.1.5** delivers faster startup and UI responsiveness, lower CPU
+and IPC overhead across Windows/UIA/CDP observation, tighter race-free task
+control, Windows resource metadata for `seadive.exe`, and automatic Control
+Panel / Settings version sync after in-app GUI updates.
 
-## What's new in v0.1.4
+## What's new in v0.1.5
 
-- **Shared DPAPI-encrypted multi-key store (`keys.dpapi`):** Moves provider API
-  keys into a local Windows DPAPI-encrypted file beside `config.toml`, shared
-  by both the desktop GUI and CLI. Each provider now supports multiple named
-  keys with masked display hints, enable/disable toggles, priority reordering,
-  renaming, deletion, and a guard preventing disabling the last enabled key.
-  - **GUI:** Updated Providers view and onboarding with full multi-key
-    management controls (toggle switches, reorder arrows, inline rename,
-    add/delete, and last-enabled-key warning modal).
-  - **CLI:** Added `seadive credentials list`, `add-stdin`, `rename`, `enable`,
-    `disable`, `move`, and per-ID `delete`, plus updated `status` and
-    `set-stdin --name`.
-- **Automatic API key failover:** Automatically rotates to the next enabled API
-  key in priority order on HTTP `401`/`403`/`402`, retryable rate-limit or
-  server errors, and quota/billing/invalid-key error payloads before retrying
-  an exhausted key.
-- **Deterministic close fast paths & bare app detection:** Adds `CloseTab`,
-  `CloseWindow`, and `CloseApp` fast paths backed by direct loopback CDP
-  `/json/close/{target_id}` and polite Win32 `WM_CLOSE`, broader close-intent
-  detection (`turn off`, `shut off`, `end task`, `kill`), leading-negation
-  guards (prevents accidental fast paths on `"don't open..."` / `"do not..."`),
-  and bare app candidate matching.
-- **Steering reset, duplicate-step guard & submit confirmation:** Mid-flight
-  steering with a new goal resets per-goal loop state cleanly (with
-  `pending_steer_ack` tracking), blocks duplicate launches/navigations/sent
-  messages, and checks message submission before completing.
-- **CI test stability:** Serializes parallel notch window tests and polls
-  `WindowFromPoint` for hit-test settling on loaded Windows runners.
+- **In-app updater syncs Windows Uninstall version:** After updating the GUI
+  from an Inno Setup installation, Seadive updates the matching `HKCU`/`HKLM`
+  Uninstall entry (`DisplayName`, `DisplayVersion`, `MajorVersion`/
+  `MinorVersion`, `VersionMajor`/`VersionMinor`) only when the recorded install
+  directory matches, leaving portable copies untouched.
+- **CLI executable icon & version metadata (`crates/seadive-cli/build.rs`):**
+  Embeds `assets/seadive.ico` and Windows file/product metadata into
+  `seadive.exe` via `winresource`.
+- **Single-pass startup & UI responsiveness:**
+  - Introduces `SessionState::new_with_runtime_env` so GUI and TUI resolve
+    `keys.dpapi` and construct `OpenAiProvider` once at startup.
+  - Adds `list_all_provider_keys` so provider summaries decrypt and parse
+    `keys.dpapi` once instead of once per provider row.
+  - Reuses a shared `MemoryStore` handle in the GUI across Home, History, and
+    Workflows views, virtualizes the model picker with `ScrollArea::show_rows`,
+    and avoids redundant `refresh_system_metrics()` calls during transcription.
+- **Faster Windows, UIA, perception & actuation paths:**
+  - Adds lightweight `active_window_id()` and `window_bounds_state()` helpers
+    and reorders `IsWindowVisible` / `WS_EX_TRANSPARENT` checks ahead of DWM
+    cloaked queries.
+  - Filters offscreen UIA descendants in-tree, uses `read_cache` for leaf BFS
+    nodes, propagates UIA timeout HRESULTs cleanly, and enforces per-command
+    deadlines.
+  - Switches `observe_desktop` to shared capture buffers and reuses the active
+    window inspection when IDs match.
+  - Dispatches single non-chord key taps in one atomic `SendInput` call with a
+    thread-local `HighResTimer` for chords.
+  - Parallelizes desktop icon and taskbar enumeration with word-boundary intent
+    matching, and skips unnecessary post-annotation sleeps when overlays/vision
+    are inactive.
+- **CDP, LLM & runtime reliability:**
+  - Drains unrelated CDP events cleanly during navigation waits (preventing
+    `Runtime.evaluate` storms), reuses pooled WebSockets in
+    `execute_pooled_target_command`, and preserves pooled sessions on
+    target/argument errors.
+  - Adds `connect_timeout(5s)` to the shared HTTP client, checks cancellation
+    before serializing requests, extends strict-schema compact prompts to
+    `AgentPlan` and `RecoveryPlan`, enables Anthropic `cache_control` for
+    OpenRouter Claude models with tighter downgrade matching, and uses
+    `serde::de::IgnoredAny` for truncation checks.
+  - Pins and enables `tokio::sync::Notify` waiters in `TaskControl` to prevent
+    lost wakeups under concurrent pause/resume/interrupt races, and sets the
+    PTT stream abort flag if the audio ring buffer drops chunks.
 
 ## Download assets
 

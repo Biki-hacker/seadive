@@ -4,7 +4,7 @@ use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use seadive_core::{DesktopError, Rect, UiElementInfo, UiQuery, UiTargetRef, UiTreeNode, WindowId};
-use windows::Win32::Foundation::{LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
+use windows::Win32::Foundation::{LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, VARIANT_BOOL, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     SAFEARRAY,
@@ -13,7 +13,7 @@ use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
     SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BSTR, VT_I4, VariantClear};
+use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VariantClear};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation, IUIAutomation,
     IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
@@ -38,6 +38,9 @@ use crate::cpu::pin_current_thread_to_p_cores;
 use crate::window::validate_window;
 
 const UIA_STALE_HRESULT: i32 = UIA_E_ELEMENTNOTAVAILABLE as i32;
+// UIA_E_TIMEOUT (0x80131505) and Win32 HRESULT_FROM_WIN32(ERROR_TIMEOUT) (0x800705B4).
+const UIA_TIMEOUT_HRESULT: i32 = 0x8013_1505_u32 as i32;
+const WIN32_ERROR_TIMEOUT_HRESULT: i32 = 0x8007_05B4_u32 as i32;
 const UIA_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_UIA_RESULTS_CAP: usize = 512;
 
@@ -96,6 +99,17 @@ impl OwnedVariant {
             let inner = &mut *variant.Anonymous.Anonymous;
             inner.vt = VT_I4;
             inner.Anonymous.lVal = value;
+        }
+        Self(variant)
+    }
+
+    fn from_bool(value: bool) -> Self {
+        let mut variant = VARIANT::default();
+        // SAFETY: Constructing a `VT_BOOL` VARIANT on stack memory.
+        unsafe {
+            let inner = &mut *variant.Anonymous.Anonymous;
+            inner.vt = VT_BOOL;
+            inner.Anonymous.boolVal = VARIANT_BOOL::from(value);
         }
         Self(variant)
     }
@@ -207,7 +221,13 @@ fn build_interactive_condition(
         combined = unsafe { uia.CreateOrCondition(&combined, &next) }
             .map_err(|e| map_uia_err("CreateOrCondition", e))?;
     }
-    Ok(combined)
+    // Filter offscreen/virtualized descendants in-tree to match `extract_cached_tree_candidate`.
+    let not_offscreen_val = OwnedVariant::from_bool(false);
+    let not_offscreen =
+        unsafe { uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &not_offscreen_val.0) }
+            .map_err(|e| map_uia_err("CreatePropertyCondition(IsOffscreen)", e))?;
+    unsafe { uia.CreateAndCondition(&combined, &not_offscreen) }
+        .map_err(|e| map_uia_err("CreateAndCondition", e))
 }
 
 fn build_element_cache_request(
@@ -287,14 +307,19 @@ enum UiaCommand {
     },
 }
 
+struct QueuedUiaCommand {
+    deadline: Instant,
+    cmd: UiaCommand,
+}
+
 // Keep one persistent COM MTA worker alive for the process lifetime to avoid repeated
 // COM/UIA initialization and thread teardown hangs when an application is unresponsive.
-static UIA_WORKER: OnceLock<Result<mpsc::SyncSender<UiaCommand>, String>> = OnceLock::new();
+static UIA_WORKER: OnceLock<Result<mpsc::SyncSender<QueuedUiaCommand>, String>> = OnceLock::new();
 
-fn uia_worker() -> Result<&'static mpsc::SyncSender<UiaCommand>, DesktopError> {
+fn uia_worker() -> Result<&'static mpsc::SyncSender<QueuedUiaCommand>, DesktopError> {
     crate::dpi::enable_per_monitor_v2_dpi();
     let entry = UIA_WORKER.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<UiaCommand>(32);
+        let (tx, rx) = mpsc::sync_channel::<QueuedUiaCommand>(32);
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let spawn_res = std::thread::Builder::new()
@@ -368,8 +393,11 @@ fn uia_worker() -> Result<&'static mpsc::SyncSender<UiaCommand>, DesktopError> {
                     return;
                 }
 
-                while let Ok(cmd) = rx.recv() {
-                    handle_command(&ctx, cmd);
+                while let Ok(item) = rx.recv() {
+                    if Instant::now() >= item.deadline {
+                        continue;
+                    }
+                    handle_command(&ctx, item.cmd);
                 }
             });
         if let Err(err) = spawn_res {
@@ -392,7 +420,7 @@ fn uia_worker() -> Result<&'static mpsc::SyncSender<UiaCommand>, DesktopError> {
 /// Thread-safe handle to a dedicated COM MTA UI Automation worker thread.
 #[derive(Clone)]
 pub struct UiaClient {
-    tx: mpsc::SyncSender<UiaCommand>,
+    tx: mpsc::SyncSender<QueuedUiaCommand>,
 }
 
 impl UiaClient {
@@ -408,7 +436,11 @@ impl UiaClient {
         build: impl FnOnce(mpsc::SyncSender<Result<T, DesktopError>>) -> UiaCommand,
     ) -> Result<T, DesktopError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        match self.tx.try_send(build(reply_tx)) {
+        let item = QueuedUiaCommand {
+            deadline: Instant::now() + UIA_CALL_TIMEOUT,
+            cmd: build(reply_tx),
+        };
+        match self.tx.try_send(item) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
                 return Err(DesktopError::PlatformError {
@@ -794,29 +826,38 @@ fn walk_shallow_tree(
     let hwnd = validate_window(window)?;
     // Fast path: single cross-process `FindAllBuildCache` query for interactive controls avoids
     // per-node `GetFirstChild`/`GetNextSibling` IPC round-trips across deep WinUI/Chromium trees.
-    if let Ok(root) = unsafe { ctx.uia.ElementFromHandle(hwnd) }
-        && let Ok(arr) = unsafe {
+    if let Ok(root) = unsafe { ctx.uia.ElementFromHandle(hwnd) } {
+        match unsafe {
             root.FindAllBuildCache(TreeScope_Subtree, &ctx.interactive_cond, &ctx.read_cache)
-        }
-        && let Ok(len) = unsafe { arr.Length() }
-    {
-        let mut fast = Vec::with_capacity((len as usize).min(max_nodes));
-        for i in 0..len {
-            if fast.len() >= max_nodes {
-                break;
+        } {
+            Ok(arr) => {
+                if let Ok(len) = unsafe { arr.Length() } {
+                    let mut fast = Vec::with_capacity((len as usize).min(max_nodes));
+                    for i in 0..len {
+                        if fast.len() >= max_nodes {
+                            break;
+                        }
+                        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+                            continue;
+                        };
+                        if let Ok(info) = extract_cached_tree_candidate(&el, 1) {
+                            fast.push(UiTreeNode {
+                                element: info,
+                                depth: 1,
+                            });
+                        }
+                    }
+                    if !fast.is_empty() {
+                        return Ok(fast);
+                    }
+                }
             }
-            let Ok(el) = (unsafe { arr.GetElement(i) }) else {
-                continue;
-            };
-            if let Ok(info) = extract_cached_tree_candidate(&el, 1) {
-                fast.push(UiTreeNode {
-                    element: info,
-                    depth: 1,
-                });
+            Err(err) => {
+                let hr = err.code().0;
+                if hr == UIA_TIMEOUT_HRESULT || hr == WIN32_ERROR_TIMEOUT_HRESULT {
+                    return Err(map_uia_err("FindAllBuildCache", err));
+                }
             }
-        }
-        if !fast.is_empty() {
-            return Ok(fast);
         }
     }
     walk_shallow_tree_bfs(ctx, hwnd, max_depth, max_nodes)
@@ -857,10 +898,16 @@ fn walk_shallow_tree_bfs(
             continue;
         }
 
-        // SAFETY: `ctx.walker` and `ctx.tree_cache` execute on the owning MTA UIA worker thread.
+        // Leaf nodes at `max_depth` never walk children, so `read_cache` skips full COM proxy allocation.
+        let child_cache = if depth + 1 >= max_depth {
+            &ctx.read_cache
+        } else {
+            &ctx.tree_cache
+        };
+        // SAFETY: `ctx.walker` and `child_cache` execute on the owning MTA UIA worker thread.
         let mut child = unsafe {
             ctx.walker
-                .GetFirstChildElementBuildCache(&node, &ctx.tree_cache)
+                .GetFirstChildElementBuildCache(&node, child_cache)
         }
         .ok();
         while let Some(current) = child {
@@ -870,7 +917,7 @@ fn walk_shallow_tree_bfs(
             // SAFETY: `current` is a valid sibling element.
             child = unsafe {
                 ctx.walker
-                    .GetNextSiblingElementBuildCache(&current, &ctx.tree_cache)
+                    .GetNextSiblingElementBuildCache(&current, child_cache)
             }
             .ok();
             // Move `current` directly into the queue after fetching its sibling, avoiding AddRef/Release.

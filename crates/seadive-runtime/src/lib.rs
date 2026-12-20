@@ -232,13 +232,15 @@ impl TaskControl {
                 return Ok(false);
             }
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.is_paused() || self.is_cancelled() || self.has_pending_steering() {
                 continue;
             }
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Err(RuntimeError::Cancelled),
-                () = notified => {}
+                () = &mut notified => {}
             }
         }
     }
@@ -250,13 +252,15 @@ impl TaskControl {
                 return;
             }
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.is_cancelled() || self.is_paused() || self.has_pending_steering() {
                 return;
             }
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return,
-                () = notified => {}
+                () = &mut notified => {}
             }
         }
     }
