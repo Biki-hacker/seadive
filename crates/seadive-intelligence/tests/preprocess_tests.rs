@@ -30,6 +30,7 @@ fn sample_window(id: u64, title: &str, proc_name: &str) -> CompactWindow {
 fn preprocess_detects_annotation_intents_and_enforces_annotate_screen() {
     let uia = vec![
         CompactElement {
+            id: None,
             name: "Clear history".to_string(),
             automation_id: "clearBtn".to_string(),
             control_type: 50000,
@@ -44,6 +45,7 @@ fn preprocess_detects_annotation_intents_and_enforces_annotate_screen() {
             has_focus: false,
         },
         CompactElement {
+            id: None,
             name: "Settings".to_string(),
             automation_id: "settingsBtn".to_string(),
             control_type: 50000,
@@ -184,6 +186,7 @@ fn preprocess_extracts_app_browser_and_website_intents() {
 #[test]
 fn preprocess_suppresses_vision_when_confident_uia_target_matches_without_visual_intent() {
     let uia = vec![CompactElement {
+        id: None,
         name: "Save".to_string(),
         automation_id: "saveBtn".to_string(),
         control_type: 50000,
@@ -211,6 +214,7 @@ fn preprocess_suppresses_vision_when_confident_uia_target_matches_without_visual
         url: "https://example.com".to_string(),
         page_state: None,
         elements: vec![CompactBrowserElement {
+            id: None,
             selector: "#save".to_string(),
             tag: "button".to_string(),
             role: "button".to_string(),
@@ -259,6 +263,7 @@ fn benchmark_preprocess_prompt_latency() {
         .collect();
     let uia: Vec<CompactElement> = (0..140)
         .map(|i| CompactElement {
+            id: None,
             name: if i == 97 {
                 "Save Changes".to_string()
             } else if i == 112 {
@@ -304,6 +309,7 @@ fn benchmark_preprocess_prompt_latency() {
         page_state: None,
         elements: (0..32)
             .map(|i| CompactBrowserElement {
+                id: None,
                 selector: format!("#el-{i}"),
                 tag: "button".to_string(),
                 role: "button".to_string(),
@@ -499,6 +505,7 @@ fn analyze_extracts_fast_paths_for_universal_os_and_web_actions() {
 fn ground_prompt_boosts_type_region_synonyms_quotes_and_enforces_forbidden_tools() {
     let uia = vec![
         CompactElement {
+            id: None,
             name: "Preferences".to_string(),
             automation_id: "prefsBtn".to_string(),
             control_type: 50000,
@@ -513,6 +520,7 @@ fn ground_prompt_boosts_type_region_synonyms_quotes_and_enforces_forbidden_tools
             has_focus: false,
         },
         CompactElement {
+            id: None,
             name: "Preferences overview".to_string(),
             automation_id: "prefsHeader".to_string(),
             control_type: 50020,

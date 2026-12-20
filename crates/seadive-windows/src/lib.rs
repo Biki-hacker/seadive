@@ -22,8 +22,9 @@ pub use apps::{
     BrowserInstallation, StartAppEntry, activate_start_app, detect_default_browser,
     extract_executable_from_command, is_uri_scheme_registered, jaro_winkler,
     list_installed_browsers, list_installed_browsers_shared, list_start_apps,
-    list_start_apps_shared, match_installed_start_app, match_start_app, resolve_browser_executable,
-    resolve_known_folder_executable, shell_open_target, suggest_start_apps, warm_shell_caches,
+    list_start_apps_shared, match_installed_start_app, match_start_app, resolve_app_path_registry,
+    resolve_browser_executable, resolve_known_folder_executable, shell_open_target,
+    suggest_start_apps, warm_shell_caches,
 };
 pub use audio::{MicRecorder, encode_pcm16_wav, microphone_device_count};
 pub use cpu::{
@@ -58,5 +59,5 @@ pub use uia::UiaClient;
 pub use window::{
     DesktopIconInfo, active_window, cursor_position, enumerate_desktop_icons, enumerate_windows,
     find_taskbar_window, focus_window, inspect_window, primary_monitor_rect, validate_window,
-    window_capture_origin,
+    wait_for_window_event, window_capture_origin,
 };

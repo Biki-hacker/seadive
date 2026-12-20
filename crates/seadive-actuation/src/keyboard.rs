@@ -18,7 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const MAX_TYPE_CHARS: usize = 8192;
 /// Modern WinUI/Chromium input handlers resolve modifier state asynchronously; holding the chord
 /// down briefly prevents key-up events from being queued before the target processes key-down.
-const KEY_COMBO_DWELL: Duration = Duration::from_millis(30);
+const KEY_COMBO_DWELL: Duration = Duration::from_millis(15);
 
 /// Typed keyboard keys supported for combinations, holds, navigation, media, and OEM keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -73,6 +73,9 @@ pub struct GuiPrefs {
     pub show_raw_logs: bool,
     pub use_mica: bool,
     pub onboarding_completed: bool,
+    /// App version for which automatic `wgpu` rendering panicked and fell back to `glow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wgpu_fallback_version: Option<String>,
 }
 
 impl Default for GuiPrefs {
@@ -84,6 +87,7 @@ impl Default for GuiPrefs {
             show_raw_logs: false,
             use_mica: false,
             onboarding_completed: false,
+            wgpu_fallback_version: None,
         }
     }
 }

@@ -410,6 +410,7 @@ pub fn is_uri_scheme_registered(scheme: &str) -> bool {
     }
     let wide: Vec<u16> = clean.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: Read-only registry lookup against `HKEY_CLASSES_ROOT\<scheme>` checking `URL Protocol`.
+    // SAFETY: Read-only registry lookup against `HKEY_CLASSES_ROOT\<scheme>` checking `URL Protocol`.
     let err = unsafe {
         RegGetValueW(
             HKEY_CLASSES_ROOT,
@@ -422,6 +423,36 @@ pub fn is_uri_scheme_registered(scheme: &str) -> bool {
         )
     };
     err == ERROR_SUCCESS
+}
+
+/// Resolves an application executable from Windows `App Paths` registry keys (`HKCU` then `HKLM`).
+#[must_use]
+pub fn resolve_app_path_registry(query: &str) -> Option<PathBuf> {
+    let trimmed = query.trim().trim_matches('"');
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let exe_name = if lower.ends_with(".exe") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.exe")
+    };
+    let subkey = format!(r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Some(raw) = read_reg_sz(root, &subkey, None) {
+            let candidate = PathBuf::from(raw.trim().trim_matches('"'));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn compact_alnum(s: &str) -> String {
@@ -1196,6 +1227,13 @@ mod tests {
         let sys_cmd =
             resolve_known_folder_executable(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe");
         assert!(sys_cmd.is_some_and(|p| p.is_file()));
+    }
+
+    #[test]
+    fn resolves_app_paths_safely_and_rejects_paths_or_missing_names() {
+        assert!(super::resolve_app_path_registry("").is_none());
+        assert!(super::resolve_app_path_registry(r"C:\Windows\notepad.exe").is_none());
+        assert!(super::resolve_app_path_registry("zzz_missing_seadive_app_xyz").is_none());
     }
 
     #[test]

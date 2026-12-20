@@ -1,30 +1,22 @@
-//! Non-conflicting virtual mouse actuation using Seadive's distinct `cursor.png` overlay
-//! and background `PostMessageW` dispatch so the user's physical OS cursor is never moved.
+//! Native OS-level mouse actuation via `SendInput` using multi-monitor virtual-desktop
+//! absolute coordinates (`MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE`).
 
+use std::mem::size_of;
 use std::time::Duration;
 
 use seadive_core::{
     DesktopError, ScreenPoint, WindowPoint, normalize_virtual_desktop_point,
     resolve_window_relative_point,
 };
-use seadive_windows::{
-    HighResTimer, inspect_window, last_agent_cursor_pos, move_agent_cursor, pulse_agent_cursor,
-    virtual_screen_bounds,
-};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, ChildWindowFromPointEx,
-    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WindowFromPoint,
+use seadive_windows::{HighResTimer, cursor_position, inspect_window, virtual_screen_bounds};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 
 const WHEEL_DELTA_NOTCH: i32 = 120;
-const MK_LBUTTON: usize = 0x0001;
-const MK_RBUTTON: usize = 0x0002;
-const MK_MBUTTON: usize = 0x0010;
 
 /// Mouse button for click and drag actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,162 +26,101 @@ pub enum MouseButton {
     Middle,
 }
 
-const fn button_msgs(button: MouseButton) -> (u32, u32, usize) {
+const fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
     match button {
-        MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
-        MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-        MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     }
 }
 
-fn validate_screen_point(point: ScreenPoint) -> Result<(), DesktopError> {
+fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn abs_move_input(point: ScreenPoint) -> Result<INPUT, DesktopError> {
     let bounds = virtual_screen_bounds()?;
-    let _ = normalize_virtual_desktop_point(point, bounds)?;
-    Ok(())
+    let (nx, ny) = normalize_virtual_desktop_point(point, bounds)?;
+    Ok(mouse_input(
+        nx,
+        ny,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    ))
 }
 
-fn pack_xy_lparam(x: i32, y: i32) -> LPARAM {
-    LPARAM((((y as u16 as u32) << 16) | (x as u16 as u32)) as isize)
-}
-
-fn client_lparam(hwnd: HWND, point: ScreenPoint) -> LPARAM {
-    let mut pt = POINT {
-        x: point.x,
-        y: point.y,
-    };
-    // SAFETY: `pt` is valid stack storage; `hwnd` was resolved via Win32 hit-testing.
-    unsafe {
-        let _ = ScreenToClient(hwnd, &mut pt);
+fn dispatch_mouse(inputs: &[INPUT]) -> Result<(), DesktopError> {
+    if inputs.is_empty() {
+        return Ok(());
     }
-    pack_xy_lparam(pt.x, pt.y)
-}
-
-fn target_hwnd_at(point: ScreenPoint) -> Result<HWND, DesktopError> {
-    // SAFETY: Standard Win32 hit-testing skipping invisible/disabled/transparent windows.
-    let mut hwnd = unsafe {
-        WindowFromPoint(POINT {
-            x: point.x,
-            y: point.y,
-        })
-    };
-    if hwnd.0.is_null() {
+    // SAFETY: `inputs` is a contiguous slice of fully initialized `INPUT` structs.
+    let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
         return Err(DesktopError::InputInjectionFailed {
-            detail: format!("no target window found at ({}, {})", point.x, point.y),
+            detail: format!("SendInput injected {sent} of {} mouse events", inputs.len()),
         });
     }
-
-    let own_pid = unsafe { GetCurrentProcessId() };
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    }
-    if pid == own_pid {
-        let fg = unsafe { GetForegroundWindow() };
-        if !fg.0.is_null() {
-            let mut fg_pid = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(fg, Some(&mut fg_pid));
-            }
-            if fg_pid != own_pid {
-                hwnd = fg;
-            }
-        }
-    }
-
-    // Descend to the deepest child control receiving pointer input at `point`.
-    let flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
-    for _ in 0..8 {
-        let mut cpt = POINT {
-            x: point.x,
-            y: point.y,
-        };
-        unsafe {
-            let _ = ScreenToClient(hwnd, &mut cpt);
-        }
-        let child = unsafe { ChildWindowFromPointEx(hwnd, cpt, flags) };
-        if child.0.is_null() || child == hwnd {
-            break;
-        }
-        hwnd = child;
-    }
-    Ok(hwnd)
-}
-
-fn post_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), DesktopError> {
-    // SAFETY: Posts standard mouse message to a validated target `HWND` without moving the user's cursor.
-    unsafe { PostMessageW(Some(hwnd), msg, wparam, lparam) }.map_err(|err| {
-        DesktopError::InputInjectionFailed {
-            detail: format!(
-                "PostMessageW(0x{msg:x}) failed (possible UIPI or closed window): {err}"
-            ),
-        }
-    })
-}
-
-/// Moves Seadive's virtual `cursor.png` overlay to `point` without disturbing the user's cursor.
-pub fn move_to(point: ScreenPoint) -> Result<(), DesktopError> {
-    validate_screen_point(point)?;
-    move_agent_cursor(point);
     Ok(())
 }
 
-/// Moves Seadive's virtual cursor and dispatches a background click without moving the user's cursor.
+/// Moves the OS pointer to physical virtual-desktop coordinate `point`.
+pub fn move_to(point: ScreenPoint) -> Result<(), DesktopError> {
+    dispatch_mouse(&[abs_move_input(point)?])
+}
+
+/// Moves the OS pointer to `point` and clicks `button` atomically via `SendInput`.
 pub fn click_screen(point: ScreenPoint, button: MouseButton) -> Result<(), DesktopError> {
-    validate_screen_point(point)?;
-    let hwnd = target_hwnd_at(point)?;
-    pulse_agent_cursor(point);
-    let lp = client_lparam(hwnd, point);
-    let (down_msg, up_msg, mk_flag) = button_msgs(button);
-    post_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), lp)?;
-    post_msg(hwnd, down_msg, WPARAM(mk_flag), lp)?;
-    post_msg(hwnd, up_msg, WPARAM(0), lp)
+    let mv = abs_move_input(point)?;
+    let (down, up) = button_flags(button);
+    dispatch_mouse(&[mv, mouse_input(0, 0, 0, down), mouse_input(0, 0, 0, up)])
 }
 
-/// Double-clicks the left mouse button via background window messages at `point`.
+/// Double-clicks the left mouse button at `point` via `SendInput`.
 pub fn double_click_screen(point: ScreenPoint) -> Result<(), DesktopError> {
-    validate_screen_point(point)?;
-    let hwnd = target_hwnd_at(point)?;
-    pulse_agent_cursor(point);
-    let lp = client_lparam(hwnd, point);
-    post_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), lp)?;
-    post_msg(hwnd, WM_LBUTTONDOWN, WPARAM(MK_LBUTTON), lp)?;
-    post_msg(hwnd, WM_LBUTTONUP, WPARAM(0), lp)?;
-    post_msg(hwnd, WM_LBUTTONDBLCLK, WPARAM(MK_LBUTTON), lp)?;
-    post_msg(hwnd, WM_LBUTTONUP, WPARAM(0), lp)
+    let mv = abs_move_input(point)?;
+    dispatch_mouse(&[
+        mv,
+        mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
+        mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
+        mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
+        mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
+    ])
 }
 
-/// Presses or releases `button` at `point` (or Seadive's last virtual cursor coordinate).
+/// Presses or releases `button` at `point` (or the current cursor position when `None`).
 pub fn mouse_button_state(
     point: Option<ScreenPoint>,
     button: MouseButton,
     down: bool,
 ) -> Result<(), DesktopError> {
-    let target_pt =
-        point
-            .or_else(last_agent_cursor_pos)
-            .ok_or_else(|| DesktopError::InvalidCoordinates {
-                reason: "mouse_button_state requires a point before the agent cursor has moved"
-                    .to_string(),
-            })?;
-    validate_screen_point(target_pt)?;
-    let hwnd = target_hwnd_at(target_pt)?;
-    if down {
-        pulse_agent_cursor(target_pt);
-    } else {
-        move_agent_cursor(target_pt);
-    }
-    let lp = client_lparam(hwnd, target_pt);
-    let (down_msg, up_msg, mk_flag) = button_msgs(button);
-    if down {
-        post_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), lp)?;
-        post_msg(hwnd, down_msg, WPARAM(mk_flag), lp)
-    } else {
-        post_msg(hwnd, up_msg, WPARAM(0), lp)
+    let (down_flag, up_flag) = button_flags(button);
+    let flag = if down { down_flag } else { up_flag };
+    match point {
+        Some(pt) => {
+            let mv = abs_move_input(pt)?;
+            dispatch_mouse(&[mv, mouse_input(0, 0, 0, flag)])
+        }
+        None => {
+            let _ = cursor_position()?;
+            dispatch_mouse(&[mouse_input(0, 0, 0, flag)])
+        }
     }
 }
 
-/// Holds `button` down across `points` (`points.len() >= 2`) via background messages while moving
-/// Seadive's virtual cursor along the path (leaving the user's physical cursor unbothered).
+/// Holds `button` down across `points` (`points.len() >= 2`) via `SendInput`,
+/// releasing the button cleanly even if an intermediate injection fails.
 pub fn drag_path(points: &[ScreenPoint], button: MouseButton) -> Result<(), DesktopError> {
     if points.len() < 2 {
         return Err(DesktopError::InvalidCoordinates {
@@ -197,45 +128,43 @@ pub fn drag_path(points: &[ScreenPoint], button: MouseButton) -> Result<(), Desk
         });
     }
     let bounds = virtual_screen_bounds()?;
+    let mut normalized = Vec::with_capacity(points.len());
     for &pt in points {
-        let _ = normalize_virtual_desktop_point(pt, bounds)?;
+        normalized.push((pt, normalize_virtual_desktop_point(pt, bounds)?));
     }
 
-    let hwnd = target_hwnd_at(points[0])?;
-    let (down_msg, up_msg, mk_flag) = button_msgs(button);
+    let (down_flag, up_flag) = button_flags(button);
+    let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     let timer = HighResTimer::new();
-
-    let start_lp = client_lparam(hwnd, points[0]);
-    move_agent_cursor(points[0]);
-    post_msg(hwnd, WM_MOUSEMOVE, WPARAM(0), start_lp)?;
-    timer.sleep(Duration::from_millis(5));
 
     struct DragReleaseGuard {
         armed: bool,
-        hwnd: HWND,
-        last_lp: LPARAM,
-        up_msg: u32,
+        up_flag: MOUSE_EVENT_FLAGS,
     }
     impl Drop for DragReleaseGuard {
         fn drop(&mut self) {
             if self.armed {
-                let _ = post_msg(self.hwnd, self.up_msg, WPARAM(0), self.last_lp);
+                let _ = dispatch_mouse(&[mouse_input(0, 0, 0, self.up_flag)]);
             }
         }
     }
 
-    post_msg(hwnd, down_msg, WPARAM(mk_flag), start_lp)?;
+    let (_, (sx, sy)) = normalized[0];
+    dispatch_mouse(&[
+        mouse_input(sx, sy, 0, move_flags),
+        mouse_input(0, 0, 0, down_flag),
+    ])?;
     let mut release_guard = DragReleaseGuard {
         armed: true,
-        hwnd,
-        last_lp: start_lp,
-        up_msg,
+        up_flag,
     };
-    timer.sleep(Duration::from_millis(4));
+    timer.sleep(Duration::from_millis(2));
 
-    let mut last_pt = points[0];
-    for seg in points.windows(2) {
-        let (a, b) = (seg[0], seg[1]);
+    let mut batch = Vec::with_capacity(32);
+    let mut last_norm = (sx, sy);
+    for seg in normalized.windows(2) {
+        let (a, _) = seg[0];
+        let (b, _) = seg[1];
         if a == b {
             continue;
         }
@@ -243,38 +172,33 @@ pub fn drag_path(points: &[ScreenPoint], button: MouseButton) -> Result<(), Desk
         let dy = f64::from(b.y) - f64::from(a.y);
         let dist = dx.hypot(dy);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let steps = ((dist / 8.0).ceil() as usize).clamp(2, 64);
+        let steps = ((dist / 16.0).ceil() as usize).clamp(1, 24);
         let inv_steps = 1.0 / (steps as f64);
         for step in 1..=steps {
             let t = (step as f64) * inv_steps;
             #[allow(clippy::cast_possible_truncation)]
-            let ix = (f64::from(a.x) + dx * t).round() as i32;
-            #[allow(clippy::cast_possible_truncation)]
-            let iy = (f64::from(a.y) + dy * t).round() as i32;
-            let ipt = ScreenPoint { x: ix, y: iy };
-            if ipt != last_pt {
-                let lp = client_lparam(hwnd, ipt);
-                post_msg(hwnd, WM_MOUSEMOVE, WPARAM(mk_flag), lp)?;
-                move_agent_cursor(ipt);
-                release_guard.last_lp = lp;
-                last_pt = ipt;
-                timer.sleep(Duration::from_millis(1));
+            let ipt = ScreenPoint {
+                x: (f64::from(a.x) + dx * t).round() as i32,
+                y: (f64::from(a.y) + dy * t).round() as i32,
+            };
+            let norm = normalize_virtual_desktop_point(ipt, bounds)?;
+            if norm != last_norm {
+                batch.push(mouse_input(norm.0, norm.1, 0, move_flags));
+                last_norm = norm;
+                if batch.len() >= 24 {
+                    dispatch_mouse(&batch)?;
+                    batch.clear();
+                }
             }
         }
     }
+    if !batch.is_empty() {
+        dispatch_mouse(&batch)?;
+    }
 
-    let &end_pt = points
-        .last()
-        .ok_or_else(|| DesktopError::InvalidCoordinates {
-            reason: "drag path missing end point".to_string(),
-        })?;
-    let end_lp = client_lparam(hwnd, end_pt);
-    timer.sleep(Duration::from_millis(4));
+    timer.sleep(Duration::from_millis(2));
     release_guard.armed = false;
-    move_agent_cursor(end_pt);
-    post_msg(hwnd, up_msg, WPARAM(0), end_lp)?;
-    timer.sleep(Duration::from_millis(6));
-    Ok(())
+    dispatch_mouse(&[mouse_input(0, 0, 0, up_flag)])
 }
 
 /// Validates target window identity and bounds, then clicks the resolved screen coordinate.
@@ -289,8 +213,8 @@ pub fn click_window_point(point: WindowPoint, button: MouseButton) -> Result<(),
     click_screen(screen, button)
 }
 
-/// Scrolls horizontal and/or vertical wheel notches via background messages at `point`
-/// (or Seadive's last virtual cursor coordinate / foreground window center).
+/// Scrolls horizontal and/or vertical wheel notches via `SendInput` at `point`
+/// (or the current cursor position when `None`).
 pub fn scroll_notches(
     point: Option<ScreenPoint>,
     delta_x: i32,
@@ -301,46 +225,24 @@ pub fn scroll_notches(
             detail: "scroll requires non-zero delta_x or delta_y".to_string(),
         });
     }
-    let target_pt = match point.or_else(last_agent_cursor_pos) {
-        Some(pt) => {
-            validate_screen_point(pt)?;
-            pt
-        }
-        None => {
-            let fg = unsafe { GetForegroundWindow() };
-            if fg.0.is_null() {
-                return Err(DesktopError::InputInjectionFailed {
-                    detail: "no target window found for scroll".to_string(),
-                });
-            }
-            let info = inspect_window(seadive_core::WindowId(fg.0 as isize))?;
-            ScreenPoint {
-                x: info.rect.left + info.rect.width() / 2,
-                y: info.rect.top + info.rect.height() / 2,
-            }
-        }
-    };
-    let hwnd = target_hwnd_at(target_pt)?;
-    pulse_agent_cursor(target_pt);
-    // Win32 WM_MOUSEWHEEL / WM_MOUSEHWHEEL encode SCREEN coordinates in lParam.
-    let lp = pack_xy_lparam(target_pt.x, target_pt.y);
+    let mut events = Vec::with_capacity(3);
+    if let Some(pt) = point {
+        events.push(abs_move_input(pt)?);
+    }
     if delta_y != 0 {
         let raw = delta_y.saturating_mul(WHEEL_DELTA_NOTCH) as i16 as u16;
-        post_msg(hwnd, WM_MOUSEWHEEL, WPARAM(usize::from(raw) << 16), lp)?;
+        events.push(mouse_input(0, 0, u32::from(raw), MOUSEEVENTF_WHEEL));
     }
     if delta_x != 0 {
         let raw = delta_x.saturating_mul(WHEEL_DELTA_NOTCH) as i16 as u16;
-        post_msg(hwnd, WM_MOUSEHWHEEL, WPARAM(usize::from(raw) << 16), lp)?;
+        events.push(mouse_input(0, 0, u32::from(raw), MOUSEEVENTF_HWHEEL));
     }
-    Ok(())
+    dispatch_mouse(&events)
 }
 
 /// Scrolls the vertical wheel at `point` (`wheel_delta > 0` scrolls up, `< 0` scrolls down).
 pub fn scroll_at(point: ScreenPoint, wheel_delta: i32) -> Result<(), DesktopError> {
-    validate_screen_point(point)?;
-    let hwnd = target_hwnd_at(point)?;
-    pulse_agent_cursor(point);
-    let lp = pack_xy_lparam(point.x, point.y);
+    let mv = abs_move_input(point)?;
     let raw = wheel_delta as i16 as u16;
-    post_msg(hwnd, WM_MOUSEWHEEL, WPARAM(usize::from(raw) << 16), lp)
+    dispatch_mouse(&[mv, mouse_input(0, 0, u32::from(raw), MOUSEEVENTF_WHEEL)])
 }

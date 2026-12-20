@@ -13,6 +13,7 @@ fn fuse_som_marks_deduplicates_overlaps_sorts_and_redacts() {
     let uia = vec![
         // Giant root window/pane must NOT burn a SoM badge slot.
         CompactElement {
+            id: None,
             name: "Main Window".to_string(),
             automation_id: String::new(),
             control_type: 50032,
@@ -27,6 +28,7 @@ fn fuse_som_marks_deduplicates_overlaps_sorts_and_redacts() {
             has_focus: false,
         },
         CompactElement {
+            id: None,
             name: "Pay sk-1234567890abcdef".to_string(),
             automation_id: "payBtn".to_string(),
             control_type: 50000,
@@ -122,6 +124,7 @@ fn paint_som_marks_draws_border_and_badge_without_panicking_on_clip() {
     let marks = fuse_som_marks(
         &[
             CompactElement {
+                id: None,
                 name: "OK".to_string(),
                 automation_id: "ok".to_string(),
                 control_type: 50000,
@@ -136,6 +139,7 @@ fn paint_som_marks_draws_border_and_badge_without_panicking_on_clip() {
                 has_focus: false,
             },
             CompactElement {
+                id: None,
                 name: "Clipped".to_string(),
                 automation_id: "clip".to_string(),
                 control_type: 50000,

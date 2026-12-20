@@ -27,12 +27,12 @@ use seadive_windows::{
 
 /// Only used when the user explicitly passes `--max-turns N > 0`; unlimited runs never extend.
 pub(crate) const MAX_EXPLICIT_TURN_BUDGET_EXTENSIONS: usize = 8;
-/// Stop only after identical plan + identical context repeats this many times.
-pub(crate) const STUCK_PLAN_REPEAT_TURNS: usize = 8;
-/// Stop only after this many consecutive failed turns with no successful progress.
-pub(crate) const STUCK_FAILURE_TURNS: usize = 6;
-/// Stop when the model keeps asking for vision without issuing steps.
-pub(crate) const STUCK_VISION_REQUEST_TURNS: usize = 4;
+/// Stop promptly once the exact same plan repeats against unchanged context.
+pub(crate) const STUCK_PLAN_REPEAT_TURNS: usize = 3;
+/// Stop promptly after consecutive failed turns with no successful progress.
+pub(crate) const STUCK_FAILURE_TURNS: usize = 3;
+/// Stop when the model keeps requesting screenshots without issuing steps.
+pub(crate) const STUCK_VISION_REQUEST_TURNS: usize = 2;
 /// Bound final visual verification requests so capture failures cannot spin forever.
 pub(crate) const MAX_FINAL_VISUAL_VERIFICATION_REQUESTS: usize = 2;
 /// Bound unverified close re-observation requests so a hallucinated closure cannot loop forever.
@@ -179,7 +179,7 @@ fn parse_browser_canvas_rect(page_state: Option<&str>) -> Option<Rect> {
 }
 
 pub(crate) struct PrevFrameCache {
-    pub(crate) frame: Arc<CapturedFrame>,
+    pub(crate) frame: CapturedFrame,
     pub(crate) origin: ScreenPoint,
     pub(crate) som_marks: Vec<CompactSomMark>,
     pub(crate) sections: Vec<UiSection>,
@@ -878,6 +878,112 @@ pub(crate) fn resolve_canvas_candidate_rect(
     screenshot.and_then(|frame| detect_blank_canvas_rect(frame, frame_origin))
 }
 
+pub(crate) fn resolve_element_id_targets(
+    steps: &mut [ActionStep],
+    ctx: &seadive_intelligence::CompactContext,
+    obs: &DesktopObservation,
+) {
+    let win_id = obs
+        .target_window
+        .as_ref()
+        .or(obs.active_window.as_ref())
+        .map(|w| w.id);
+
+    let lookup_target = |id: usize| -> Option<ActionTarget> {
+        if let Some(mark) = ctx.som_marks.iter().find(|m| m.id == id) {
+            return Some(ActionTarget::ScreenPoint(mark.center));
+        }
+        if let Some(el) = ctx.elements.iter().find(|e| e.id == Some(id))
+            && let Some(window) = win_id
+        {
+            let matched_node = obs.tree.iter().find(|n| {
+                n.element.bounding_rect == el.rect
+                    && n.element.control_type == el.control_type
+                    && n.element.name == el.name
+            });
+            let runtime_id = matched_node
+                .map(|n| n.element.runtime_id.clone())
+                .unwrap_or_default();
+            return Some(ActionTarget::UiaElement(UiTargetRef {
+                window,
+                runtime_id,
+                fallback_query: seadive_core::UiQuery {
+                    name: (!el.name.is_empty()).then(|| el.name.clone()),
+                    automation_id: (!el.automation_id.is_empty()).then(|| el.automation_id.clone()),
+                    control_type: Some(el.control_type),
+                    max_results: 32,
+                },
+            }));
+        }
+        if let Some(br) = ctx.browser.as_ref()
+            && let Some(dom) = br.elements.iter().find(|e| e.id == Some(id))
+        {
+            return Some(ActionTarget::BrowserDom {
+                target_id: br.target_id.clone(),
+                selector: dom.selector.clone(),
+            });
+        }
+        None
+    };
+
+    for step in steps {
+        // Rewrite Click/TypeText on a DOM element_id directly into CDP BrowserClick/BrowserType.
+        if let ActionKind::Click {
+            target: ActionTarget::ElementId(id),
+            button: seadive_core::MouseButtonKind::Left,
+        } = &step.action
+            && let Some(br) = ctx.browser.as_ref()
+            && let Some(dom) = br.elements.iter().find(|e| e.id == Some(*id))
+        {
+            step.action = ActionKind::BrowserClick {
+                endpoint_port: br.port,
+                target_id: Some(br.target_id.clone()),
+                selector: dom.selector.clone(),
+            };
+            continue;
+        }
+        if let ActionKind::TypeText {
+            target: Some(ActionTarget::ElementId(id)),
+            text,
+        } = &step.action
+            && let Some(br) = ctx.browser.as_ref()
+            && let Some(dom) = br.elements.iter().find(|e| e.id == Some(*id))
+        {
+            step.action = ActionKind::BrowserType {
+                endpoint_port: br.port,
+                target_id: Some(br.target_id.clone()),
+                selector: dom.selector.clone(),
+                text: text.clone(),
+            };
+            continue;
+        }
+        let target_slot = match &mut step.action {
+            ActionKind::MoveMouse { target }
+            | ActionKind::Click { target, .. }
+            | ActionKind::DoubleClick { target }
+            | ActionKind::Scroll {
+                target: Some(target),
+                ..
+            }
+            | ActionKind::MouseHold {
+                target: Some(target),
+                ..
+            }
+            | ActionKind::TypeText {
+                target: Some(target),
+                ..
+            } => Some(target),
+            _ => None,
+        };
+        if let Some(slot) = target_slot
+            && let ActionTarget::ElementId(id) = *slot
+            && let Some(resolved) = lookup_target(id)
+        {
+            *slot = resolved;
+        }
+    }
+}
+
 pub(crate) fn prompt_needs_desktop_capture(instruction: &str) -> bool {
     let lower = instruction.to_ascii_lowercase();
     lower.contains("desktop")
@@ -1069,17 +1175,26 @@ pub fn resolve_chromium_profile_directory(
 pub(crate) fn build_browser_launch_args(
     exe_path: &std::path::Path,
     supports_cdp: bool,
-    _config: &AgentLoopConfig,
+    config: &AgentLoopConfig,
     url: Option<&str>,
     instruction: Option<&str>,
 ) -> Vec<String> {
     let mut args = Vec::new();
-    // Use the user's real logged-in profile instead of a blank Seadive `--user-data-dir`
-    // (Chrome 136+ blocks remote debugging on the default `User Data` directory anyway).
-    if supports_cdp
-        && let Some(profile_dir) = resolve_chromium_profile_directory(exe_path, instruction)
-    {
-        args.push(format!("--profile-directory={profile_dir}"));
+    // Chrome 136+ ignores `--remote-debugging-port` on the default User Data directory.
+    // Use Seadive's persistent automation profile when CDP is enabled so DOM control works reliably.
+    if supports_cdp {
+        if let (Some(port), Some(profile_dir)) = (
+            config.cdp_port.filter(|&p| p > 0),
+            config.chrome_profile_dir.as_ref(),
+        ) {
+            args.push(format!("--remote-debugging-port={port}"));
+            args.push(format!("--user-data-dir={}", profile_dir.display()));
+            args.push("--no-first-run".to_string());
+            args.push("--no-default-browser-check".to_string());
+        } else if let Some(profile_dir) = resolve_chromium_profile_directory(exe_path, instruction)
+        {
+            args.push(format!("--profile-directory={profile_dir}"));
+        }
     }
     if let Some(target_url) = url {
         args.push(target_url.to_string());
@@ -1297,21 +1412,6 @@ pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
-pub(crate) fn summarize_process_error(stderr: &str, stdout: &str) -> String {
-    let primary = if stderr.trim().is_empty() {
-        stdout
-    } else {
-        stderr
-    };
-    let last_line = primary
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("non-zero exit");
-    truncate_chars(&seadive_safety::redact_secrets(last_line), 180)
-}
-
 pub(crate) fn summarize_action_outcome(output: &ActionOutput) -> String {
     match output {
         ActionOutput::Text(text) => format!("ok (text, {} chars)", text.trim().chars().count()),
@@ -1357,11 +1457,24 @@ pub(crate) fn summarize_outputs_for_planner(outputs: &[ActionOutput]) -> String 
                     truncate_chars(&preview.join(", "), 600)
                 ));
             }
-            ActionOutput::Process(p) if !p.stdout.trim().is_empty() => {
-                parts.push(format!(
-                    "stdout: {}",
-                    truncate_chars(&seadive_safety::redact_secrets(p.stdout.trim()), 400)
-                ));
+            ActionOutput::Process(p) => {
+                let code = p
+                    .exit_code
+                    .map_or_else(|| "unknown".to_string(), |c| c.to_string());
+                let mut proc_parts = vec![format!("exit_code={code}")];
+                if !p.stdout.trim().is_empty() {
+                    proc_parts.push(format!(
+                        "stdout: {}",
+                        truncate_chars(&seadive_safety::redact_secrets(p.stdout.trim()), 400)
+                    ));
+                }
+                if !p.stderr.trim().is_empty() {
+                    proc_parts.push(format!(
+                        "stderr: {}",
+                        truncate_chars(&seadive_safety::redact_secrets(p.stderr.trim()), 300)
+                    ));
+                }
+                parts.push(proc_parts.join(" | "));
             }
             ActionOutput::Observed(obs) => {
                 let win_desc = obs.target_window.as_ref().map_or_else(
@@ -1737,5 +1850,115 @@ mod tests {
                 .as_deref(),
             Some("Profile 2")
         );
+    }
+
+    #[test]
+    fn resolves_element_id_targets_to_som_uia_and_cdp_actions() {
+        let win = window(42, "app.exe", "Demo App", true);
+        let obs = DesktopObservation {
+            active_window: Some(win.clone()),
+            target_window: Some(win),
+            windows: Vec::new(),
+            focused_element: None,
+            tree: vec![seadive_core::UiTreeNode {
+                depth: 1,
+                element: seadive_core::UiElementInfo {
+                    runtime_id: vec![9, 8],
+                    name: "OK".to_string(),
+                    automation_id: "okBtn".to_string(),
+                    class_name: "Button".to_string(),
+                    control_type: 50000,
+                    control_type_name: "Button".to_string(),
+                    bounding_rect: Rect {
+                        left: 10,
+                        top: 20,
+                        right: 60,
+                        bottom: 44,
+                    },
+                    is_enabled: true,
+                    is_offscreen: false,
+                    has_keyboard_focus: false,
+                    pid: 1,
+                },
+            }],
+            uia_error: None,
+            capture: None,
+            timestamp_ms: 0,
+        };
+        let mut ctx = seadive_intelligence::build_compact_context("demo", &obs, &[], 8, None);
+        ctx.som_marks.push(CompactSomMark {
+            id: 1,
+            source: "icon".to_string(),
+            label: "Gear".to_string(),
+            rect: Rect {
+                left: 100,
+                top: 100,
+                right: 120,
+                bottom: 120,
+            },
+            center: ScreenPoint { x: 110, y: 110 },
+        });
+        ctx.browser = Some(seadive_intelligence::CompactBrowserContext {
+            port: 9222,
+            target_id: "tab-9".to_string(),
+            title: "Web".to_string(),
+            url: "https://example.com".to_string(),
+            page_state: None,
+            elements: vec![seadive_intelligence::CompactBrowserElement {
+                id: None,
+                selector: "#search".to_string(),
+                tag: "input".to_string(),
+                role: "textbox".to_string(),
+                label: "Search".to_string(),
+                text: String::new(),
+                input_type: "text".to_string(),
+            }],
+        });
+        seadive_intelligence::assign_unified_element_ids(&mut ctx);
+
+        let mut steps = vec![
+            step(
+                1,
+                ActionKind::Click {
+                    target: ActionTarget::ElementId(1),
+                    button: seadive_core::MouseButtonKind::Left,
+                },
+            ),
+            step(
+                2,
+                ActionKind::Click {
+                    target: ActionTarget::ElementId(2),
+                    button: seadive_core::MouseButtonKind::Left,
+                },
+            ),
+            step(
+                3,
+                ActionKind::TypeText {
+                    target: Some(ActionTarget::ElementId(3)),
+                    text: "rust".to_string(),
+                },
+            ),
+        ];
+        resolve_element_id_targets(&mut steps, &ctx, &obs);
+
+        assert!(matches!(
+            steps[0].action,
+            ActionKind::Click {
+                target: ActionTarget::ScreenPoint(ScreenPoint { x: 110, y: 110 }),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &steps[1].action,
+            ActionKind::Click {
+                target: ActionTarget::UiaElement(u),
+                ..
+            } if u.runtime_id == [9, 8]
+        ));
+        assert!(matches!(
+            &steps[2].action,
+            ActionKind::BrowserType { endpoint_port: 9222, selector, text, .. }
+                if selector == "#search" && text == "rust"
+        ));
     }
 }

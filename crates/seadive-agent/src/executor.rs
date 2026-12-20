@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::AgentError;
-use crate::helpers::summarize_process_error;
 use crate::system::{
     FilesystemScope, FsEntry, LaunchedApp, ProcessResult, launch_application,
     run_controlled_process,
@@ -134,16 +133,8 @@ impl ActionExecutor for DesktopExecutor {
                         &cancel_blocking,
                     )
                     .await?;
-                    if result.exit_code != Some(0) {
-                        let brief = summarize_process_error(&result.stderr, &result.stdout);
-                        return Err(AgentError::Failure {
-                            class: FailureClass::Fatal,
-                            detail: format!(
-                                "process `{executable}` exited with {:?}: {brief}",
-                                result.exit_code
-                            ),
-                        });
-                    }
+                    // Return exit_code/stdout/stderr directly so tools like findstr/rg/robocopy
+                    // (which use non-zero exit codes meaningfully) do not trigger false fatal turns.
                     return Ok(ActionOutput::Process(result));
                 }
                 ActionKind::BrowserNavigate { .. }
@@ -540,6 +531,10 @@ pub(crate) fn resolve_desktop_point(
             class: FailureClass::Fatal,
             detail: "BrowserDom targets require browser CDP actions".to_string(),
         }),
+        ActionTarget::ElementId(id) => Err(AgentError::Failure {
+            class: FailureClass::ValidationFailed,
+            detail: format!("unresolved element_id #{id}"),
+        }),
     }
 }
 
@@ -551,7 +546,21 @@ fn click_target(
     match target {
         ActionTarget::ScreenPoint(pt) => click_screen(*pt, btn)?,
         ActionTarget::WindowPoint(pt) => click_window_point(*pt, btn)?,
-        ActionTarget::UiaElement(_) => {
+        ActionTarget::UiaElement(ui_ref) => {
+            if btn == MouseButton::Left {
+                match uia.invoke(ui_ref) {
+                    Ok(_) => return Ok(()),
+                    Err(DesktopError::PatternUnsupported { .. }) => {
+                        if uia.select(ui_ref).is_ok() {
+                            return Ok(());
+                        }
+                    }
+                    Err(DesktopError::ElementUnavailable { .. }) => {
+                        // Fall through to coordinate lookup only if invoke failed due to missing pattern/UI proxy.
+                    }
+                    Err(other) => return Err(other.into()),
+                }
+            }
             let center = resolve_desktop_point(uia, target)?;
             click_screen(center, btn)?;
         }
@@ -562,6 +571,12 @@ fn click_target(
             return Err(AgentError::Failure {
                 class: FailureClass::Fatal,
                 detail: "BrowserDom targets require browser CDP actions".to_string(),
+            });
+        }
+        ActionTarget::ElementId(id) => {
+            return Err(AgentError::Failure {
+                class: FailureClass::ValidationFailed,
+                detail: format!("unresolved element_id #{id}"),
             });
         }
     }

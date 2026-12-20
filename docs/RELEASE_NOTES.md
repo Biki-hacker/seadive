@@ -1,50 +1,59 @@
-# Seadive v0.1.2
+# Seadive v0.1.3
 
-Release **v0.1.2** adds an independent custom agent cursor, provider- and
-model-specific thinking modes across all 10 built-in providers, clickable
-always-on-top overlays with global hotkeys, global notch shortcuts, persisted
-approval mode, primary Chrome profile launching, GUI/CLI GitHub self-updates,
-and stability hardening across Intel, AMD, and ARM64 Windows PCs.
+Release **v0.1.3** focuses on agent execution speed, targeting reliability, and
+Windows GUI GPU stability—adding parallel wave execution, unified `element_id`
+targeting, native `SendInput` mouse actuation, event-driven browser navigation
+and window waiting, faster UIA tree queries, and automatic `wgpu` → `glow`
+crash recovery.
 
-## What's new in v0.1.2
+## What's new in v0.1.3
 
-- **Independent custom agent cursor (`assets/cursor.png`):** Seadive renders its
-  own click-through pointer with a click ripple and dispatches background mouse
-  messages (`PostMessageW`) so your physical OS cursor stays unbothered.
-- **Provider- and model-specific thinking modes:** Supports `auto`, `off`,
-  `minimal`, `low`, `medium`, `high`, and `xhigh` mapped accurately for OpenAI,
-  Google Gemini, Anthropic Claude, OpenRouter, Groq, DeepSeek, Mistral AI, xAI
-  (Grok), Together AI, and local Ollama, with automatic fallback if a model
-  rejects thinking fields.
-- **Interactive always-on-top overlays & global hotkeys:** Annotation overlays
-  and centered Yes/No confirmation cards stay strictly topmost, include
-  clickable **Turn Off**, **Yes**, and **No** buttons on a non-click-through
-  sibling control bar (keeping highlight shapes click-through), and work while
-  Seadive is unfocused or minimized (`Ctrl+Alt+X` turn off, `Ctrl+Alt+Y` yes,
-  `Ctrl+Alt+N` no).
-- **Global notch shortcuts:** All four floating Hands-Free notch buttons now
-  have global shortcuts while visible: `Ctrl+Alt+M` (Mute), `Ctrl+Alt+P`
-  (Pause/Resume), `Ctrl+Alt+S` (Stop), and `Ctrl+Alt+T` (Toggle Type input).
-- **Remembered approval mode:** Both CLI (`seadive` / `seadive ui` /
-  `seadive ask`) and GUI now persist and restore your last selected approval
-  mode in `%APPDATA%\Seadive\config.toml` (`[preferences].approval_mode`).
-- **Primary logged-in Chrome profile:** Launching Chrome (or other Chromium
-  browsers) now reads `Local State` to open the requested profile—or the
-  primary logged-in profile—instead of guest mode or a blank Seadive profile.
-- **GitHub Releases self-updater (GUI & CLI) + CLI `F3` Settings:**
-  - Checks `Biki-hacker/seadive` releases with SHA-256 verification against
-    `SHA256SUMS.txt` and safe Windows `.new`/`.old` binary replacement.
-  - GUI Settings includes auto-check on startup, manual check/install, updates
-    `seadive.exe` alongside the GUI when installed, and displays a **Restart
-    App** button in the top header bar left of the model name card.
-  - `seadive update [--check]` provides CLI updates directly, and **`F3`** now
-    opens **Settings** (including Moonshine STT download/preload, thinking mode,
-    approval mode, runtime tuning, and updater controls) in both TUI and GUI.
-- **Stability & Intel/AMD/ARM64 hardening:** Moved lazy COM/UIA initialization
-  off the GUI thread, stopped worker-thread panics from freezing the UI with a
-  modal dialog, gated transparent `wgpu` Mica to Windows 11 (build 22000+), and
-  hardened ONNX Runtime thread spinning and CPU affinity fallback across Intel,
-  AMD, and ARM64 hosts.
+- **Parallel wave execution & faster turn loop:** Independent plan steps (such
+  as app launches, non-conflicting filesystem operations, and distinct browser
+  tabs) now run in concurrent waves while preserving safety checks, barriers,
+  and output order. Start Menu app lookups overlap with observation, screenshot
+  downscaling overlaps with OCR/ONNX Set-of-Marks grounding, and stuck-loop
+  thresholds are tightened (`3` repeated plans, `3` consecutive failures, `2`
+  vision-only retries).
+- **Unified `element_id` targeting:** Assigns non-overlapping integer IDs
+  across Set-of-Marks detections, UIA elements, and CDP DOM elements
+  (expanded from `32` to `96` DOM elements). Actions targeting a DOM
+  `element_id` automatically route to CDP browser actions, and UIA/SoM IDs
+  resolve cleanly in execution and annotation overlays.
+- **Native `SendInput` mouse actuation & UIA Invoke-first clicks:** Switches
+  mouse clicking, dragging, and scrolling to native `SendInput` with
+  multi-monitor virtual-desktop absolute coordinates
+  (`MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_ABSOLUTE`) and shorter key-combo
+  dwell (`15 ms`). Left-clicks on `UiaElement` targets try UIA `Invoke` (then
+  `Select`) before falling back to screen coordinates.
+- **Faster Windows observation & event-driven waits:** UIA tree walks use a
+  single cross-process `FindAllBuildCache` query for interactive controls before
+  falling back to BFS, secondary-monitor windows skip unnecessary primary
+  monitor captures, launched app waits use `SetWinEventHook` instead of blind
+  sleep polling, and executable lookup checks Windows `App Paths` registry keys.
+- **Event-driven CDP navigation & Chrome 136+ profile handling:** Subscribes to
+  `Page.enable` load events (`Page.loadEventFired`,
+  `Page.domContentEventFired`, `Page.frameStoppedLoading`) instead of tight
+  `Runtime.evaluate` polling. When CDP is enabled, Chromium launches with
+  Seadive's persistent automation `--user-data-dir` and
+  `--remote-debugging-port` (required on Chrome 136+), while still stripping
+  `--guest` and falling back to the primary logged-in profile when CDP is off.
+- **Non-fatal `run_process` exit codes:** Returns `exit_code`, `stdout`, and
+  `stderr` directly to the planner so commands with meaningful non-zero codes
+  (such as `findstr`, `rg`, and `robocopy`) no longer trigger false fatal turn
+  failures.
+- **GUI GPU adapter selection & automatic `glow` fallback:** Prefers DirectX 12
+  integrated GPUs first (then discrete DX12, Vulkan, GL, and WARP) to avoid
+  hybrid-GPU Vulkan device-lost errors. Logs `wgpu` device-lost diagnostics and
+  records `wgpu_fallback_version` in GUI preferences so future `Auto` launches
+  on the same version switch to `glow` after a `wgpu` renderer panic.
+- **LLM latency, prompt caching & parser ergonomics:** Streams chat request JSON
+  directly without cloning screenshot bytes into a `serde_json::Value` tree,
+  offloads PNG encoding with `tokio::task::block_in_place`, adds Anthropic
+  ephemeral `cache_control` for system prompts (with automatic downgrade if
+  rejected), adds a compact strict-schema turn prompt, and normalizes common
+  model shorthands (`keys` strings, bare `{x,y}` targets, `element_id`, and
+  action aliases).
 
 ## Download assets
 
@@ -61,16 +70,9 @@ The GitHub Release publishes:
 - Target platform: Windows 10 (1903+) / Windows 11 x64 (compatible with Intel,
   AMD, and Windows ARM64 x64 emulation) with Microsoft Visual C++ 2015–2022
   Redistributable (x64).
-- Desktop GUI uses `eframe/wgpu` (DirectX 12 native on Windows with
-  Vulkan/GL/WARP fallback) and automatically falls back to `glow` (OpenGL) if
-  needed (`SEADIVE_GUI_RENDERER=wgpu|glow` overrides).
-- Pure background `PostMessageW` mouse dispatch avoids moving your physical
-  cursor; elevated/UIPI apps or raw-input canvases that ignore synthetic
-  `WM_MOUSE*` messages cannot be driven without a kernel virtual pointer driver
-  or moving the OS cursor.
-- Chrome 136+ blocks `--remote-debugging-port` on the default `User Data`
-  directory, so launching your logged-in profile uses UIA/vision fallback
-  unless CDP is already running on a custom profile.
+- Desktop GUI uses `eframe/wgpu` (preferring DirectX 12 integrated GPU, then
+  discrete DX12, Vulkan, GL, and WARP) and automatically falls back to `glow`
+  (OpenGL) if needed (`SEADIVE_GUI_RENDERER=wgpu|glow` overrides).
 - The Moonshine speech model is downloaded separately on demand via `F3`
   Settings (`seadive voice download`); it is not bundled with the executables.
 - Review the repository's [safety and privacy guidance](https://github.com/Biki-hacker/seadive#safety-and-privacy)

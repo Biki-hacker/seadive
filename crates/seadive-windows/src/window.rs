@@ -15,14 +15,18 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Accessibility::{AccessibleObjectFromWindow, IAccessible};
-use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, OBJID_CLIENT,
-    SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    WS_EX_TRANSPARENT,
+use windows::Win32::UI::Accessibility::{
+    AccessibleObjectFromWindow, HWINEVENTHOOK, IAccessible, SetWinEventHook, UnhookWinEvent,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    MSG, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    TranslateMessage, WS_EX_TRANSPARENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
 
 use crate::dpi::hwnd_dpi;
@@ -523,6 +527,109 @@ pub fn cursor_position() -> Result<ScreenPoint, DesktopError> {
     Ok(ScreenPoint { x: pt.x, y: pt.y })
 }
 
+std::thread_local! {
+    static WIN_EVENT_FIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn window_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    // Only wake on top-level window show/foreground events (OBJID_WINDOW == 0, CHILDID_SELF == 0).
+    if id_object == 0 && id_child == 0 {
+        WIN_EVENT_FIRED.with(|flag| flag.set(true));
+    }
+}
+
+struct HookGuard(HWINEVENTHOOK);
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: Unhooks the hook registered on this thread by `SetWinEventHook`.
+            unsafe {
+                let _ = UnhookWinEvent(self.0);
+            }
+        }
+    }
+}
+
+/// Blocks up to `timeout` until Windows signals a top-level window foreground or show event
+/// (`SetWinEventHook` out-of-context), avoiding blind sleep polling after launching apps.
+/// Returns `true` when an OS window event arrived before timeout.
+pub fn wait_for_window_event(timeout: std::time::Duration) -> bool {
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const EVENT_OBJECT_SHOW: u32 = 0x8002;
+    const WAIT_TIMEOUT_RC: u32 = 258;
+
+    let deadline = std::time::Instant::now() + timeout;
+    WIN_EVENT_FIRED.with(|flag| flag.set(false));
+
+    // SAFETY: Registers thread-local out-of-context WinEvent hooks; `HookGuard` unhooks on drop.
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(window_event_proc),
+            0,
+            0,
+            flags,
+        )
+    };
+    let show_hook = unsafe {
+        SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            None,
+            Some(window_event_proc),
+            0,
+            0,
+            flags,
+        )
+    };
+    let _fg_guard = HookGuard(fg_hook);
+    let _show_guard = HookGuard(show_hook);
+
+    if fg_hook.0.is_null() && show_hook.0.is_null() {
+        std::thread::sleep(timeout.min(std::time::Duration::from_millis(25)));
+        return false;
+    }
+
+    loop {
+        if WIN_EVENT_FIRED.with(std::cell::Cell::get) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let wait_ms = remaining.as_millis().clamp(1, 500) as u32;
+        // SAFETY: Waits for queued WinEvent messages on this thread without busy spinning.
+        let rc = unsafe { MsgWaitForMultipleObjects(None, false, wait_ms, QS_ALLINPUT) };
+        let mut msg = MSG::default();
+        // SAFETY: Drains queued messages so WinEvent callbacks fire synchronously.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if WIN_EVENT_FIRED.with(std::cell::Cell::get) {
+            return true;
+        }
+        if rc.0 == WAIT_TIMEOUT_RC {
+            return false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::enumerate_desktop_icons;
@@ -534,5 +641,12 @@ mod tests {
             assert!(!icon.name.is_empty());
             assert!(icon.rect.is_valid(), "invalid icon rect: {icon:?}");
         }
+    }
+
+    #[test]
+    fn wait_for_window_event_returns_boundedly_on_timeout() {
+        let t0 = std::time::Instant::now();
+        let _ = super::wait_for_window_event(std::time::Duration::from_millis(30));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(500));
     }
 }

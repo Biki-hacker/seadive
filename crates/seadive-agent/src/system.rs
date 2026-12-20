@@ -7,7 +7,7 @@ use seadive_core::{CoreError, FailureClass};
 use seadive_runtime::CancelToken;
 use seadive_windows::{
     activate_start_app, fixed_non_system_drive_roots, is_uri_scheme_registered,
-    list_start_apps_shared, match_start_app, resolve_browser_executable,
+    list_start_apps_shared, match_start_app, resolve_app_path_registry, resolve_browser_executable,
     resolve_known_folder_executable, shell_open_target, suggest_start_apps,
 };
 use tokio::io::AsyncReadExt;
@@ -682,28 +682,11 @@ fn filter_cdp_args(exe_path: &Path, args: &[String], supports_cdp_flags: bool) -
             .cloned()
             .collect();
     }
-    // Never launch Chromium in guest mode or with a blank Seadive profile dir; use the real logged-in profile.
-    let uses_blank_seadive_profile = args.iter().any(|a| {
-        let lower = a.to_ascii_lowercase();
-        lower.starts_with("--user-data-dir=")
-            && (lower.contains(r"\seadive\chrome-profile")
-                || lower.contains("/seadive/chrome-profile"))
-    });
+    // Keep explicit `--user-data-dir` + `--remote-debugging-port` intact because Chrome 136+
+    // ignores remote debugging on the default User Data directory. Only strip `--guest`.
     let mut out: Vec<String> = args
         .iter()
-        .filter(|a| {
-            let lower = a.to_ascii_lowercase();
-            if lower == "--guest" {
-                return false;
-            }
-            if uses_blank_seadive_profile
-                && (lower.starts_with("--user-data-dir=")
-                    || lower.starts_with("--remote-debugging-port="))
-            {
-                return false;
-            }
-            true
-        })
+        .filter(|a| !a.eq_ignore_ascii_case("--guest"))
         .cloned()
         .collect();
     let has_profile_flag = out
@@ -881,6 +864,23 @@ pub fn launch_application(
                 && !trimmed.contains('\\')
                 && !trimmed.contains('/') =>
         {
+            if let Some(reg_exe) = resolve_app_path_registry(trimmed) {
+                let mut reg_cmd = std::process::Command::new(&reg_exe);
+                reg_cmd.args(filter_cdp_args(
+                    &reg_exe,
+                    args,
+                    is_chromium_exe_path(&reg_exe),
+                ));
+                if let Some(dir) = &cwd {
+                    reg_cmd.current_dir(dir);
+                }
+                if let Ok(child) = reg_cmd.spawn() {
+                    return Ok(LaunchedApp {
+                        pid: child.id(),
+                        executable: reg_exe.to_string_lossy().into_owned(),
+                    });
+                }
+            }
             resolve_and_activate_start_app(trimmed, args, cwd.as_deref())
         }
         Err(e) => Err(AgentError::Failure {

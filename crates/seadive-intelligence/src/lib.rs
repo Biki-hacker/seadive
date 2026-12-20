@@ -28,8 +28,9 @@ pub use catalog::{
 
 pub use context::{
     CompactBrowserContext, CompactBrowserElement, CompactContext, CompactElement, CompactSomMark,
-    CompactWindow, build_compact_context, build_compact_context_with_analysis,
-    downscale_frame_for_vlm, encode_frame_png_bytes, encode_frame_png_data_url,
+    CompactWindow, assign_unified_element_ids, build_compact_context,
+    build_compact_context_with_analysis, downscale_frame_for_vlm, encode_frame_png_bytes,
+    encode_frame_png_data_url,
 };
 pub use error::IntelligenceError;
 pub use mock::MockProvider;

@@ -19,10 +19,11 @@ use seadive_core::{
 use seadive_intelligence::{
     AnnotationStyle, CompactSomMark, FastPathIntent, IconDetectSession, IntelligenceError,
     IntelligenceProvider, ObservationPlan, PreResolvedApp, PreResolvedBrowser, SteeringCommand,
-    UiSection, WindowControlKind, analyze_prompt, build_compact_context_with_analysis,
-    compute_icon_dhash, compute_ink_change_summary, downscale_frame_for_vlm, ground_prompt,
-    paint_som_marks_scaled_in_place, paint_vision_telemetry_grid_scaled_in_place,
-    parse_steering_command, verify_strokes_against_pixels,
+    UiSection, WindowControlKind, analyze_prompt, assign_unified_element_ids,
+    build_compact_context_with_analysis, compute_icon_dhash, compute_ink_change_summary,
+    downscale_frame_for_vlm, ground_prompt, paint_som_marks_scaled_in_place,
+    paint_vision_telemetry_grid_scaled_in_place, parse_steering_command,
+    verify_strokes_against_pixels,
 };
 use seadive_memory::MemoryStore;
 use seadive_perception::compute_frame_diff_bbox;
@@ -557,17 +558,30 @@ impl crate::orchestrator::Orchestrator {
                     ..Default::default()
                 }
             };
-            let mut snapshot = match observer
-                .observe_with_plan(
-                    turn,
-                    &turn_obs_plan,
-                    force_vision_this_turn,
-                    effective_prefer_dom,
-                    prefer_full_monitor_this_turn,
-                    cancel,
-                )
-                .await
-            {
+            // Overlap Start Menu app lookup with desktop/browser observation when a local app is requested.
+            let observe_fut = observer.observe_with_plan(
+                turn,
+                &turn_obs_plan,
+                force_vision_this_turn,
+                effective_prefer_dom,
+                prefer_full_monitor_this_turn,
+                cancel,
+            );
+            let app_lookup_fut = async {
+                if let Some(app_q) = prelaunch_app_query {
+                    let q = app_q.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        match_installed_start_app(&q).ok().flatten()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                } else {
+                    None
+                }
+            };
+            let (obs_res, prefetched_start_entry) = tokio::join!(observe_fut, app_lookup_fut);
+            let mut snapshot = match obs_res {
                 Ok(s) => s,
                 Err(err) => {
                     let final_state = if err.failure_class() == FailureClass::Cancelled {
@@ -607,13 +621,7 @@ impl crate::orchestrator::Orchestrator {
                 {
                     resolved_app_open_win = Some((w.id, w.title.clone(), w.is_foreground));
                 } else {
-                    let q = app_q.to_string();
-                    resolved_app_start_entry = tokio::task::spawn_blocking(move || {
-                        match_installed_start_app(&q).ok().flatten()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
+                    resolved_app_start_entry = prefetched_start_entry;
                 }
             }
 
@@ -1041,6 +1049,7 @@ impl crate::orchestrator::Orchestrator {
             )
             .await;
             recent_window.extend(desktop_hints);
+            // Surface resolved app/browser strictly via `ctx.preprocess` (no duplicate recent_results lines).
             let pre_resolved_browser =
                 resolved_browser_info
                     .as_ref()
@@ -1050,38 +1059,22 @@ impl crate::orchestrator::Orchestrator {
                         supports_cdp: browser.supports_cdp,
                         is_default: browser.is_default,
                     });
-            if let Some(browser) = &resolved_browser_info {
-                recent_window.push(format!(
-                    "resolved_browser: name=\"{}\" executable=\"{}\" supports_cdp={} is_default={}",
-                    browser.name,
-                    browser.executable.display(),
-                    browser.supports_cdp,
-                    browser.is_default
-                ));
-            }
             let pre_resolved_app = if let Some((win_id, ref win_title, _)) = resolved_app_open_win {
-                recent_window.push(format!(
-                    "resolved_app: already_open window_id={win_id} title=\"{win_title}\""
-                ));
                 Some(PreResolvedApp {
                     name: win_title.clone(),
                     aumid: None,
                     window_id: Some(win_id.0 as i64),
                     already_open: true,
                 })
-            } else if let Some(entry) = &resolved_app_start_entry {
-                recent_window.push(format!(
-                    "resolved_app: installed name=\"{}\" aumid=\"{}\"",
-                    entry.name, entry.aumid
-                ));
-                Some(PreResolvedApp {
-                    name: entry.name.clone(),
-                    aumid: Some(entry.aumid.clone()),
-                    window_id: None,
-                    already_open: false,
-                })
             } else {
-                None
+                resolved_app_start_entry
+                    .as_ref()
+                    .map(|entry| PreResolvedApp {
+                        name: entry.name.clone(),
+                        aumid: Some(entry.aumid.clone()),
+                        window_id: None,
+                        already_open: false,
+                    })
             };
             if analysis.requires_annotation {
                 let style_tag = match analysis.annotation_style {
@@ -1101,14 +1094,19 @@ impl crate::orchestrator::Orchestrator {
             if snapshot.browser.is_none()
                 && let Some(browser) = &resolved_browser_info
                 && browser.supports_cdp
-                && let Some(profile_dir) = crate::helpers::resolve_chromium_profile_directory(
-                    &browser.executable,
-                    Some(instruction),
-                )
             {
-                recent_window.push(format!(
-                    "optional_browser_launch_args: --profile-directory={profile_dir}"
-                ));
+                let cdp_args = build_browser_launch_args(
+                    &browser.executable,
+                    true,
+                    config,
+                    None,
+                    Some(instruction),
+                );
+                if !cdp_args.is_empty()
+                    && let Ok(args_json) = serde_json::to_string(&cdp_args)
+                {
+                    recent_window.push(format!("optional_browser_launch_args: {args_json}"));
+                }
             }
 
             let raw_snapshot_for_diff = snapshot
@@ -1206,9 +1204,14 @@ impl crate::orchestrator::Orchestrator {
                 .and_then(|w| w.process_name.clone());
 
             let mut reused_cached_som: Option<(Vec<CompactSomMark>, Vec<UiSection>)> = None;
-            if let Some((raw_f, raw_origin)) = &raw_snapshot_for_diff {
+            let raw_diff_thumb = raw_snapshot_for_diff
+                .as_ref()
+                .map(|(raw_f, _)| downscale_frame_for_vlm(raw_f, 480));
+            if let Some((_, raw_origin)) = &raw_snapshot_for_diff
+                && let Some((thumb, dsx, dsy)) = &raw_diff_thumb
+            {
                 if let Some(prev) = prev_frame_cache.as_ref() {
-                    let (diff, diff_bbox) = compute_frame_diff_bbox(&prev.frame, raw_f);
+                    let (diff, diff_bbox) = compute_frame_diff_bbox(&prev.frame, thumb);
                     if !diff.dimension_changed
                         && *raw_origin == prev.origin
                         && diff.change_ratio < 0.0005
@@ -1216,10 +1219,18 @@ impl crate::orchestrator::Orchestrator {
                         recent_window.push("screen_delta: unchanged_since_last_turn".to_string());
                         reused_cached_som = Some((prev.som_marks.clone(), prev.sections.clone()));
                     } else if let Some(bbox) = diff_bbox {
-                        let abs_l = raw_origin.x.saturating_add(bbox.left);
-                        let abs_t = raw_origin.y.saturating_add(bbox.top);
-                        let abs_r = raw_origin.x.saturating_add(bbox.right);
-                        let abs_b = raw_origin.y.saturating_add(bbox.bottom);
+                        let abs_l = raw_origin
+                            .x
+                            .saturating_add((f64::from(bbox.left) * *dsx).floor() as i32);
+                        let abs_t = raw_origin
+                            .y
+                            .saturating_add((f64::from(bbox.top) * *dsy).floor() as i32);
+                        let abs_r = raw_origin
+                            .x
+                            .saturating_add((f64::from(bbox.right) * *dsx).ceil() as i32);
+                        let abs_b = raw_origin
+                            .y
+                            .saturating_add((f64::from(bbox.bottom) * *dsy).ceil() as i32);
                         recent_window.push(format!(
                             "screen_delta: changed_rect=[{abs_l},{abs_t}..{abs_r},{abs_b}] ({:.1}%)",
                             diff.change_ratio * 100.0
@@ -1259,6 +1270,7 @@ impl crate::orchestrator::Orchestrator {
             };
             let mut vlm_scale = (1.0f64, 1.0f64);
             if let Some((raw_f, raw_orig)) = raw_snapshot_for_diff.as_ref() {
+                let mut pre_scaled: Option<(seadive_core::CapturedFrame, f64, f64)> = None;
                 if config.som_enabled {
                     if let Some((cached_marks, cached_sections)) = reused_cached_som {
                         if !cached_marks.is_empty() {
@@ -1273,16 +1285,23 @@ impl crate::orchestrator::Orchestrator {
                         let data_dir = config.data_dir.clone();
                         let mut sess_slot = icon_session.take();
                         let labels_for_som = cached_icon_labels.clone();
+                        // Run frame downscaling concurrently with OCR/ONNX SoM grounding.
                         let enriched = tokio::task::spawn_blocking(move || {
-                            let _ = enrich_context_with_som_shared(
-                                &mut ctx,
-                                &frame_shared,
-                                origin,
-                                data_dir.as_deref(),
-                                &mut sess_slot,
-                                &labels_for_som,
-                            );
-                            (ctx, sess_slot)
+                            let scale_res = std::thread::scope(|scope| {
+                                let fs = &frame_shared;
+                                let downscale_handle =
+                                    scope.spawn(move || downscale_frame_for_vlm(fs, 1568));
+                                let _ = enrich_context_with_som_shared(
+                                    &mut ctx,
+                                    fs,
+                                    origin,
+                                    data_dir.as_deref(),
+                                    &mut sess_slot,
+                                    &labels_for_som,
+                                );
+                                downscale_handle.join().ok()
+                            });
+                            (ctx, sess_slot, scale_res)
                         })
                         .await
                         .map_err(|e| AgentError::Failure {
@@ -1290,9 +1309,10 @@ impl crate::orchestrator::Orchestrator {
                             detail: format!("SoM grounding task panicked: {e}"),
                         });
                         match enriched {
-                            Ok((updated_ctx, updated_sess)) => {
+                            Ok((updated_ctx, updated_sess, scale_res)) => {
                                 ctx = updated_ctx;
                                 icon_session = updated_sess;
+                                pre_scaled = scale_res;
                             }
                             Err(err) => {
                                 return AgentLoopReport {
@@ -1308,13 +1328,18 @@ impl crate::orchestrator::Orchestrator {
                         }
                     }
                 }
-                prev_frame_cache = Some(PrevFrameCache {
-                    frame: Arc::clone(raw_f),
-                    origin: *raw_orig,
-                    som_marks: ctx.som_marks.clone(),
-                    sections: ctx.sections.clone(),
-                });
-                let (mut scaled, sx, sy) = downscale_frame_for_vlm(raw_f, 1568);
+                if let Some((thumb, _, _)) = raw_diff_thumb {
+                    prev_frame_cache = Some(PrevFrameCache {
+                        frame: thumb,
+                        origin: *raw_orig,
+                        som_marks: ctx.som_marks.clone(),
+                        sections: ctx.sections.clone(),
+                    });
+                }
+                let (mut scaled, sx, sy) = match pre_scaled {
+                    Some(res) => res,
+                    None => downscale_frame_for_vlm(raw_f, 1568),
+                };
                 vlm_scale = (sx, sy);
                 if !ctx.som_marks.is_empty() {
                     paint_som_marks_scaled_in_place(&mut scaled, *raw_orig, &ctx.som_marks, sx, sy);
@@ -1354,6 +1379,7 @@ impl crate::orchestrator::Orchestrator {
                 suppress_next_vision = true;
             }
             ctx = ctx.with_preprocess(final_pre.clone());
+            assign_unified_element_ids(&mut ctx);
 
             // Re-check pause/steering that arrived during observation/SoM before calling the LLM.
             match control.wait_if_paused_or_steered().await {
@@ -1578,6 +1604,7 @@ impl crate::orchestrator::Orchestrator {
             }
 
             summary = turn_plan.summary.clone();
+            resolve_element_id_targets(&mut turn_plan.steps, &ctx, &snapshot.observation);
             emit(AgentEvent::Planned {
                 turn,
                 done: turn_plan.done,
@@ -3052,10 +3079,11 @@ async fn wait_for_launched_app_window(
         if remaining.is_zero() {
             return None;
         }
+        let wait_for = remaining.min(Duration::from_millis(120));
         tokio::select! {
             biased;
             () = cancel.cancelled() => return None,
-            () = tokio::time::sleep(Duration::from_millis(25).min(remaining)) => {}
+            _ = tokio::task::spawn_blocking(move || seadive_windows::wait_for_window_event(wait_for)) => {}
         }
     }
 }

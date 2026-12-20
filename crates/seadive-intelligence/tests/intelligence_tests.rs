@@ -557,6 +557,7 @@ async fn turn_plan_validation_redacts_browser_context_and_steps_through_turns() 
             url: "https://mail.google.com/?bearer=abc".to_string(),
             page_state: Some("media: playing sk-1234567890abcdef".to_string()),
             elements: vec![CompactBrowserElement {
+                id: None,
                 selector: "[aria-label=\"Compose\"]".to_string(),
                 tag: "div".to_string(),
                 role: "button".to_string(),
@@ -1471,6 +1472,7 @@ fn benchmark_vlm_downscale_and_png_encoding_realistic_ui() {
 
     // 3. Verify compact JSON omits empty default fields while round-tripping losslessly.
     let el = seadive_intelligence::CompactElement {
+        id: None,
         name: "Submit".to_string(),
         automation_id: String::new(),
         control_type: 50000,
@@ -1654,4 +1656,115 @@ fn provider_and_model_specific_thinking_modes_map_accurately() {
     // 10. Ollama (Local)
     let (_, b) = check("http://localhost:11434/v1", "qwen3:8b", Off, true);
     assert_eq!(b["reasoning_effort"], "none");
+}
+
+#[test]
+fn parser_accepts_dumb_model_shorthands_and_extra_turn_commentary() {
+    let raw = r##"{
+        "thought": "Need to click and copy",
+        "done": false,
+        "summary": "Click and copy",
+        "steps": [
+            {"action": "left_click", "x": 120, "y": 240},
+            {"action": "click", "target": {"x": 300, "y": 400}},
+            {"action": "hotkey", "keys": "ctrl+c"},
+            {"action": "dom_click", "endpoint_port": 9222, "selector": "#save"},
+            {"action": "click", "element_id": 7}
+        ]
+    }"##;
+    let plan = parse_and_validate_turn_plan(raw).expect("shorthand turn plan must parse");
+    assert_eq!(plan.steps.len(), 5);
+    assert!(matches!(
+        &plan.steps[0].action,
+        ActionKind::Click {
+            target: seadive_core::ActionTarget::ScreenPoint(p),
+            ..
+        } if p.x == 120 && p.y == 240
+    ));
+    assert!(matches!(
+        &plan.steps[1].action,
+        ActionKind::Click {
+            target: seadive_core::ActionTarget::ScreenPoint(p),
+            ..
+        } if p.x == 300 && p.y == 400
+    ));
+    assert!(matches!(
+        &plan.steps[2].action,
+        ActionKind::PressKey { keys } if keys == &["ctrl", "c"]
+    ));
+    assert!(matches!(
+        &plan.steps[3].action,
+        ActionKind::BrowserClick { selector, .. } if selector == "#save"
+    ));
+    assert!(matches!(
+        &plan.steps[4].action,
+        ActionKind::Click {
+            target: seadive_core::ActionTarget::ElementId(7),
+            ..
+        }
+    ));
+
+    // Unified ID assignment continues cleanly past existing SoM mark IDs.
+    let mut ctx = build_compact_context(
+        "click save",
+        &DesktopObservation {
+            active_window: None,
+            target_window: None,
+            windows: Vec::new(),
+            focused_element: None,
+            tree: Vec::new(),
+            uia_error: None,
+            capture: None,
+            timestamp_ms: 0,
+        },
+        &[],
+        4,
+        None,
+    );
+    ctx.som_marks.push(seadive_intelligence::CompactSomMark {
+        id: 5,
+        source: "icon".to_string(),
+        label: "Icon".to_string(),
+        rect: seadive_core::Rect {
+            left: 1,
+            top: 1,
+            right: 20,
+            bottom: 20,
+        },
+        center: seadive_core::ScreenPoint { x: 10, y: 10 },
+    });
+    ctx.elements.push(seadive_intelligence::CompactElement {
+        id: None,
+        name: "Save".to_string(),
+        automation_id: "save".to_string(),
+        control_type: 50000,
+        control_type_name: "Button".to_string(),
+        rect: seadive_core::Rect {
+            left: 10,
+            top: 10,
+            right: 50,
+            bottom: 30,
+        },
+        is_enabled: true,
+        has_focus: false,
+    });
+    ctx.browser = Some(CompactBrowserContext {
+        port: 9222,
+        target_id: "tab-1".to_string(),
+        title: "Test".to_string(),
+        url: "https://example.com".to_string(),
+        page_state: None,
+        elements: vec![CompactBrowserElement {
+            id: None,
+            selector: "#go".to_string(),
+            tag: "button".to_string(),
+            role: "button".to_string(),
+            label: "Go".to_string(),
+            text: "Go".to_string(),
+            input_type: String::new(),
+        }],
+    });
+    seadive_intelligence::assign_unified_element_ids(&mut ctx);
+    assert_eq!(ctx.elements[0].id, Some(6));
+    assert_eq!(ctx.browser.as_ref().unwrap().elements[0].id, Some(7));
 }

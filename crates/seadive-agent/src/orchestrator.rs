@@ -1,4 +1,7 @@
+use std::path::Path;
 use std::time::Duration;
+
+use futures_util::future::join_all;
 
 use crate::error::AgentError;
 use crate::executor::{ActionExecutor, ActionOutput};
@@ -134,7 +137,8 @@ impl Orchestrator {
             Err(err) => finish_err!(TaskState::Failed, err.to_string()),
         };
 
-        for step in &steps {
+        let waves = partition_waves(&steps);
+        for wave in waves {
             match control.wait_if_paused_or_steered().await {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -144,6 +148,129 @@ impl Orchestrator {
                 Err(err) => finish_err!(TaskState::Failed, err.to_string()),
             }
 
+            if wave.len() > 1 {
+                let mut steered_mid_wave = false;
+                step_state!(TaskState::Authorization);
+                let mut approved_steps: Vec<&ActionStep> = Vec::with_capacity(wave.len());
+                for step in &wave {
+                    if let Err(safety_err) =
+                        self.safety
+                            .authorize_cancellable(step, approver, Some(cancel))
+                    {
+                        let final_state = if cancel.is_cancelled() {
+                            TaskState::Cancelled
+                        } else {
+                            TaskState::Failed
+                        };
+                        audit.push(AuditEntry::record(
+                            task_id,
+                            step,
+                            "denied",
+                            safety_err.to_string(),
+                            false,
+                        ));
+                        finish_err!(final_state, safety_err.to_string());
+                    }
+                    approved_steps.push(step);
+                }
+
+                step_state!(TaskState::Execution);
+                let exec_futs = approved_steps.iter().map(|step| {
+                    let timeout = Duration::from_millis(step.timeout_ms.max(50));
+                    run_with_cancel_deadline(
+                        cancel,
+                        timeout,
+                        executor.execute(&step.action, cancel),
+                    )
+                });
+                let exec_results = join_all(exec_futs).await;
+
+                step_state!(TaskState::Observation);
+                step_state!(TaskState::Verification);
+
+                let verify_futs =
+                    approved_steps
+                        .iter()
+                        .zip(exec_results.iter())
+                        .map(|(step, res)| {
+                            let timeout = Duration::from_millis(step.timeout_ms.max(50));
+                            async move {
+                                if res.is_ok() {
+                                    run_with_cancel_deadline(
+                                        cancel,
+                                        timeout,
+                                        executor.verify(&step.verification, timeout),
+                                    )
+                                    .await
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        });
+                let verify_results = join_all(verify_futs).await;
+
+                let mut first_err: Option<(TaskState, String)> = None;
+                for ((step, exec_res), verify_res) in approved_steps
+                    .into_iter()
+                    .zip(exec_results)
+                    .zip(verify_results)
+                {
+                    match (exec_res, verify_res) {
+                        (Ok(output), Ok(())) => {
+                            let outcome = summarize_action_outcome(&output);
+                            outputs.push(output);
+                            audit
+                                .push(AuditEntry::record(task_id, step, "approved", outcome, true));
+                        }
+                        (Ok(_), Err(verr)) => {
+                            let st = if verr.failure_class() == FailureClass::Cancelled {
+                                TaskState::Cancelled
+                            } else {
+                                TaskState::Failed
+                            };
+                            audit.push(AuditEntry::record(
+                                task_id,
+                                step,
+                                "approved",
+                                verr.to_string(),
+                                false,
+                            ));
+                            if first_err.is_none() {
+                                first_err = Some((st, verr.to_string()));
+                            }
+                        }
+                        (Err(err), _) => {
+                            let st = if err.failure_class() == FailureClass::Cancelled {
+                                TaskState::Cancelled
+                            } else {
+                                TaskState::Failed
+                            };
+                            audit.push(AuditEntry::record(
+                                task_id,
+                                step,
+                                "approved",
+                                err.to_string(),
+                                false,
+                            ));
+                            if first_err.is_none() {
+                                first_err = Some((st, err.to_string()));
+                            }
+                        }
+                    }
+                }
+                if let Some((st, msg)) = first_err {
+                    finish_err!(st, msg);
+                }
+                if control.has_pending_steering() {
+                    steered_mid_wave = true;
+                }
+                if steered_mid_wave {
+                    break;
+                }
+                continue;
+            }
+
+            let step = wave[0];
             let mut attempt = 0usize;
             let mut steered_mid_step = false;
             loop {
@@ -424,5 +551,316 @@ impl Orchestrator {
             store.touch_workflow_last_run(&workflow.name)?;
         }
         Ok(report)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepLane<'a> {
+    Barrier,
+    Desktop,
+    Launch,
+    Process,
+    Browser {
+        port: u16,
+        target_id: Option<&'a str>,
+    },
+    Fs {
+        path: &'a Path,
+        is_write: bool,
+    },
+}
+
+fn classify_lane(action: &ActionKind) -> StepLane<'_> {
+    match action {
+        ActionKind::Wait { .. }
+        | ActionKind::Observe { .. }
+        | ActionKind::FocusWindow { .. }
+        | ActionKind::AnnotateScreen { .. } => StepLane::Barrier,
+        ActionKind::LaunchApp { .. } => StepLane::Launch,
+        ActionKind::RunProcess { .. } => StepLane::Process,
+        ActionKind::BrowserNavigate {
+            endpoint_port,
+            target_id,
+            ..
+        }
+        | ActionKind::BrowserExtract {
+            endpoint_port,
+            target_id,
+            ..
+        }
+        | ActionKind::BrowserClick {
+            endpoint_port,
+            target_id,
+            ..
+        }
+        | ActionKind::BrowserType {
+            endpoint_port,
+            target_id,
+            ..
+        } => StepLane::Browser {
+            port: *endpoint_port,
+            target_id: target_id.as_deref(),
+        },
+        ActionKind::FsList { path } | ActionKind::FsRead { path } => StepLane::Fs {
+            path: path.as_path(),
+            is_write: false,
+        },
+        ActionKind::FsWrite { path, .. } | ActionKind::FsDelete { path } => StepLane::Fs {
+            path: path.as_path(),
+            is_write: true,
+        },
+        ActionKind::MoveMouse { .. }
+        | ActionKind::Click { .. }
+        | ActionKind::DoubleClick { .. }
+        | ActionKind::Drag { .. }
+        | ActionKind::DrawCanvas { .. }
+        | ActionKind::Scroll { .. }
+        | ActionKind::MouseHold { .. }
+        | ActionKind::TypeText { .. }
+        | ActionKind::PressKey { .. }
+        | ActionKind::KeyHold { .. }
+        | ActionKind::InvokeControl { .. }
+        | ActionKind::SetControlValue { .. }
+        | ActionKind::SelectControlItem { .. } => StepLane::Desktop,
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn lanes_conflict(a: &StepLane<'_>, b: &StepLane<'_>) -> bool {
+    use StepLane::*;
+    match (a, b) {
+        (Barrier, _) | (_, Barrier) => true,
+        (Desktop, Desktop) => true,
+        (Process, Fs { .. }) | (Fs { .. }, Process) | (Process, Process) => true,
+        (
+            Browser {
+                port: p1,
+                target_id: t1,
+            },
+            Browser {
+                port: p2,
+                target_id: t2,
+            },
+        ) => p1 == p2 && (t1.is_none() || t2.is_none() || t1 == t2),
+        (
+            Fs {
+                path: p1,
+                is_write: w1,
+            },
+            Fs {
+                path: p2,
+                is_write: w2,
+            },
+        ) => (*w1 || *w2) && paths_overlap(p1, p2),
+        _ => false,
+    }
+}
+
+/// Groups consecutive steps into conflict-free waves while keeping ordering barriers exact.
+fn partition_waves(steps: &[ActionStep]) -> Vec<Vec<&ActionStep>> {
+    let mut waves: Vec<Vec<&ActionStep>> = Vec::new();
+    let mut cur_wave: Vec<&ActionStep> = Vec::new();
+    let mut cur_lanes: Vec<StepLane<'_>> = Vec::new();
+
+    for step in steps {
+        let lane = classify_lane(&step.action);
+        if matches!(lane, StepLane::Barrier) {
+            if !cur_wave.is_empty() {
+                waves.push(std::mem::take(&mut cur_wave));
+                cur_lanes.clear();
+            }
+            waves.push(vec![step]);
+            continue;
+        }
+        if cur_lanes
+            .iter()
+            .any(|existing| lanes_conflict(existing, &lane))
+        {
+            waves.push(std::mem::take(&mut cur_wave));
+            cur_lanes.clear();
+        }
+        cur_lanes.push(lane);
+        cur_wave.push(step);
+    }
+    if !cur_wave.is_empty() {
+        waves.push(cur_wave);
+    }
+    waves
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use seadive_core::{ActionId, WindowId};
+
+    use super::*;
+
+    fn mk(id: u64, action: ActionKind) -> ActionStep {
+        ActionStep {
+            id: ActionId(id),
+            action,
+            timeout_ms: 1000,
+            verification: VerificationSpec::None,
+        }
+    }
+
+    #[test]
+    fn partitions_disjoint_lanes_in_parallel_and_keeps_dependencies_serial() {
+        let steps = vec![
+            mk(
+                1,
+                ActionKind::LaunchApp {
+                    executable: "notepad.exe".to_string(),
+                    args: Vec::new(),
+                    working_dir: None,
+                },
+            ),
+            mk(
+                2,
+                ActionKind::FsWrite {
+                    path: PathBuf::from("C:/tmp/a.txt"),
+                    content: "hi".to_string(),
+                    create_dirs: false,
+                },
+            ),
+            mk(
+                3,
+                ActionKind::BrowserNavigate {
+                    endpoint_port: 9222,
+                    target_id: Some("tab-1".to_string()),
+                    url: "https://example.com".to_string(),
+                },
+            ),
+            mk(
+                4,
+                ActionKind::BrowserExtract {
+                    endpoint_port: 9222,
+                    target_id: Some("tab-2".to_string()),
+                    selector: "h1".to_string(),
+                },
+            ),
+            mk(
+                5,
+                ActionKind::BrowserClick {
+                    endpoint_port: 9222,
+                    target_id: Some("tab-1".to_string()),
+                    selector: "button".to_string(),
+                },
+            ),
+            mk(
+                6,
+                ActionKind::FsRead {
+                    path: PathBuf::from("C:/tmp/a.txt"),
+                },
+            ),
+            mk(
+                7,
+                ActionKind::RunProcess {
+                    executable: "cmd.exe".to_string(),
+                    args: vec!["/C".to_string(), "echo".to_string(), "ok".to_string()],
+                    working_dir: None,
+                },
+            ),
+            mk(
+                8,
+                ActionKind::FocusWindow {
+                    window: WindowId(10),
+                },
+            ),
+            mk(
+                9,
+                ActionKind::PressKey {
+                    keys: vec!["enter".to_string()],
+                },
+            ),
+        ];
+
+        let waves = partition_waves(&steps);
+        assert_eq!(waves.len(), 5);
+        assert_eq!(waves[0].len(), 4); // launch + fs_write(a) + nav(tab-1) + extract(tab-2)
+        assert_eq!(waves[1].len(), 2); // click(tab-1) + fs_read(a)
+        assert_eq!(waves[2].len(), 1); // run_process (conflicts with fs)
+        assert_eq!(waves[3].len(), 1); // focus_window (barrier)
+        assert_eq!(waves[4].len(), 1); // press_key
+    }
+
+    #[tokio::test]
+    async fn executes_disjoint_lane_wave_concurrently_and_preserves_output_order() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::time::Instant;
+
+        struct DelayExec;
+        impl ActionExecutor for DelayExec {
+            fn execute<'a>(
+                &'a self,
+                action: &'a ActionKind,
+                _cancel: &'a CancelToken,
+            ) -> Pin<Box<dyn Future<Output = Result<ActionOutput, AgentError>> + Send + 'a>>
+            {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(ActionOutput::Text(action.target_summary()))
+                })
+            }
+
+            fn verify<'a>(
+                &'a self,
+                _spec: &'a VerificationSpec,
+                _timeout: Duration,
+            ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let steps = vec![
+            mk(
+                1,
+                ActionKind::LaunchApp {
+                    executable: "app-a".to_string(),
+                    args: Vec::new(),
+                    working_dir: None,
+                },
+            ),
+            mk(
+                2,
+                ActionKind::BrowserExtract {
+                    endpoint_port: 9222,
+                    target_id: Some("tab-1".to_string()),
+                    selector: "h1".to_string(),
+                },
+            ),
+            mk(
+                3,
+                ActionKind::BrowserExtract {
+                    endpoint_port: 9222,
+                    target_id: Some("tab-2".to_string()),
+                    selector: "h2".to_string(),
+                },
+            ),
+        ];
+
+        let t0 = Instant::now();
+        let report = Orchestrator::default()
+            .execute_plan(TaskId(99), steps, &DelayExec, None, &CancelToken::new())
+            .await;
+        let elapsed = t0.elapsed();
+
+        assert_eq!(report.final_state, TaskState::Completed);
+        assert_eq!(report.outputs.len(), 3);
+        assert!(
+            matches!(&report.outputs[0], ActionOutput::Text(s) if s.contains("app-a"))
+                && matches!(&report.outputs[1], ActionOutput::Text(s) if s.contains("h1"))
+                && matches!(&report.outputs[2], ActionOutput::Text(s) if s.contains("h2"))
+        );
+        // 3 x 60ms sequential = 180ms+; parallel wave must finish well under 150ms.
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "expected concurrent wave execution (<150ms), took {elapsed:?}"
+        );
     }
 }

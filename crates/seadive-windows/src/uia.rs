@@ -19,12 +19,17 @@ use windows::Win32::UI::Accessibility::{
     IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
     IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_CONTROLTYPE_ID, UIA_ClassNamePropertyId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_LocalizedControlTypePropertyId,
-    UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
-    UIA_SelectionItemPatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_E_ELEMENTNOTAVAILABLE, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_LocalizedControlTypePropertyId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
+    UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId, UIA_SelectionItemPatternId,
+    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
 use windows::core::{BSTR, Interface};
@@ -163,6 +168,46 @@ struct UiaWorkerCtx {
     walker: IUIAutomationTreeWalker,
     tree_cache: IUIAutomationCacheRequest,
     read_cache: IUIAutomationCacheRequest,
+    interactive_cond: IUIAutomationCondition,
+}
+
+fn build_interactive_condition(
+    uia: &IUIAutomation,
+) -> Result<IUIAutomationCondition, DesktopError> {
+    let types = [
+        UIA_ButtonControlTypeId,
+        UIA_CheckBoxControlTypeId,
+        UIA_ComboBoxControlTypeId,
+        UIA_EditControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_ImageControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_RadioButtonControlTypeId,
+        UIA_SliderControlTypeId,
+        UIA_SplitButtonControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+        UIA_DocumentControlTypeId,
+        UIA_DataItemControlTypeId,
+    ];
+    let mut iter = types.into_iter();
+    let Some(first) = iter.next() else {
+        // SAFETY: Fallback catch-all condition on MTA worker thread.
+        return unsafe { uia.CreateTrueCondition() }
+            .map_err(|e| map_uia_err("CreateTrueCondition", e));
+    };
+    let v0 = OwnedVariant::from_i32(first.0);
+    let mut combined = unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v0.0) }
+        .map_err(|e| map_uia_err("CreatePropertyCondition(ControlType)", e))?;
+    for ct in iter {
+        let v = OwnedVariant::from_i32(ct.0);
+        let next = unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v.0) }
+            .map_err(|e| map_uia_err("CreatePropertyCondition(ControlType)", e))?;
+        combined = unsafe { uia.CreateOrCondition(&combined, &next) }
+            .map_err(|e| map_uia_err("CreateOrCondition", e))?;
+    }
+    Ok(combined)
 }
 
 fn build_element_cache_request(
@@ -304,11 +349,19 @@ fn uia_worker() -> Result<&'static mpsc::SyncSender<UiaCommand>, DesktopError> {
                         return;
                     }
                 };
+                let interactive_cond = match build_interactive_condition(&uia) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let _ = init_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
                 let ctx = UiaWorkerCtx {
                     uia,
                     walker,
                     tree_cache,
                     read_cache,
+                    interactive_cond,
                 };
 
                 if init_tx.send(Ok(())).is_err() {
@@ -739,6 +792,42 @@ fn walk_shallow_tree(
         return Ok(Vec::new());
     }
     let hwnd = validate_window(window)?;
+    // Fast path: single cross-process `FindAllBuildCache` query for interactive controls avoids
+    // per-node `GetFirstChild`/`GetNextSibling` IPC round-trips across deep WinUI/Chromium trees.
+    if let Ok(root) = unsafe { ctx.uia.ElementFromHandle(hwnd) }
+        && let Ok(arr) = unsafe {
+            root.FindAllBuildCache(TreeScope_Subtree, &ctx.interactive_cond, &ctx.read_cache)
+        }
+        && let Ok(len) = unsafe { arr.Length() }
+    {
+        let mut fast = Vec::with_capacity((len as usize).min(max_nodes));
+        for i in 0..len {
+            if fast.len() >= max_nodes {
+                break;
+            }
+            let Ok(el) = (unsafe { arr.GetElement(i) }) else {
+                continue;
+            };
+            if let Ok(info) = extract_cached_tree_candidate(&el, 1) {
+                fast.push(UiTreeNode {
+                    element: info,
+                    depth: 1,
+                });
+            }
+        }
+        if !fast.is_empty() {
+            return Ok(fast);
+        }
+    }
+    walk_shallow_tree_bfs(ctx, hwnd, max_depth, max_nodes)
+}
+
+fn walk_shallow_tree_bfs(
+    ctx: &UiaWorkerCtx,
+    hwnd: windows::Win32::Foundation::HWND,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<Vec<UiTreeNode>, DesktopError> {
     // SAFETY: `ElementFromHandleBuildCache` + `Get*BuildCache` prefetch all node metadata in 1 IPC per edge.
     let root = unsafe { ctx.uia.ElementFromHandleBuildCache(hwnd, &ctx.tree_cache) }
         .map_err(|e| map_uia_err("ElementFromHandleBuildCache", e))?;

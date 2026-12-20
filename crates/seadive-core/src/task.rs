@@ -515,6 +515,7 @@ pub enum ActionTarget {
     WindowPoint(WindowPoint),
     WindowHandle(WindowId),
     BrowserDom { target_id: String, selector: String },
+    ElementId(usize),
 }
 
 fn validate_uia_target(target: &UiTargetRef) -> Result<(), CoreError> {
@@ -580,6 +581,14 @@ impl ActionTarget {
                     });
                 }
             }
+            Self::ElementId(id) => {
+                if *id == 0 {
+                    return Err(CoreError::InvalidArgument {
+                        field: "target.element_id",
+                        reason: "element_id must be >= 1".to_string(),
+                    });
+                }
+            }
             Self::ScreenPoint(_) => {}
         }
         Ok(())
@@ -600,6 +609,7 @@ impl ActionTarget {
                 target_id,
                 selector,
             } => format!("dom({target_id}: {selector})"),
+            Self::ElementId(id) => format!("element(#{id})"),
         }
     }
 }

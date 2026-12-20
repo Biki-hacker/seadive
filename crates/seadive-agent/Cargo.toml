@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+futures-util.workspace = true
 seadive-actuation.workspace = true
 seadive-browser.workspace = true
 seadive-capture.workspace = true
@@ -25,7 +26,6 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-futures-util.workspace = true
 tokio-tungstenite.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",

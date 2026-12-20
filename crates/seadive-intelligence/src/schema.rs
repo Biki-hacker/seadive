@@ -188,6 +188,10 @@ fn action_defs() -> Value {
                     ]),
                 ),
             ]),
+            strict_object(vec![
+                ("kind", string_enum(&["element_id"])),
+                ("value", int_type()),
+            ]),
         ]
     });
     let screen_annotation = strict_object(vec![
@@ -537,7 +541,8 @@ fn _assert_exhaustive_schema_coverage(
         | ActionTarget::ScreenPoint(_)
         | ActionTarget::WindowPoint(_)
         | ActionTarget::WindowHandle(_)
-        | ActionTarget::BrowserDom { .. } => {}
+        | ActionTarget::BrowserDom { .. }
+        | ActionTarget::ElementId(_) => {}
     }
     match primitive {
         CanvasPrimitive::Line { .. }

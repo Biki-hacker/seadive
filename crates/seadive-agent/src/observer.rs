@@ -245,7 +245,7 @@ impl DesktopLoopObserver {
             tree_depth: 14,
             max_uia_nodes: 140,
             cdp_port,
-            max_dom_elements: 32,
+            max_dom_elements: 96,
             vision,
         })
     }
@@ -341,6 +341,28 @@ fn capture_observer_target_frame(
     target: Option<&WindowInfo>,
     prefer_full_monitor: bool,
 ) -> (Option<CapturedFrame>, ScreenPoint) {
+    // Check target monitor bounds BEFORE capturing the primary monitor so secondary-monitor
+    // windows go straight to `capture_window` without wasting a full primary grab.
+    if !prefer_full_monitor
+        && let Some(win) = target
+        && !is_host_terminal_or_desktop(win)
+    {
+        let prim = seadive_windows::primary_monitor_rect();
+        let on_primary = prim.is_valid()
+            && win.rect.left >= prim.left.saturating_sub(24)
+            && win.rect.top >= prim.top.saturating_sub(24)
+            && win.rect.right <= prim.right.saturating_add(24)
+            && win.rect.bottom <= prim.bottom.saturating_add(24);
+        if !on_primary {
+            if let Ok(frame) = capture_window(win.id, Duration::from_secs(3)) {
+                let origin = window_capture_origin(win.id).unwrap_or(ScreenPoint {
+                    x: win.rect.left,
+                    y: win.rect.top,
+                });
+                return (Some(frame), origin);
+            }
+        }
+    }
     // Capture the primary monitor when full-screen verification or desktop/terminal is needed;
     // when working in a single window on the primary monitor, crop tightly to `win.rect` so upload
     // size drops while keeping 1:1 physical screen coordinates without DWM shadow border drift.
@@ -639,6 +661,7 @@ pub fn to_compact_browser(snapshot: &BrowserDomSnapshot) -> CompactBrowserContex
             .elements
             .iter()
             .map(|e| CompactBrowserElement {
+                id: None,
                 selector: e.selector.clone(),
                 tag: e.tag.clone(),
                 role: e.role.clone(),

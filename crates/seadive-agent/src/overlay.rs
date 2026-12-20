@@ -307,6 +307,17 @@ pub(crate) async fn resolve_guide_target_rect(
                     None
                 }
             }
+            ActionTarget::ElementId(id) => ctx
+                .som_marks
+                .iter()
+                .find(|m| m.id == *id && is_valid_rect(m.rect))
+                .map(|m| m.rect)
+                .or_else(|| {
+                    ctx.elements
+                        .iter()
+                        .find(|e| e.id == Some(*id) && is_valid_rect(e.rect))
+                        .map(|e| e.rect)
+                }),
         },
         ActionKind::InvokeControl { target }
         | ActionKind::SetControlValue { target, .. }

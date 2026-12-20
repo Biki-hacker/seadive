@@ -25,7 +25,6 @@ pub struct AgentPlan {
 
 /// Iterative turn plan returned in an observe -> plan -> act -> re-observe loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TurnPlan {
     #[serde(default = "default_done")]
     pub done: bool,
@@ -166,14 +165,21 @@ fn canonical_action_name(raw: &str) -> String {
     match lowered.as_str() {
         "type" => "type_text".to_string(),
         "press" | "key" | "hotkey" => "press_key".to_string(),
-        "launch" | "launch_application" | "open_app" => "launch_app".to_string(),
-        "run" | "exec" | "execute" => "run_process".to_string(),
+        "click_screen" | "left_click" | "mouse_click" => "click".to_string(),
+        "dblclick" | "doubleclick" => "double_click".to_string(),
+        "launch" | "launch_application" | "open_app" | "start_app" => "launch_app".to_string(),
+        "run" | "exec" | "execute" | "shell" | "command" | "terminal" => "run_process".to_string(),
         "write_file" => "fs_write".to_string(),
         "read_file" => "fs_read".to_string(),
         "list_dir" | "list_files" | "list_directory" => "fs_list".to_string(),
         "delete_file" | "delete" => "fs_delete".to_string(),
-        "navigate" => "browser_navigate".to_string(),
+        "navigate" | "browse" | "goto" | "open_url" => "browser_navigate".to_string(),
         "extract" | "extract_text" => "browser_extract".to_string(),
+        "dom_click" | "web_click" => "browser_click".to_string(),
+        "dom_type" | "web_type" => "browser_type".to_string(),
+        "set_value" | "fill" => "set_control_value".to_string(),
+        "invoke" => "invoke_control".to_string(),
+        "select" => "select_control_item".to_string(),
         "focus" => "focus_window".to_string(),
         "annotate" => "annotate_screen".to_string(),
         "draw" | "canvas_draw" => "draw_canvas".to_string(),
@@ -218,6 +224,61 @@ fn normalize_step_object(step: &mut serde_json::Value, index: usize) {
             }
         }
         map.insert("action".to_string(), serde_json::Value::Object(action_map));
+    }
+    // Normalize common small-model shorthands inside `action` (keys string, bare `{x,y}` target).
+    if let Some(action_obj) = map
+        .get_mut("action")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(raw_keys) = action_obj.get("keys").and_then(serde_json::Value::as_str) {
+            let split: Vec<serde_json::Value> = raw_keys
+                .split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| serde_json::Value::from(s.to_string()))
+                .collect();
+            action_obj.insert("keys".to_string(), serde_json::Value::Array(split));
+        }
+        if let Some(t_obj) = action_obj
+            .get("target")
+            .and_then(serde_json::Value::as_object)
+            && !t_obj.contains_key("kind")
+            && t_obj.contains_key("x")
+            && t_obj.contains_key("y")
+            && !t_obj.contains_key("window")
+        {
+            let x = t_obj.get("x").cloned().unwrap_or(serde_json::Value::Null);
+            let y = t_obj.get("y").cloned().unwrap_or(serde_json::Value::Null);
+            action_obj.insert(
+                "target".to_string(),
+                serde_json::json!({ "kind": "screen_point", "value": { "x": x, "y": y } }),
+            );
+        } else if !action_obj.contains_key("target")
+            && matches!(
+                action_obj.get("action").and_then(serde_json::Value::as_str),
+                Some("click" | "double_click" | "move_mouse" | "type_text")
+            )
+            && let Some(eid) = action_obj.remove("element_id")
+        {
+            action_obj.insert(
+                "target".to_string(),
+                serde_json::json!({ "kind": "element_id", "value": eid }),
+            );
+        } else if !action_obj.contains_key("target")
+            && matches!(
+                action_obj.get("action").and_then(serde_json::Value::as_str),
+                Some("click" | "double_click" | "move_mouse")
+            )
+            && action_obj.contains_key("x")
+            && action_obj.contains_key("y")
+        {
+            if let (Some(x), Some(y)) = (action_obj.remove("x"), action_obj.remove("y")) {
+                action_obj.insert(
+                    "target".to_string(),
+                    serde_json::json!({ "kind": "screen_point", "value": { "x": x, "y": y } }),
+                );
+            }
+        }
     }
     coerce_numeric_string(map, "id");
     coerce_numeric_string(map, "timeout_ms");

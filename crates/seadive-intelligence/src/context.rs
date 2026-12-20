@@ -76,6 +76,8 @@ fn to_compact_window(w: &WindowInfo) -> CompactWindow {
 /// Compact UI element descriptor minimizing token footprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactElement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<usize>,
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub automation_id: String,
@@ -91,6 +93,8 @@ pub struct CompactElement {
 /// Compact interactive DOM element descriptor from an active CDP browser tab.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactBrowserElement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<usize>,
     pub selector: String,
     pub tag: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -332,6 +336,7 @@ fn build_compact_context_with_targets(
     let mut elements = Vec::with_capacity(max_elements.min(candidates.len()));
     for (_, _, node) in candidates.into_iter().take(max_elements) {
         elements.push(CompactElement {
+            id: None,
             name: redacted_capped(&node.element.name, MAX_ELEMENT_NAME_CHARS),
             automation_id: cap_chars(&node.element.automation_id, MAX_AUTOMATION_ID_CHARS),
             control_type: node.element.control_type,
@@ -359,6 +364,28 @@ fn build_compact_context_with_targets(
         preprocess: None,
         recent_results: redacted_results,
         screenshot,
+    }
+}
+
+/// Assigns non-overlapping integer `id`s to `ctx.elements` and `ctx.browser.elements`
+/// continuing after `ctx.som_marks` IDs so models can target any element with `element_id`.
+pub fn assign_unified_element_ids(ctx: &mut CompactContext) {
+    let mut next_id = ctx
+        .som_marks
+        .iter()
+        .map(|m| m.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    for el in &mut ctx.elements {
+        el.id = Some(next_id);
+        next_id = next_id.saturating_add(1);
+    }
+    if let Some(br) = ctx.browser.as_mut() {
+        for dom in &mut br.elements {
+            dom.id = Some(next_id);
+            next_id = next_id.saturating_add(1);
+        }
     }
 }
 

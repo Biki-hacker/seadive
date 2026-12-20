@@ -474,3 +474,75 @@ async fn pooled_cdp_session_reuses_socket_pipelines_click_and_reconnects_after_d
     );
     assert_eq!(accept_count.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn navigate_with_loader_id_completes_on_page_load_event_without_eval_polling() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let eval_count = Arc::new(AtomicUsize::new(0));
+    let eval_count_srv = Arc::clone(&eval_count);
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                match method {
+                    "Page.navigate" => {
+                        let reply = serde_json::json!({
+                            "id": id,
+                            "result": { "frameId": "main", "loaderId": "ldr-1" }
+                        });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                    "Page.enable" => {
+                        let reply = serde_json::json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        // Emit Page.loadEventFired right after enabling Page events.
+                        let ev = serde_json::json!({
+                            "method": "Page.loadEventFired",
+                            "params": { "timestamp": 1.0 }
+                        });
+                        let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                    }
+                    "Runtime.evaluate" => {
+                        eval_count_srv.fetch_add(1, Ordering::SeqCst);
+                        let reply = serde_json::json!({
+                            "id": id,
+                            "result": { "result": { "value": "https://example.com|1" } }
+                        });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                    _ => {
+                        let reply = serde_json::json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut session = CdpSession::connect(
+        &format!("ws://127.0.0.1:{ws_port}/devtools/page/1"),
+        Duration::from_secs(2),
+        &CancelToken::new(),
+    )
+    .await
+    .unwrap();
+    session
+        .navigate(
+            "https://example.com/fast",
+            Duration::from_secs(2),
+            &CancelToken::new(),
+        )
+        .await
+        .expect("event-driven navigate completes cleanly");
+    assert_eq!(
+        eval_count.load(Ordering::SeqCst),
+        1,
+        "only initial marker eval should run; loadEventFired must finish without readyState polling"
+    );
+    session.close().await;
+}

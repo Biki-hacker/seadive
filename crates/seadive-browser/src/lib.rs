@@ -239,6 +239,8 @@ pub struct CdpSession {
     sink: SplitSink<WsStream, Message>,
     stream: SplitStream<WsStream>,
     next_id: u64,
+    page_events_enabled: bool,
+    saw_page_loaded: bool,
 }
 
 impl CdpSession {
@@ -268,6 +270,8 @@ impl CdpSession {
             sink,
             stream,
             next_id: 1,
+            page_events_enabled: false,
+            saw_page_loaded: false,
         })
     }
 
@@ -348,6 +352,8 @@ impl CdpSession {
                 #[serde(default)]
                 id: Option<u64>,
                 #[serde(default)]
+                method: Option<String>,
+                #[serde(default)]
                 result: Option<serde_json::Value>,
                 #[serde(default)]
                 error: Option<serde_json::Value>,
@@ -358,6 +364,12 @@ impl CdpSession {
                 })?;
 
             let Some(msg_id) = parsed.id else {
+                if matches!(
+                    parsed.method.as_deref(),
+                    Some("Page.loadEventFired" | "Page.domContentEventFired")
+                ) {
+                    self.saw_page_loaded = true;
+                }
                 continue;
             };
             let Some(pos) = expected_ids.iter().position(|&id| id == msg_id) else {
@@ -401,6 +413,7 @@ impl CdpSession {
         cancel: &CancelToken,
     ) -> Result<(), BrowserError> {
         validate_navigation_url(url)?;
+        self.saw_page_loaded = false;
         let nav = self
             .send_command(
                 "Page.navigate",
@@ -421,7 +434,22 @@ impl CdpSession {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
+        let nav_frame_id = nav
+            .get("frameId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let has_loader_id = nav.get("loaderId").and_then(Value::as_str).is_some();
+        if has_loader_id && !self.page_events_enabled {
+            let enable_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if !enable_timeout.is_zero()
+                && self
+                    .send_command("Page.enable", serde_json::json!({}), enable_timeout, cancel)
+                    .await
+                    .is_ok()
+            {
+                self.page_events_enabled = true;
+            }
+        }
         let initial_marker = if has_loader_id {
             self.send_command(
                 "Runtime.evaluate",
@@ -443,8 +471,48 @@ impl CdpSession {
             None
         };
         let mut saw_change = !has_loader_id;
-        let mut poll_delay_ms = 2u64;
+        let mut poll_delay_ms = 20u64;
         loop {
+            if has_loader_id && self.saw_page_loaded {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(BrowserError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            if has_loader_id && self.page_events_enabled {
+                // Wait directly for Chromium load events before falling back to readyState eval.
+                let wait_slice = remaining.min(Duration::from_millis(poll_delay_ms));
+                let event_hit = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+                    res = tokio::time::timeout(wait_slice, self.stream.next()) => match res {
+                        Ok(Some(Ok(Message::Text(text)))) => {
+                            if let Ok(val) = serde_json::from_str::<Value>(&text)
+                                && let Some(method) = val.get("method").and_then(Value::as_str)
+                            {
+                                match method {
+                                    "Page.loadEventFired" | "Page.domContentEventFired" => true,
+                                    "Page.frameStoppedLoading" => nav_frame_id.as_deref().is_some_and(|fid| {
+                                        val.pointer("/params/frameId").and_then(Value::as_str) == Some(fid)
+                                    }),
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        Ok(Some(Ok(_))) | Err(_) => false,
+                        Ok(Some(Err(e))) => return Err(BrowserError::CdpUnavailable { detail: e.to_string() }),
+                        Ok(None) => return Err(BrowserError::CdpUnavailable { detail: "CDP socket closed".to_string() }),
+                    }
+                };
+                if event_hit {
+                    return Ok(());
+                }
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(BrowserError::Timeout {
@@ -477,7 +545,7 @@ impl CdpSession {
                     {
                         saw_change = true;
                     }
-                    if state == "complete" && saw_change {
+                    if (state == "complete" || state == "interactive") && saw_change {
                         return Ok(());
                     }
                 }
@@ -490,10 +558,12 @@ impl CdpSession {
                 Err(other) => return Err(other),
             }
             let sleep_for = Duration::from_millis(poll_delay_ms).min(remaining);
-            poll_delay_ms = (poll_delay_ms * 2).min(25);
-            tokio::select! {
-                () = cancel.cancelled() => return Err(BrowserError::Cancelled),
-                () = tokio::time::sleep(sleep_for) => {}
+            poll_delay_ms = (poll_delay_ms * 2).min(60);
+            if !(has_loader_id && self.page_events_enabled) {
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+                    () = tokio::time::sleep(sleep_for) => {}
+                }
             }
         }
     }
@@ -620,20 +690,17 @@ impl CdpSession {
         }
 
         if text.is_empty() {
-            self.send_command(
-                "Input.dispatchKeyEvent",
-                serde_json::json!({ "type": "keyDown", "key": "Backspace", "windowsVirtualKeyCode": 8 }),
-                timeout,
-                cancel,
-            )
-            .await?;
-            self.send_command(
-                "Input.dispatchKeyEvent",
-                serde_json::json!({ "type": "keyUp", "key": "Backspace", "windowsVirtualKeyCode": 8 }),
-                timeout,
-                cancel,
-            )
-            .await?;
+            let batch = [
+                (
+                    "Input.dispatchKeyEvent",
+                    serde_json::json!({ "type": "keyDown", "key": "Backspace", "windowsVirtualKeyCode": 8 }),
+                ),
+                (
+                    "Input.dispatchKeyEvent",
+                    serde_json::json!({ "type": "keyUp", "key": "Backspace", "windowsVirtualKeyCode": 8 }),
+                ),
+            ];
+            self.send_command_batch(&batch, timeout, cancel).await?;
         } else {
             self.send_command(
                 "Input.insertText",
@@ -776,7 +843,7 @@ impl CdpSession {
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<(Vec<DomElementInfo>, Option<String>), BrowserError> {
-        let cap = max_elements.clamp(1, 64);
+        let cap = max_elements.clamp(1, 128);
         let expr = format!(
             r#"(() => {{
   const cap = {cap};
@@ -828,13 +895,18 @@ impl CdpSession {
   }};
   const query = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="combobox"],[role="link"],[role="menuitem"],[role="menuitemradio"],[role="tab"],[role="switch"],[role="option"],[contenteditable="true"],[data-identifier],[data-tooltip],[aria-label],[title],[class*="button"],[class*="btn"]';
   const stdQuery = 'a,button,input,textarea,select,[role="button"],[role="textbox"],[role="combobox"],[role="link"],[role="menuitem"],[role="menuitemradio"],[role="tab"],[role="switch"],[role="option"],[contenteditable="true"],[data-identifier],[data-tooltip]';
-  const out = [];
+  const inView = [];
+  const offView = [];
+  const vw = window.innerWidth || 0;
+  const vh = window.innerHeight || 0;
   const seen = new Set();
   for (const el of document.querySelectorAll(query)) {{
-    if (out.length >= cap) break;
+    if (inView.length >= cap) break;
     if (seen.has(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.width <= 1 || r.height <= 1) continue;
+    const visibleInViewport = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
+    if (!visibleInViewport && offView.length >= cap) continue;
     if (!isElemVisible(el)) continue;
     const isStandard = el.matches(stdQuery);
     if (!isStandard && (r.width > 420 || r.height > 140 || el.children.length > 4)) continue;
@@ -843,17 +915,20 @@ impl CdpSession {
     seen.add(el);
     const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('data-tooltip') || el.getAttribute('name') || el.getAttribute('data-identifier') || '').trim().slice(0, 80);
     const isPassword = el.tagName === 'INPUT' && ((el.type || '').toLowerCase() === 'password' || /password|cc-/.test((el.getAttribute('autocomplete') || '').toLowerCase()));
-    const text = isPassword ? '' : (el.innerText || el.value || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
-    out.push({{
+    const rawText = isPassword ? '' : (el.value || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const item = {{
       selector,
       tag: el.tagName.toLowerCase(),
       role: (el.getAttribute('role') || '').slice(0, 32),
       label,
-      text,
+      text: rawText,
       input_type: (el.getAttribute('type') || '').slice(0, 24),
       visible: true
-    }});
+    }};
+    if (visibleInViewport) inView.push(item);
+    else offView.push(item);
   }}
+  const out = inView.length >= cap ? inView.slice(0, cap) : inView.concat(offView.slice(0, cap - inView.length));
   const stateParts = ['ready=' + (document.readyState || 'unknown')];
   const mediaEls = Array.from(document.querySelectorAll('video,audio')).slice(0, 2);
   for (const m of mediaEls) {{
