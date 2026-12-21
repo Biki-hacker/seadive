@@ -169,6 +169,7 @@ pub struct SeadiveGuiApp {
     benchmark_result: Option<Result<BenchmarkReport, String>>,
     icon_downloading: bool,
     icon_status_msg: Option<String>,
+    stt_status_msg: Option<String>,
     model_dir_override: Option<String>,
 
     // GitHub Releases self-updater state
@@ -359,6 +360,7 @@ impl SeadiveGuiApp {
             benchmark_result: None,
             icon_downloading: false,
             icon_status_msg: None,
+            stt_status_msg: None,
             model_dir_override,
             update_checking: false,
             update_installing: false,
@@ -510,9 +512,24 @@ impl SeadiveGuiApp {
                         }
                     }
                     if matches!(other, SessionEvent::VoiceModelReady(_)) {
+                        self.stt_status_msg = None;
                         self.refresh_diagnostics();
                         self.toasts
                             .push(ToastKind::Success, "Moonshine STT model ready");
+                    } else if let SessionEvent::VoiceError {
+                        error,
+                        hands_free_gen,
+                    } = &other
+                    {
+                        let active_hf = hands_free_gen.is_some_and(|g| {
+                            self.session.hands_free_enabled && g == self.session.hands_free_gen
+                        });
+                        if hands_free_gen.is_none() || active_hf {
+                            self.stt_status_msg = Some(format!("Voice/STT error: {error}"));
+                            self.refresh_diagnostics();
+                            self.toasts
+                                .push(ToastKind::Error, format!("Voice/STT error: {error}"));
+                        }
                     }
                     if let Some(cmd) = self.session.apply_event(other) {
                         record_command_history(&mut self.session, &cmd);
@@ -2239,6 +2256,8 @@ impl eframe::App for SeadiveGuiApp {
                             &self.vision_status,
                             self.icon_downloading,
                             self.icon_status_msg.as_deref(),
+                            self.session.downloading_stt,
+                            self.stt_status_msg.as_deref(),
                             self.benchmark_running,
                             self.benchmark_result.as_ref(),
                             settings::UpdateUiState {
@@ -2321,6 +2340,7 @@ impl eframe::App for SeadiveGuiApp {
                 self.session.auth_optional,
                 &self.voice_status,
                 &self.vision_status,
+                self.session.downloading_stt,
                 self.icon_downloading,
             );
             self.handle_onboarding_actions(ob_actions);

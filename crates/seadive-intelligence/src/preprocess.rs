@@ -2287,11 +2287,36 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
     let has_canvas_word = tokens.iter().enumerate().any(|(idx, &t)| {
         matches!(
             t,
-            "sketch" | "illustrate" | "doodle" | "diagram" | "drawing" | "whiteboard" | "paint"
+            "sketch" | "illustrate" | "doodle" | "diagram" | "drawing" | "whiteboard"
         ) && !token_has_preceding_negation(&tokens, idx)
     });
-    let has_canvas_context =
-        lower.contains("on the canvas") || lower.contains("on canvas") || has_canvas_word;
+    // Bare "paint" usually refers to the MS Paint app ("Close MS Paint", "Open Paint");
+    // only treat it as a drawing intent when used as a verb followed by an article/object.
+    let has_paint_verb_phrase = [
+        "paint a ",
+        "paint an ",
+        "paint the ",
+        "paint some ",
+        "paint my ",
+    ]
+    .iter()
+    .any(|p| {
+        lower.find(p).is_some_and(|pos| {
+            if pos > 0 && lower.as_bytes()[pos - 1].is_ascii_alphanumeric() {
+                return false;
+            }
+            let before = lower[..pos].trim_end();
+            !(before.ends_with("don't")
+                || before.ends_with("dont")
+                || before.ends_with("do not")
+                || before.ends_with("never")
+                || before.ends_with("without"))
+        })
+    });
+    let has_canvas_context = lower.contains("on the canvas")
+        || lower.contains("on canvas")
+        || has_canvas_word
+        || has_paint_verb_phrase;
     let has_pos_draw_phrase = ["draw a ", "draw an "].iter().any(|p| {
         lower.find(p).is_some_and(|pos| {
             if pos > 0 && lower.as_bytes()[pos - 1].is_ascii_alphanumeric() {
@@ -2381,13 +2406,14 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
         AnnotationStyle::HighlightTarget
     };
 
+    let is_negated = single_clause && has_leading_negation(&lower);
+    let has_close_intent = !is_negated && text_has_close_verb(&lower, &tokens);
+
     let requires_drawing = !is_clear_overlay
         && !requires_annotation
         && !global_no_annotations
+        && !(has_close_intent && !has_pos_draw_phrase && !has_paint_verb_phrase)
         && (has_canvas_context || has_pos_draw_phrase);
-
-    let is_negated = single_clause && has_leading_negation(&lower);
-    let has_close_intent = !is_negated && text_has_close_verb(&lower, &tokens);
 
     // Universal Turn-0 fast-path intents (strictly single-intent, reversible).
     let settings_fp =

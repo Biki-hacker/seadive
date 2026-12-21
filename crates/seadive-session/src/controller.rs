@@ -28,7 +28,7 @@ use seadive_windows::{
     current_process_resources, hide_agent_cursor, microphone_device_count, shutdown_agent_cursor,
 };
 
-use crate::diagnostics::{format_user_error, persist_task_execution};
+use crate::diagnostics::{format_user_error, persist_task_execution_with_telemetry};
 use crate::key_store::{
     KeyStoreError, ProviderKeyMeta, add_provider_key, delete_provider_key, move_provider_key,
     rename_provider_key, resolve_keys_path, set_provider_key_enabled,
@@ -109,10 +109,31 @@ pub enum SessionEvent {
 #[derive(Clone)]
 struct SinkBridge {
     tx: Sender<SessionEvent>,
+    telemetry: Arc<std::sync::Mutex<seadive_memory::TaskTelemetryRecord>>,
 }
 
 impl AgentEventSink for SinkBridge {
     fn on_event(&self, event: AgentEvent) {
+        if let AgentEvent::TurnTelemetry {
+            observe_ms,
+            som_ms,
+            encode_ms,
+            usage,
+            ..
+        } = &event
+            && let Ok(mut t) = self.telemetry.lock()
+        {
+            t.prompt_tokens = t.prompt_tokens.saturating_add(usage.prompt_tokens);
+            t.cached_tokens = t.cached_tokens.saturating_add(usage.cached_tokens);
+            t.completion_tokens = t.completion_tokens.saturating_add(usage.completion_tokens);
+            t.reasoning_tokens = t.reasoning_tokens.saturating_add(usage.reasoning_tokens);
+            t.total_llm_ms = t.total_llm_ms.saturating_add(usage.total_ms);
+            t.total_observe_ms = t.total_observe_ms.saturating_add(*observe_ms);
+            t.total_som_ms = t.total_som_ms.saturating_add(*som_ms);
+            t.total_encode_ms = t.total_encode_ms.saturating_add(*encode_ms);
+            t.total_wire_bytes = t.total_wire_bytes.saturating_add(usage.wire_bytes as u64);
+            t.total_image_bytes = t.total_image_bytes.saturating_add(usage.image_bytes as u64);
+        }
         let _ = self.tx.send(SessionEvent::Agent(event));
     }
 }
@@ -246,23 +267,20 @@ pub struct SessionState {
 
 impl SessionState {
     /// Initializes interactive session state cleanly from resolved [`AppConfig`].
+    /// API keys are strictly sandboxed to `keys.dpapi`; `_env_api_key` is ignored.
     #[must_use]
     pub fn new(
         config: &AppConfig,
-        env_api_key: Option<&str>,
+        _env_api_key: Option<&str>,
         cdp_port: u16,
         max_turns: usize,
         vision: bool,
         approval_mode: ApprovalMode,
     ) -> Self {
-        let mut env_keys = HashMap::new();
-        if let Some(k) = env_api_key.filter(|s| !s.trim().is_empty()) {
-            env_keys.insert("OPENAI_API_KEY".to_string(), k.to_string());
-        }
         Self::new_with_runtime_env(
             config,
             None,
-            env_keys,
+            HashMap::new(),
             cdp_port,
             max_turns,
             vision,
@@ -1765,6 +1783,29 @@ impl SessionState {
                         self.push_log("  Screen overlay active ([F8] or [Esc] to clear).");
                     }
                 }
+                AgentEvent::TurnTelemetry {
+                    turn,
+                    observe_ms,
+                    som_ms,
+                    encode_ms,
+                    usage,
+                } => {
+                    tracing::info!(
+                        turn,
+                        observe_ms,
+                        som_ms,
+                        encode_ms,
+                        ttft_ms = usage.ttft_ms,
+                        llm_ms = usage.total_ms,
+                        prompt_tokens = usage.prompt_tokens,
+                        cached_tokens = usage.cached_tokens,
+                        completion_tokens = usage.completion_tokens,
+                        reasoning_tokens = usage.reasoning_tokens,
+                        wire_bytes = usage.wire_bytes,
+                        image_bytes = usage.image_bytes,
+                        "turn telemetry"
+                    );
+                }
             },
             SessionEvent::ApprovalNeeded {
                 step,
@@ -2103,8 +2144,21 @@ impl SessionState {
                 interactive_steering: true,
             };
 
+            let started_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .ok();
+            let telemetry_acc =
+                Arc::new(std::sync::Mutex::new(seadive_memory::TaskTelemetryRecord {
+                    started_at_ms,
+                    model_name: Some(cfg_clone.intelligence.model.clone()),
+                    ..Default::default()
+                }));
             let orchestrator = Orchestrator::default();
-            let sink = SinkBridge { tx: ev_tx.clone() };
+            let sink = SinkBridge {
+                tx: ev_tx.clone(),
+                telemetry: Arc::clone(&telemetry_acc),
+            };
             let approver = PolicyApprovalHandler::new(
                 approval_mode,
                 ChannelApprovalHandler { tx: ev_tx.clone() },
@@ -2134,7 +2188,11 @@ impl SessionState {
                 error: report.error.clone(),
             });
 
-            persist_task_execution(
+            let telemetry_snapshot = telemetry_acc.lock().ok().map(|mut t| {
+                t.turns_executed = report.turns_executed;
+                t.clone()
+            });
+            persist_task_execution_with_telemetry(
                 cached_memory.as_deref(),
                 &cfg_clone,
                 session_kind,
@@ -2143,6 +2201,7 @@ impl SessionState {
                 report.final_state,
                 &report.audit,
                 report.error.as_deref(),
+                telemetry_snapshot.as_ref(),
             );
         });
     }

@@ -60,78 +60,37 @@ pub struct ModelsTarget {
     pub env_vars: Vec<String>,
 }
 
-const KNOWN_API_KEY_ENV_VARS: &[&str] = &[
-    "SEADIVE_API_KEY",
-    "OPENAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "OPENROUTER_API_KEY",
-    "GROQ_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "MISTRAL_API_KEY",
-    "XAI_API_KEY",
-    "TOGETHER_API_KEY",
-    "OLLAMA_API_KEY",
-];
+const KNOWN_API_KEY_ENV_VARS: &[&str] = &[];
 
-/// Collects non-blank provider API key environment variables via `env_lookup`.
-pub fn collect_provider_env_keys<F>(env_lookup: &F) -> HashMap<String, String>
+/// Retained as a no-op so API keys are strictly sandboxed to `keys.dpapi` and never read from
+/// device or user environment variables.
+pub fn collect_provider_env_keys<F>(_env_lookup: &F) -> HashMap<String, String>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let mut map = HashMap::new();
-    for &name in KNOWN_API_KEY_ENV_VARS {
-        if let Some(val) = env_lookup(name)
-            && !val.trim().is_empty()
-        {
-            map.insert(name.to_string(), val);
-        }
-    }
-    map
+    let _ = KNOWN_API_KEY_ENV_VARS;
+    HashMap::new()
 }
 
-/// Resolves an API key from environment overrides strictly scoped to the target provider.
+/// Always returns `None`: API keys are strictly sandboxed to `keys.dpapi` (never read from env).
 #[must_use]
 pub fn resolve_env_key_for_provider(
-    env_keys: &HashMap<String, String>,
-    base_url: &str,
-    preset_id: Option<&str>,
-    credential_target: &str,
+    _env_keys: &HashMap<String, String>,
+    _base_url: &str,
+    _preset_id: Option<&str>,
+    _credential_target: &str,
 ) -> Option<String> {
-    if let Some(v) = env_keys.get("SEADIVE_API_KEY")
-        && !v.trim().is_empty()
-    {
-        return Some(v.clone());
-    }
-    let matched_preset =
-        preset_for_base_url(base_url).or_else(|| preset_id.and_then(find_provider_preset));
-    if let Some(preset) = matched_preset {
-        for &var_name in preset.auth_env_vars {
-            if let Some(v) = env_keys.get(var_name)
-                && !v.trim().is_empty()
-            {
-                return Some(v.clone());
-            }
-        }
-    }
-    if credential_target == "Seadive/OpenAI/api_key"
-        && let Some(v) = env_keys.get("OPENAI_API_KEY")
-        && !v.trim().is_empty()
-    {
-        return Some(v.clone());
-    }
     None
 }
 
-/// Resolves ordered enabled API keys from the shared DPAPI `keys.dpapi` store (never reads
-/// Windows Credential Manager). Falls back to scoped `env_keys` only when `keys.dpapi` has none.
+/// Resolves ordered enabled API keys strictly from the shared DPAPI `keys.dpapi` store.
+/// Never reads Windows Credential Manager or device/user environment variables.
 #[must_use]
 pub fn resolve_keys_for_provider_at(
     keys_path: Option<&Path>,
-    env_keys: &HashMap<String, String>,
-    base_url: &str,
-    preset_id: Option<&str>,
+    _env_keys: &HashMap<String, String>,
+    _base_url: &str,
+    _preset_id: Option<&str>,
     credential_target: &str,
 ) -> Vec<String> {
     if !credential_target.is_empty()
@@ -141,16 +100,11 @@ pub fn resolve_keys_for_provider_at(
     {
         return keys;
     }
-    if let Some(env_val) =
-        resolve_env_key_for_provider(env_keys, base_url, preset_id, credential_target)
-    {
-        return vec![env_val];
-    }
     Vec::new()
 }
 
-/// Resolves the highest-priority enabled API key from the default DPAPI `keys.dpapi` store
-/// (never reads Windows Credential Manager).
+/// Resolves the highest-priority enabled API key strictly from the default DPAPI `keys.dpapi` store.
+/// Never reads Windows Credential Manager or device/user environment variables.
 #[must_use]
 pub fn resolve_key_for_provider(
     env_keys: &HashMap<String, String>,
@@ -203,7 +157,7 @@ pub fn active_provider_display_name(intel: &IntelligenceConfig) -> String {
 #[must_use]
 pub fn build_provider_summaries_at(
     config: &AppConfig,
-    env_keys: &HashMap<String, String>,
+    _env_keys: &HashMap<String, String>,
     config_path: Option<&Path>,
 ) -> Vec<ProviderSummary> {
     let keys_path = resolve_keys_path(config_path);
@@ -242,9 +196,7 @@ pub fn build_provider_summaries_at(
             .remove(&bucket_key(p.credential_target))
             .unwrap_or_default();
         let enabled_key_count = keys.iter().filter(|k| k.enabled).count();
-        let cred_present = enabled_key_count > 0
-            || resolve_env_key_for_provider(env_keys, p.base_url, Some(p.id), p.credential_target)
-                .is_some();
+        let cred_present = enabled_key_count > 0;
         out.push(ProviderSummary {
             id: p.id.to_string(),
             name: p.name.to_string(),
@@ -253,7 +205,7 @@ pub fn build_provider_summaries_at(
             default_model: Some(p.default_model.to_string()),
             credential_target: p.credential_target.to_string(),
             auth_optional: p.auth_optional,
-            auth_env_vars: p.auth_env_vars.iter().map(|s| (*s).to_string()).collect(),
+            auth_env_vars: Vec::new(),
             credential_present: cred_present,
             enabled_key_count,
             keys,
@@ -266,14 +218,7 @@ pub fn build_provider_summaries_at(
             .remove(&bucket_key(&c.credential_target))
             .unwrap_or_default();
         let enabled_key_count = keys.iter().filter(|k| k.enabled).count();
-        let cred_present = enabled_key_count > 0
-            || resolve_env_key_for_provider(
-                env_keys,
-                &c.base_url,
-                Some(&c.name),
-                &c.credential_target,
-            )
-            .is_some();
+        let cred_present = enabled_key_count > 0;
         out.push(ProviderSummary {
             id: c.name.clone(),
             name: c.name.clone(),
@@ -282,7 +227,7 @@ pub fn build_provider_summaries_at(
             default_model: c.default_model.clone(),
             credential_target: c.credential_target.clone(),
             auth_optional: c.auth_optional || is_loopback_provider_url(&c.base_url),
-            auth_env_vars: vec!["SEADIVE_API_KEY".to_string()],
+            auth_env_vars: Vec::new(),
             credential_present: cred_present,
             enabled_key_count,
             keys,
@@ -302,8 +247,8 @@ pub fn build_provider_summaries(
     build_provider_summaries_at(config, env_keys, None)
 }
 
-/// Shared [`CredentialSource`] resolving ordered enabled keys from `keys.dpapi` (never Windows
-/// Credential Manager), falling back to scoped env vars only if explicitly provided.
+/// Shared [`CredentialSource`] resolving ordered enabled keys strictly from `keys.dpapi`
+/// (never Windows Credential Manager and never device/user environment variables).
 pub struct EnvCredResolver {
     env_keys: HashMap<String, String>,
     base_url: String,
@@ -346,7 +291,7 @@ impl CredentialSource for EnvCredResolver {
         }
         Err(IntelligenceError::ProviderUnavailable {
             detail: format!(
-                "no enabled API keys configured for `{target}`; add one in Providers ([F9]) or via `seadive credentials add-stdin`"
+                "no enabled API keys configured for `{target}`; enter one in GUI Providers, TUI [F9], or via `seadive credentials add-stdin`"
             ),
         })
     }
@@ -371,7 +316,7 @@ impl CredentialSource for EnvCredResolver {
     }
 }
 
-/// Resolves the Windows Credential Manager target for a provider name or explicit target override.
+/// Resolves the encrypted `keys.dpapi` bucket target for a provider name or explicit target override.
 pub fn resolve_credential_target_arg(
     config: &AppConfig,
     provider: Option<&str>,
@@ -459,10 +404,7 @@ pub fn resolve_models_target(
             // Never fall back to `config.intelligence.credential_target` on an unrelated ad-hoc URL.
             credential_target: matched.map(|p| p.credential_target.to_string()),
             auth_optional: loopback || matched.is_some_and(|p| p.auth_optional),
-            env_vars: matched.map_or_else(
-                || vec!["SEADIVE_API_KEY".to_string()],
-                |p| p.auth_env_vars.iter().map(|s| (*s).to_string()).collect(),
-            ),
+            env_vars: Vec::new(),
         });
     }
     if let Some(q) = provider {
@@ -473,7 +415,7 @@ pub fn resolve_models_target(
                 preset_id: Some(p.id.to_string()),
                 credential_target: Some(p.credential_target.to_string()),
                 auth_optional: p.auth_optional,
-                env_vars: p.auth_env_vars.iter().map(|s| (*s).to_string()).collect(),
+                env_vars: Vec::new(),
             });
         }
         if let Some(c) = config
@@ -488,14 +430,13 @@ pub fn resolve_models_target(
                 preset_id: Some(c.name.clone()),
                 credential_target: Some(c.credential_target.clone()),
                 auth_optional: c.auth_optional || is_loopback_provider_url(&c.base_url),
-                env_vars: vec!["SEADIVE_API_KEY".to_string()],
+                env_vars: Vec::new(),
             });
         }
         anyhow::bail!(
             "unknown provider `{q}`; run `seadive provider list` to see available providers"
         );
     }
-    let matched = preset_for_base_url(&config.intelligence.base_url);
     Ok(ModelsTarget {
         label: active_provider_display_name(&config.intelligence),
         base_url: config.intelligence.base_url.clone(),
@@ -503,10 +444,7 @@ pub fn resolve_models_target(
         credential_target: Some(config.intelligence.credential_target.clone()),
         auth_optional: config.intelligence.auth_optional
             || is_loopback_provider_url(&config.intelligence.base_url),
-        env_vars: matched.map_or_else(
-            || vec!["SEADIVE_API_KEY".to_string()],
-            |p| p.auth_env_vars.iter().map(|s| (*s).to_string()).collect(),
-        ),
+        env_vars: Vec::new(),
     })
 }
 
@@ -837,4 +775,67 @@ pub fn filter_listed_models<'a>(models: &'a [ListedModel], filter: &str) -> Vec<
                     .is_some_and(|n| contains_ascii_ignore_case(n, q))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_vars_never_supply_api_keys_or_key_ok_status() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("seadive-sandbox-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let cfg_path = dir.join("config.toml");
+        let keys_path = resolve_keys_path(Some(&cfg_path)).ok_or("missing keys path")?;
+        let env_keys = HashMap::from([
+            ("SEADIVE_API_KEY".to_string(), "sk-env-seadive".to_string()),
+            ("OPENAI_API_KEY".to_string(), "sk-env-openai".to_string()),
+            ("GEMINI_API_KEY".to_string(), "sk-env-gemini".to_string()),
+        ]);
+
+        let resolved = resolve_keys_for_provider_at(
+            Some(&keys_path),
+            &env_keys,
+            "https://api.openai.com/v1",
+            Some("openai"),
+            "Seadive/OpenAI/api_key",
+        );
+        assert!(
+            resolved.is_empty(),
+            "env vars must never resolve as API keys: {resolved:?}"
+        );
+
+        let cfg = AppConfig::default();
+        let summaries = build_provider_summaries_at(&cfg, &env_keys, Some(&cfg_path));
+        assert!(
+            summaries.iter().all(|s| !s.credential_present),
+            "env vars must never mark providers Key OK"
+        );
+
+        let resolver =
+            EnvCredResolver::new_with_config_path(&cfg.intelligence, env_keys, Some(&cfg_path));
+        assert!(
+            resolver
+                .resolve_api_keys(&cfg.intelligence.credential_target)
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve_optional_api_keys(&cfg.intelligence.credential_target)?
+                .is_empty()
+        );
+
+        // Once entered into keys.dpapi, it resolves strictly from keys.dpapi.
+        store_credential_at(Some(&cfg_path), "Seadive/OpenAI/api_key", "sk-user-entered")?;
+        let after = build_provider_summaries_at(&cfg, &HashMap::new(), Some(&cfg_path));
+        assert!(
+            after
+                .iter()
+                .any(|s| s.id == "openai" && s.credential_present && s.enabled_key_count == 1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

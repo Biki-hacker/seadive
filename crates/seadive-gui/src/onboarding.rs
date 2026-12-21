@@ -142,6 +142,7 @@ pub fn render_onboarding_modal(
     auth_optional: bool,
     voice: &VoiceStatusReport,
     vision: &VisionStatusReport,
+    stt_downloading: bool,
     icon_downloading: bool,
 ) -> Vec<OnboardingAction> {
     let mut actions = Vec::new();
@@ -255,6 +256,7 @@ pub fn render_onboarding_modal(
                                     approval_mode,
                                     voice,
                                     vision,
+                                    stt_downloading,
                                     icon_downloading,
                                     &mut actions,
                                 );
@@ -512,11 +514,11 @@ fn render_provider(
     };
 
     let key_hint = if key_already_saved {
-        "Key already detected — leave blank to keep"
+        "Key already saved in keys.dpapi — leave blank to keep"
     } else if auth_optional {
         "Optional for local / loopback endpoint"
     } else {
-        "Enter your API key (saved to Windows Credential Manager)"
+        "Enter your API key (saved encrypted in keys.dpapi)"
     };
     input_row(ui, p, "API Key", &mut state.api_key, key_hint, true);
     ui.add_space(6.0);
@@ -621,6 +623,7 @@ fn render_ready(
     approval_mode: ApprovalMode,
     voice: &VoiceStatusReport,
     vision: &VisionStatusReport,
+    stt_downloading: bool,
     icon_downloading: bool,
     actions: &mut Vec<OnboardingAction>,
 ) {
@@ -681,17 +684,25 @@ fn render_ready(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if voice.installed {
                     badge(ui, p, "Installed", p.success);
-                } else if button(
-                    ui,
-                    p,
-                    "Download (~192 MB)",
-                    Some(Icon::Download),
-                    BtnVariant::Secondary,
-                    24.0,
-                )
-                .clicked()
-                {
-                    actions.push(OnboardingAction::PrepareStt);
+                } else {
+                    ui.add_enabled_ui(!stt_downloading, |ui| {
+                        if button(
+                            ui,
+                            p,
+                            if stt_downloading {
+                                "Downloading…"
+                            } else {
+                                "Download (~257 MiB)"
+                            },
+                            Some(Icon::Download),
+                            BtnVariant::Secondary,
+                            24.0,
+                        )
+                        .clicked()
+                        {
+                            actions.push(OnboardingAction::PrepareStt);
+                        }
+                    });
                 }
             });
         });

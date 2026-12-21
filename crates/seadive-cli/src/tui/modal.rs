@@ -8,14 +8,52 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use seadive_intelligence::{find_provider_preset, supported_thinking_modes};
 use seadive_session::{
-    ProviderTarget, build_provider_summaries_at, check_latest_release, filter_listed_models,
-    install_release_update, prepare_moonshine_model, resolve_key_for_provider,
+    KeyStoreError, ProviderKeyMeta, ProviderTarget, build_provider_summaries_at,
+    check_latest_release, filter_listed_models, install_release_update, list_provider_keys,
+    prepare_moonshine_model, resolve_keys_for_provider_at, resolve_keys_path,
 };
 
 use super::render::centered_rect;
-use super::{ProviderModalView, TuiState, TuiUpdateEvent, UiEvent};
+use super::{KeyManagerSubMode, ProviderModalView, TuiState, TuiUpdateEvent, UiEvent};
 
-const SETTINGS_ROW_COUNT: usize = 11;
+const SETTINGS_ROW_COUNT: usize = 12;
+
+fn load_provider_keys_for_state(state: &TuiState, credential_target: &str) -> Vec<ProviderKeyMeta> {
+    resolve_keys_path(state.session.config_path.as_deref())
+        .and_then(|p| list_provider_keys(&p, credential_target).ok())
+        .unwrap_or_default()
+}
+
+fn open_manage_keys_modal(
+    state: &mut TuiState,
+    target: ProviderTarget,
+    open_models_after: bool,
+    start_in_add: bool,
+    error: Option<String>,
+) {
+    let keys = load_provider_keys_for_state(state, &target.credential_target);
+    let sub_mode = if start_in_add || keys.is_empty() {
+        KeyManagerSubMode::Add {
+            name: String::new(),
+            secret: String::new(),
+            active_field: 1,
+        }
+    } else {
+        KeyManagerSubMode::List
+    };
+    state.provider_modal = Some(ProviderModalView::ManageKeys {
+        provider_id: target.id,
+        provider_name: target.name,
+        base_url: target.base_url,
+        credential_target: target.credential_target,
+        auth_optional: target.auth_optional,
+        keys,
+        selected: 0,
+        sub_mode,
+        open_models_after,
+        error,
+    });
+}
 
 pub(crate) fn open_settings_modal(state: &mut TuiState) {
     state.provider_modal = Some(ProviderModalView::Settings { selected: 0 });
@@ -297,6 +335,28 @@ pub(crate) fn handle_provider_modal_key(
                             open_provider_modal(state);
                             return;
                         }
+                        11 if is_activate => {
+                            let target = ProviderTarget {
+                                id: state
+                                    .session
+                                    .active_config
+                                    .intelligence
+                                    .preset
+                                    .clone()
+                                    .unwrap_or_else(|| state.session.provider_label.clone()),
+                                name: state.session.provider_label.clone(),
+                                base_url: state.session.base_url.clone(),
+                                credential_target: state
+                                    .session
+                                    .active_config
+                                    .intelligence
+                                    .credential_target
+                                    .clone(),
+                                auth_optional: state.session.auth_optional,
+                            };
+                            open_manage_keys_modal(state, target, false, false, None);
+                            return;
+                        }
                         _ => {}
                     }
                 }
@@ -344,17 +404,20 @@ pub(crate) fn handle_provider_modal_key(
                 KeyCode::Char('k' | 'K')
                     if is_text_char(modifiers) && selected < summaries.len() =>
                 {
-                    let item = &summaries[selected];
-                    state.provider_modal = Some(ProviderModalView::ApiKeyPrompt {
-                        provider_id: item.id.clone(),
-                        provider_name: item.name.clone(),
-                        base_url: item.base_url.clone(),
-                        credential_target: item.credential_target.clone(),
-                        auth_optional: item.auth_optional,
-                        input: String::new(),
-                        open_models_after: false,
-                        error: None,
-                    });
+                    let item = summaries[selected].clone();
+                    open_manage_keys_modal(
+                        state,
+                        ProviderTarget {
+                            id: item.id,
+                            name: item.name,
+                            base_url: item.base_url,
+                            credential_target: item.credential_target,
+                            auth_optional: item.auth_optional,
+                        },
+                        false,
+                        false,
+                        None,
+                    );
                 }
                 KeyCode::Char('d' | 'D') | KeyCode::Delete
                     if selected < summaries.len()
@@ -399,16 +462,19 @@ pub(crate) fn handle_provider_modal_key(
                     }
                     let item = summaries[selected].clone();
                     if !item.credential_present && !item.auth_optional {
-                        state.provider_modal = Some(ProviderModalView::ApiKeyPrompt {
-                            provider_id: item.id,
-                            provider_name: item.name,
-                            base_url: item.base_url,
-                            credential_target: item.credential_target,
-                            auth_optional: item.auth_optional,
-                            input: String::new(),
-                            open_models_after: true,
-                            error: None,
-                        });
+                        open_manage_keys_modal(
+                            state,
+                            ProviderTarget {
+                                id: item.id,
+                                name: item.name,
+                                base_url: item.base_url,
+                                credential_target: item.credential_target,
+                                auth_optional: item.auth_optional,
+                            },
+                            true,
+                            true,
+                            None,
+                        );
                     } else {
                         start_models_fetch_view(
                             rt,
@@ -433,100 +499,347 @@ pub(crate) fn handle_provider_modal_key(
                 }
             }
         }
-        ProviderModalView::ApiKeyPrompt {
+        ProviderModalView::ManageKeys {
             provider_id,
             provider_name,
             base_url,
             credential_target,
             auth_optional,
-            mut input,
+            mut keys,
+            mut selected,
+            sub_mode,
             open_models_after,
-            error,
-        } => match code {
-            KeyCode::Esc => {
+            mut error,
+        } => {
+            let mut next_sub = sub_mode;
+            let mut keep_open = true;
+            match next_sub {
+                KeyManagerSubMode::Add {
+                    mut name,
+                    mut secret,
+                    mut active_field,
+                } => match code {
+                    KeyCode::Esc => {
+                        if keys.is_empty() {
+                            open_provider_modal(state);
+                            return;
+                        }
+                        error = None;
+                        next_sub = KeyManagerSubMode::List;
+                    }
+                    KeyCode::Tab | KeyCode::Down | KeyCode::BackTab | KeyCode::Up => {
+                        active_field = (active_field + 1) % 2;
+                        error = None;
+                        next_sub = KeyManagerSubMode::Add {
+                            name,
+                            secret,
+                            active_field,
+                        };
+                    }
+                    KeyCode::Backspace => {
+                        if active_field == 0 {
+                            name.pop();
+                        } else {
+                            secret.pop();
+                        }
+                        error = None;
+                        next_sub = KeyManagerSubMode::Add {
+                            name,
+                            secret,
+                            active_field,
+                        };
+                    }
+                    KeyCode::Char(c) if is_text_char(modifiers) => {
+                        if active_field == 0 {
+                            name.push(c);
+                        } else {
+                            secret.push(c);
+                        }
+                        error = None;
+                        next_sub = KeyManagerSubMode::Add {
+                            name,
+                            secret,
+                            active_field,
+                        };
+                    }
+                    KeyCode::Enter => {
+                        if active_field == 0 && secret.trim().is_empty() {
+                            next_sub = KeyManagerSubMode::Add {
+                                name,
+                                secret,
+                                active_field: 1,
+                            };
+                        } else {
+                            let label_opt = (!name.trim().is_empty()).then_some(name.as_str());
+                            match state.session.add_api_key(
+                                rt,
+                                &credential_target,
+                                label_opt,
+                                &secret,
+                            ) {
+                                Ok(_meta) => {
+                                    if open_models_after {
+                                        start_models_fetch_view(
+                                            rt,
+                                            state,
+                                            ev_tx,
+                                            ProviderTarget {
+                                                id: provider_id,
+                                                name: provider_name,
+                                                base_url,
+                                                credential_target,
+                                                auth_optional,
+                                            },
+                                        );
+                                        return;
+                                    }
+                                    keys = load_provider_keys_for_state(state, &credential_target);
+                                    selected = keys.len().saturating_sub(1);
+                                    error = None;
+                                    next_sub = KeyManagerSubMode::List;
+                                }
+                                Err(err) => {
+                                    error = Some(err.to_string());
+                                    next_sub = KeyManagerSubMode::Add {
+                                        name,
+                                        secret,
+                                        active_field,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        next_sub = KeyManagerSubMode::Add {
+                            name,
+                            secret,
+                            active_field,
+                        };
+                    }
+                },
+                KeyManagerSubMode::Rename { key_id, mut input } => match code {
+                    KeyCode::Esc => {
+                        error = None;
+                        next_sub = KeyManagerSubMode::List;
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        error = None;
+                        next_sub = KeyManagerSubMode::Rename { key_id, input };
+                    }
+                    KeyCode::Char(c) if is_text_char(modifiers) => {
+                        input.push(c);
+                        error = None;
+                        next_sub = KeyManagerSubMode::Rename { key_id, input };
+                    }
+                    KeyCode::Enter => {
+                        match state
+                            .session
+                            .rename_api_key(&credential_target, key_id, &input)
+                        {
+                            Ok(()) => {
+                                keys = load_provider_keys_for_state(state, &credential_target);
+                                error = None;
+                                next_sub = KeyManagerSubMode::List;
+                            }
+                            Err(err) => {
+                                error = Some(err.to_string());
+                                next_sub = KeyManagerSubMode::Rename { key_id, input };
+                            }
+                        }
+                    }
+                    _ => {
+                        next_sub = KeyManagerSubMode::Rename { key_id, input };
+                    }
+                },
+                KeyManagerSubMode::ConfirmDelete { key_id } => match code {
+                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                        match state.session.delete_api_key(rt, &credential_target, key_id) {
+                            Ok(()) => {
+                                keys = load_provider_keys_for_state(state, &credential_target);
+                                selected = selected.min(keys.len());
+                                error = None;
+                            }
+                            Err(err) => {
+                                error = Some(err.to_string());
+                            }
+                        }
+                        next_sub = KeyManagerSubMode::List;
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                        error = None;
+                        next_sub = KeyManagerSubMode::List;
+                    }
+                    _ => {
+                        next_sub = KeyManagerSubMode::ConfirmDelete { key_id };
+                    }
+                },
+                KeyManagerSubMode::List => {
+                    let total_rows = keys.len() + 1;
+                    selected = selected.min(total_rows.saturating_sub(1));
+                    let on_key = selected < keys.len();
+                    let shift = modifiers.contains(KeyModifiers::SHIFT);
+                    match code {
+                        KeyCode::Esc => {
+                            keep_open = false;
+                        }
+                        KeyCode::Up if shift && on_key => {
+                            let key_id = keys[selected].id;
+                            match state
+                                .session
+                                .move_api_key(rt, &credential_target, key_id, -1)
+                            {
+                                Ok(()) => {
+                                    keys = load_provider_keys_for_state(state, &credential_target);
+                                    selected = selected.saturating_sub(1);
+                                    error = None;
+                                }
+                                Err(err) => error = Some(err.to_string()),
+                            }
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                        KeyCode::Down if shift && on_key => {
+                            let key_id = keys[selected].id;
+                            match state
+                                .session
+                                .move_api_key(rt, &credential_target, key_id, 1)
+                            {
+                                Ok(()) => {
+                                    keys = load_provider_keys_for_state(state, &credential_target);
+                                    if selected + 1 < keys.len() {
+                                        selected += 1;
+                                    }
+                                    error = None;
+                                }
+                                Err(err) => error = Some(err.to_string()),
+                            }
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                        KeyCode::Up => {
+                            selected = selected.saturating_sub(1);
+                            error = None;
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                        KeyCode::Down => {
+                            if selected + 1 < total_rows {
+                                selected += 1;
+                            }
+                            error = None;
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                        KeyCode::Char('a' | 'A' | '+') if is_text_char(modifiers) => {
+                            error = None;
+                            next_sub = KeyManagerSubMode::Add {
+                                name: String::new(),
+                                secret: String::new(),
+                                active_field: 0,
+                            };
+                        }
+                        KeyCode::Enter if !on_key => {
+                            error = None;
+                            next_sub = KeyManagerSubMode::Add {
+                                name: String::new(),
+                                secret: String::new(),
+                                active_field: 0,
+                            };
+                        }
+                        KeyCode::Char(' ') | KeyCode::Char('e' | 'E')
+                            if on_key
+                                && (code == KeyCode::Char(' ') || is_text_char(modifiers)) =>
+                        {
+                            let item = &keys[selected];
+                            let next_enabled = !item.enabled;
+                            match state.session.set_api_key_enabled(
+                                rt,
+                                &credential_target,
+                                item.id,
+                                next_enabled,
+                            ) {
+                                Ok(()) => {
+                                    keys = load_provider_keys_for_state(state, &credential_target);
+                                    error = None;
+                                }
+                                Err(KeyStoreError::LastEnabledKey) => {
+                                    error = Some(
+                                        "At least one API key must remain enabled for this provider."
+                                            .to_string(),
+                                    );
+                                }
+                                Err(err) => error = Some(err.to_string()),
+                            }
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                        KeyCode::Char('u' | 'U') if on_key && is_text_char(modifiers) => {
+                            let key_id = keys[selected].id;
+                            match state
+                                .session
+                                .move_api_key(rt, &credential_target, key_id, -1)
+                            {
+                                Ok(()) => {
+                                    keys = load_provider_keys_for_state(state, &credential_target);
+                                    selected = selected.saturating_sub(1);
+                                    error = None;
+                                }
+                                Err(err) => error = Some(err.to_string()),
+                            }
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                        KeyCode::Char('j' | 'J') if on_key && is_text_char(modifiers) => {
+                            let key_id = keys[selected].id;
+                            match state
+                                .session
+                                .move_api_key(rt, &credential_target, key_id, 1)
+                            {
+                                Ok(()) => {
+                                    keys = load_provider_keys_for_state(state, &credential_target);
+                                    if selected + 1 < keys.len() {
+                                        selected += 1;
+                                    }
+                                    error = None;
+                                }
+                                Err(err) => error = Some(err.to_string()),
+                            }
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                        KeyCode::Char('r' | 'R') if on_key && is_text_char(modifiers) => {
+                            let item = &keys[selected];
+                            error = None;
+                            next_sub = KeyManagerSubMode::Rename {
+                                key_id: item.id,
+                                input: item.name.clone(),
+                            };
+                        }
+                        KeyCode::Char('d' | 'D') | KeyCode::Delete
+                            if on_key && (code == KeyCode::Delete || is_text_char(modifiers)) =>
+                        {
+                            error = None;
+                            next_sub = KeyManagerSubMode::ConfirmDelete {
+                                key_id: keys[selected].id,
+                            };
+                        }
+                        _ => {
+                            next_sub = KeyManagerSubMode::List;
+                        }
+                    }
+                }
+            }
+            if !keep_open {
                 open_provider_modal(state);
-            }
-            KeyCode::Backspace => {
-                input.pop();
-                state.provider_modal = Some(ProviderModalView::ApiKeyPrompt {
+            } else {
+                state.provider_modal = Some(ProviderModalView::ManageKeys {
                     provider_id,
                     provider_name,
                     base_url,
                     credential_target,
                     auth_optional,
-                    input,
-                    open_models_after,
-                    error: None,
-                });
-            }
-            KeyCode::Char(c) if is_text_char(modifiers) => {
-                input.push(c);
-                state.provider_modal = Some(ProviderModalView::ApiKeyPrompt {
-                    provider_id,
-                    provider_name,
-                    base_url,
-                    credential_target,
-                    auth_optional,
-                    input,
-                    open_models_after,
-                    error: None,
-                });
-            }
-            KeyCode::Enter => {
-                if let Err(err) = state.session.update_api_key(rt, &credential_target, &input) {
-                    state.provider_modal = Some(ProviderModalView::ApiKeyPrompt {
-                        provider_id,
-                        provider_name,
-                        base_url,
-                        credential_target,
-                        auth_optional,
-                        input,
-                        open_models_after,
-                        error: Some(err.to_string()),
-                    });
-                    return;
-                }
-                if open_models_after {
-                    start_models_fetch_view(
-                        rt,
-                        state,
-                        ev_tx,
-                        ProviderTarget {
-                            id: provider_id,
-                            name: provider_name,
-                            base_url,
-                            credential_target,
-                            auth_optional,
-                        },
-                    );
-                } else {
-                    let summaries = build_provider_summaries_at(
-                        &state.session.active_config,
-                        &state.session.env_keys,
-                        state.session.config_path.as_deref(),
-                    );
-                    state.provider_modal = Some(ProviderModalView::Providers {
-                        selected: 0,
-                        status_msg: Some(format!(
-                            "Saved API key for {provider_name} (keys.dpapi)."
-                        )),
-                        summaries,
-                    });
-                }
-            }
-            _ => {
-                state.provider_modal = Some(ProviderModalView::ApiKeyPrompt {
-                    provider_id,
-                    provider_name,
-                    base_url,
-                    credential_target,
-                    auth_optional,
-                    input,
+                    keys,
+                    selected,
+                    sub_mode: next_sub,
                     open_models_after,
                     error,
                 });
             }
-        },
+        }
         ProviderModalView::CustomForm {
             mut name,
             mut base_url,
@@ -617,27 +930,26 @@ pub(crate) fn handle_provider_modal_key(
                             credential_target: profile.credential_target,
                             auth_optional: profile.auth_optional,
                         };
-                        let has_key = resolve_key_for_provider(
+                        let keys_path = resolve_keys_path(state.session.config_path.as_deref());
+                        let has_key = !resolve_keys_for_provider_at(
+                            keys_path.as_deref(),
                             &state.session.env_keys,
                             &target.base_url,
                             Some(&target.id),
                             &target.credential_target,
                         )
-                        .is_some();
+                        .is_empty();
                         if !has_key && !target.auth_optional {
-                            state.provider_modal = Some(ProviderModalView::ApiKeyPrompt {
-                                provider_id: target.id,
-                                provider_name: target.name,
-                                base_url: target.base_url,
-                                credential_target: target.credential_target,
-                                auth_optional: target.auth_optional,
-                                input: String::new(),
-                                open_models_after: true,
-                                error: Some(
+                            open_manage_keys_modal(
+                                state,
+                                target,
+                                true,
+                                true,
+                                Some(
                                     "Remote endpoint requires an API key (saved profile; enter key now)."
                                         .to_string(),
                                 ),
-                            });
+                            );
                         } else {
                             start_models_fetch_view(rt, state, ev_tx, target);
                         }
@@ -1468,6 +1780,22 @@ pub(crate) fn draw_provider_modal(
                         state.session.provider_label, state.session.model
                     ),
                 ),
+                ("Active API Keys", {
+                    let active_keys = load_provider_keys_for_state(
+                        state,
+                        &state.session.active_config.intelligence.credential_target,
+                    );
+                    if active_keys.is_empty() {
+                        if state.session.auth_optional {
+                            "Local/Optional (Enter to manage)".to_string()
+                        } else {
+                            "No Key (Enter to add)".to_string()
+                        }
+                    } else {
+                        let on = active_keys.iter().filter(|k| k.enabled).count();
+                        format!("{on}/{} enabled (Enter to manage)", active_keys.len())
+                    }
+                }),
             ];
             let inner = Layout::default()
                 .direction(Direction::Vertical)
@@ -1546,12 +1874,14 @@ pub(crate) fn draw_provider_modal(
                 .map(|(i, s)| {
                     let marker = if s.active { "*" } else { " " };
                     let kind_tag = if s.kind == "custom" { "[Custom] " } else { "" };
-                    let key_tag = if s.credential_present {
-                        "Key OK"
+                    let key_tag = if !s.keys.is_empty() {
+                        format!("{}/{} Keys", s.enabled_key_count, s.keys.len())
+                    } else if s.credential_present {
+                        "Key OK".to_string()
                     } else if s.auth_optional {
-                        "Local/Opt"
+                        "Local/Opt".to_string()
                     } else {
-                        "No Key"
+                        "No Key".to_string()
                     };
                     let text = format!(
                         "{marker} {kind_tag}{:<18} | {:<9} | {}",
@@ -1588,7 +1918,7 @@ pub(crate) fn draw_provider_modal(
 
             f.render_widget(List::new(items), inner[0]);
             let footer_text = status_msg.as_deref().unwrap_or(
-                "[Up/Down] Select | [Enter] List Compatible Models | [A] Add Custom | [K] Set API Key | [D] Remove Custom | [Esc] Close",
+                "[Up/Down] Select | [Enter] Models | [K] Manage Keys | [A] Add Custom | [D] Remove Custom | [Esc] Close",
             );
             f.render_widget(
                 Paragraph::new(footer_text)
@@ -1597,46 +1927,202 @@ pub(crate) fn draw_provider_modal(
                 inner[1],
             );
         }
-        ProviderModalView::ApiKeyPrompt {
+        ProviderModalView::ManageKeys {
             provider_name,
             credential_target,
-            input,
+            keys,
+            selected,
+            sub_mode,
             error,
             ..
         } => {
-            let masked = "*".repeat(input.chars().count());
-            let mut lines = vec![
-                Line::from(format!("Provider: {provider_name}")),
-                Line::from(format!(
-                    "Stored encrypted in shared keys.dpapi (`{credential_target}`)"
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    format!("API Key: {masked}_"),
-                    Style::default().fg(Color::Yellow),
-                )),
-            ];
-            if let Some(err) = error {
-                lines.push(Line::from(""));
-                lines.push(Line::from(Span::styled(
-                    err.as_str(),
-                    Style::default().fg(Color::LightRed),
-                )));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(format!("API Keys — {provider_name} (keys.dpapi)"));
+            match sub_mode {
+                KeyManagerSubMode::Add {
+                    name,
+                    secret,
+                    active_field,
+                } => {
+                    let f_style = |idx: usize| {
+                        if *active_field == idx {
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::White)
+                        }
+                    };
+                    let masked = "*".repeat(secret.chars().count());
+                    let mut lines = vec![
+                        Line::from(format!(
+                            "Stored encrypted in shared keys.dpapi (`{credential_target}`)"
+                        )),
+                        Line::from(
+                            "Never read from environment variables or Windows Credential Manager.",
+                        ),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            format!(
+                                "{} Label (opt): {}",
+                                if *active_field == 0 { ">" } else { " " },
+                                name
+                            ),
+                            f_style(0),
+                        )),
+                        Line::from(Span::styled(
+                            format!(
+                                "{} API Key:     {masked}_",
+                                if *active_field == 1 { ">" } else { " " }
+                            ),
+                            f_style(1),
+                        )),
+                    ];
+                    if let Some(err) = error {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            err.as_str(),
+                            Style::default().fg(Color::LightRed),
+                        )));
+                    }
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "[Tab/Up/Down] Switch Field   [Enter] Add Key   [Esc] Back",
+                        Style::default().fg(Color::Green),
+                    )));
+                    f.render_widget(
+                        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+                        popup,
+                    );
+                }
+                KeyManagerSubMode::Rename { key_id, input } => {
+                    let mut lines = vec![
+                        Line::from(format!("Rename API key #{key_id} for {provider_name}")),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            format!("New Label: {input}_"),
+                            Style::default()
+                                .fg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                    ];
+                    if let Some(err) = error {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            err.as_str(),
+                            Style::default().fg(Color::LightRed),
+                        )));
+                    }
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "[Enter] Save Name   [Esc] Cancel",
+                        Style::default().fg(Color::Green),
+                    )));
+                    f.render_widget(
+                        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+                        popup,
+                    );
+                }
+                KeyManagerSubMode::ConfirmDelete { key_id } => {
+                    let key_desc = keys.iter().find(|k| k.id == *key_id).map_or_else(
+                        || format!("#{key_id}"),
+                        |k| format!("{} ({})", k.name, k.masked),
+                    );
+                    let lines = vec![
+                        Line::from(Span::styled(
+                            format!("Delete API key `{key_desc}` from {provider_name}?"),
+                            Style::default()
+                                .fg(Color::LightRed)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(""),
+                        Line::from(
+                            "This removes the key from the shared GUI & CLI keys.dpapi store.",
+                        ),
+                        Line::from(""),
+                        Line::from(Span::styled(
+                            "[Y / Enter] Delete   [N / Esc] Cancel",
+                            Style::default().fg(Color::Yellow),
+                        )),
+                    ];
+                    f.render_widget(
+                        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+                        popup,
+                    );
+                }
+                KeyManagerSubMode::List => {
+                    let inner = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Min(4), Constraint::Length(3)])
+                        .margin(1)
+                        .split(popup);
+                    f.render_widget(block, popup);
+
+                    let total_rows = keys.len() + 1;
+                    let sel = (*selected).min(total_rows.saturating_sub(1));
+                    let visible_rows = inner[0].height as usize;
+                    let offset = sel.saturating_sub(visible_rows.saturating_sub(1));
+                    let mut items: Vec<ListItem<'_>> = keys
+                        .iter()
+                        .enumerate()
+                        .skip(offset)
+                        .take(visible_rows)
+                        .map(|(i, k)| {
+                            let st = if k.enabled { "ON " } else { "OFF" };
+                            let text = format!(" #{} [{}] {:<18} {}", i + 1, st, k.name, k.masked);
+                            let style = if i == sel {
+                                Style::default()
+                                    .fg(Color::Black)
+                                    .bg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD)
+                            } else if k.enabled {
+                                Style::default().fg(Color::White)
+                            } else {
+                                Style::default().fg(Color::DarkGray)
+                            };
+                            ListItem::new(Line::from(Span::styled(text, style)))
+                        })
+                        .collect();
+
+                    if items.len() < visible_rows && offset <= keys.len() {
+                        let add_style = if sel == keys.len() {
+                            Style::default()
+                                .fg(Color::Black)
+                                .bg(Color::Yellow)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Yellow)
+                        };
+                        items.push(ListItem::new(Line::from(Span::styled(
+                            " + Add API Key (append to failover order)...",
+                            add_style,
+                        ))));
+                    }
+
+                    f.render_widget(List::new(items), inner[0]);
+                    let status_line = error.as_deref().unwrap_or(
+                        "Enabled keys are tried from #1 downward on quota/auth errors (shared with GUI).",
+                    );
+                    let status_color = if error.is_some() {
+                        Color::LightRed
+                    } else {
+                        Color::DarkGray
+                    };
+                    f.render_widget(
+                        Paragraph::new(vec![
+                            Line::from(Span::styled(status_line, Style::default().fg(status_color))),
+                            Line::from(Span::styled(
+                                "[Space/E] Toggle | [U/Shift+Up] Up | [J/Shift+Dn] Down | [R] Rename | [A] Add | [D] Delete | [Esc] Back",
+                                Style::default().fg(Color::Green),
+                            )),
+                        ])
+                        .wrap(Wrap { trim: true }),
+                        inner[1],
+                    );
+                }
             }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "[Enter] Save Key    [Esc] Back",
-                Style::default().fg(Color::Green),
-            )));
-            f.render_widget(
-                Paragraph::new(lines).wrap(Wrap { trim: true }).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .border_style(Style::default().fg(Color::Yellow))
-                        .title("Set Provider API Key"),
-                ),
-                popup,
-            );
         }
         ProviderModalView::CustomForm {
             name,
@@ -1882,7 +2368,7 @@ pub(crate) fn draw_provider_modal(
                             "No API keys, credentials, or user data are bundled with Seadive.",
                         ),
                         Line::from(
-                            "Your keys stay encrypted in Windows Credential Manager (never in config.toml).",
+                            "Your keys stay encrypted in keys.dpapi (Windows DPAPI), never in config.toml or env vars.",
                         ),
                         Line::from(""),
                         Line::from(Span::styled(
@@ -2031,7 +2517,7 @@ pub(crate) fn draw_provider_modal(
                         } else if item.auth_optional {
                             "API key optional for local endpoint."
                         } else {
-                            "Stored encrypted in Windows Credential Manager."
+                            "Stored encrypted in shared keys.dpapi (Windows DPAPI)."
                         };
                         lines.push(Line::from(Span::styled(
                             hint,
@@ -2066,7 +2552,7 @@ pub(crate) fn draw_provider_modal(
                         Style::default().fg(Color::Green),
                     )));
                     lines.push(Line::from(Span::styled(
-                        "Optional later: [F3] Settings -> Moonshine CPU voice STT (~192 MB).",
+                        "Optional later: [F3] Settings -> Moonshine CPU voice STT (~257 MiB).",
                         Style::default().fg(Color::DarkGray),
                     )));
                     f.render_widget(

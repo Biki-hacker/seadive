@@ -13,8 +13,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ,
-    KEY_SET_VALUE, REG_DWORD, REG_SZ, RRF_RT_ANY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey,
-    RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    KEY_SET_VALUE, REG_DWORD, REG_SZ, RRF_RT_ANY, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::UI::Shell::{
     AO_NONE, ApplicationActivationManager, BHID_EnumItems, FOLDERID_AppsFolder,
@@ -336,8 +336,31 @@ pub fn shell_open_target(target: &str) -> Result<(), DesktopError> {
     }
 }
 
-/// Activates an installed Windows app by its `AppUserModelId` (or direct KnownFolder Win32 path)
-/// and returns its live process ID.
+/// Resolves a Start Menu `AppUserModelId` that maps directly to a Win32 executable on disk
+/// (KnownFolder-GUID entry, direct absolute `.exe` path, or `App Paths` registry entry).
+/// Returns `None` for packaged UWP/MSIX `PFN!AppId` entries, URLs, or non-path IDs.
+#[must_use]
+pub fn resolve_direct_start_app_executable(aumid: &str) -> Option<PathBuf> {
+    let trimmed = aumid.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || trimmed.contains('!') {
+        return None;
+    }
+    if let Some(exe) = resolve_known_folder_executable(trimmed) {
+        return Some(exe);
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.is_absolute() && as_path.is_file() {
+        return Some(as_path.to_path_buf());
+    }
+    resolve_app_path_registry(trimmed)
+}
+
+/// Activates an installed Windows app by its `AppUserModelId` (or direct Win32 path / registry alias)
+/// and returns its live process ID (`0` when launched via `ShellExecuteW` fallback).
 pub fn activate_start_app(aumid: &str, args: &[String]) -> Result<u32, DesktopError> {
     let trimmed = aumid.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -352,17 +375,23 @@ pub fn activate_start_app(aumid: &str, args: &[String]) -> Result<u32, DesktopEr
             detail: "application arguments must not contain NUL".to_string(),
         });
     }
-    // Win32 KnownFolder-GUID entries (e.g. `{7C5A40EF-...}\Steam\Steam.exe`) fail
-    // `IApplicationActivationManager::ActivateApplication` with `E_INVALIDARG (0x80070057)`.
-    if let Some(exe) = resolve_known_folder_executable(trimmed) {
+    // Win32 KnownFolder-GUID entries, direct paths (`D:\Blender\blender-launcher.exe`), and
+    // bare App Paths IDs (`Chrome`, `MSEdge`) fail `IApplicationActivationManager::ActivateApplication`
+    // with `E_INVALIDARG (0x80070057)`.
+    if let Some(exe) = resolve_direct_start_app_executable(trimmed) {
         let child = std::process::Command::new(&exe)
             .args(args)
             .spawn()
             .map_err(|e| DesktopError::PlatformError {
-                operation: "Command::spawn(KnownFolderExe)",
+                operation: "Command::spawn(DirectStartApp)",
                 detail: format!("failed launching `{}`: {e}", exe.display()),
             })?;
         return Ok(child.id());
+    }
+    // Desktop shortcut AUMIDs without `!` (e.g. `electron.app.Antigravity`) are not packaged
+    // UWP/MSIX `PFN!AppId` targets; open them directly through `shell:AppsFolder\<AUMID>`.
+    if !trimmed.contains('!') && args.is_empty() {
+        return shell_open_target(&format!("shell:AppsFolder\\{trimmed}")).map(|()| 0);
     }
     let _com = ComInitGuard::enter()?;
     let aumid_w: Vec<u16> = trimmed.encode_utf16().chain(std::iter::once(0)).collect();
@@ -382,7 +411,7 @@ pub fn activate_start_app(aumid: &str, args: &[String]) -> Result<u32, DesktopEr
     };
 
     // SAFETY: Standard Win32 COM activation of an installed `AppUserModelId`.
-    unsafe {
+    let act_res = unsafe {
         let mgr: IApplicationActivationManager =
             CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_ALL).map_err(|e| {
                 DesktopError::PlatformError {
@@ -391,10 +420,16 @@ pub fn activate_start_app(aumid: &str, args: &[String]) -> Result<u32, DesktopEr
                 }
             })?;
         mgr.ActivateApplication(PCWSTR(aumid_w.as_ptr()), args_pcwstr, AO_NONE)
-            .map_err(|e| DesktopError::PlatformError {
-                operation: "IApplicationActivationManager::ActivateApplication",
-                detail: format!("failed activating `{trimmed}`: {e}"),
-            })
+    };
+    match act_res {
+        Ok(pid) => Ok(pid),
+        Err(e) if e.code().0 == 0x8007_0057_u32 as i32 && args.is_empty() => {
+            shell_open_target(&format!("shell:AppsFolder\\{trimmed}")).map(|()| 0)
+        }
+        Err(e) => Err(DesktopError::PlatformError {
+            operation: "IApplicationActivationManager::ActivateApplication",
+            detail: format!("failed activating `{trimmed}`: {e}"),
+        }),
     }
 }
 
@@ -885,6 +920,26 @@ fn set_reg_dword(key: HKEY, name: &str, value: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_w = encode_wide_nul(subkey);
+    let name_w = encode_wide_nul(value_name);
+    let mut val: u32 = 0;
+    let mut byte_len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: Read-only DWORD query into stack `val`.
+    let err = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey_w.as_ptr()),
+            PCWSTR(name_w.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut val as *mut u32).cast::<c_void>()),
+            Some(&mut byte_len),
+        )
+    };
+    (err == ERROR_SUCCESS).then_some(val)
+}
+
 fn sync_uninstall_key_version(
     root: HKEY,
     subkey: &str,
@@ -903,6 +958,19 @@ fn sync_uninstall_key_version(
         .filter_map(|value| read_reg_sz(root, subkey, Some(value)))
         .any(|recorded| normalize_windows_dir(Path::new(&recorded)) == target);
     if !matches_install {
+        return Ok(false);
+    }
+
+    let clean_version = version.trim().trim_start_matches(['v', 'V']);
+    let expected_name = format!("{app_name} {clean_version}");
+    let already_synced = read_reg_sz(root, subkey, Some("DisplayName")).as_deref()
+        == Some(expected_name.as_str())
+        && read_reg_sz(root, subkey, Some("DisplayVersion")).as_deref() == Some(clean_version)
+        && read_reg_dword(root, subkey, "MajorVersion") == Some(major)
+        && read_reg_dword(root, subkey, "MinorVersion") == Some(minor)
+        && read_reg_dword(root, subkey, "VersionMajor") == Some(major)
+        && read_reg_dword(root, subkey, "VersionMinor") == Some(minor);
+    if already_synced {
         return Ok(false);
     }
 
@@ -926,8 +994,7 @@ fn sync_uninstall_key_version(
     }
     let _guard = RegKeyGuard(key);
 
-    let clean_version = version.trim().trim_start_matches(['v', 'V']);
-    set_reg_sz(key, "DisplayName", &format!("{app_name} {clean_version}"))?;
+    set_reg_sz(key, "DisplayName", &expected_name)?;
     set_reg_sz(key, "DisplayVersion", clean_version)?;
     set_reg_dword(key, "MajorVersion", major)?;
     set_reg_dword(key, "MinorVersion", minor)?;
@@ -1350,6 +1417,26 @@ mod tests {
     }
 
     #[test]
+    fn resolves_direct_exe_and_rejects_uwp_and_invalid_aumids() {
+        if let Ok(exe) = std::env::current_exe() {
+            let resolved = super::resolve_direct_start_app_executable(&exe.to_string_lossy());
+            assert_eq!(resolved.as_deref(), Some(exe.as_path()));
+        }
+        assert!(
+            super::resolve_direct_start_app_executable("Microsoft.Paint_8wekyb3d8bbwe!App")
+                .is_none()
+        );
+        assert!(super::resolve_direct_start_app_executable("electron.app.Antigravity").is_none());
+        assert!(
+            super::resolve_direct_start_app_executable("https://support.steampowered.com/")
+                .is_none()
+        );
+        assert!(
+            super::resolve_direct_start_app_executable(r"C:\nonexistent\missing.exe").is_none()
+        );
+    }
+
+    #[test]
     fn resolves_app_paths_safely_and_rejects_paths_or_missing_names() {
         assert!(super::resolve_app_path_registry("").is_none());
         assert!(super::resolve_app_path_registry(r"C:\Windows\notepad.exe").is_none());
@@ -1387,15 +1474,14 @@ mod tests {
     #[test]
     fn syncs_uninstall_registry_version_only_when_install_dir_matches() {
         use super::{
-            RegKeyGuard, encode_wide_nul, read_reg_sz, set_reg_dword, set_reg_sz,
+            RegKeyGuard, encode_wide_nul, read_reg_dword, read_reg_sz, set_reg_dword, set_reg_sz,
             sync_uninstall_key_version,
         };
-        use std::ffi::c_void;
         use std::path::Path;
         use windows::Win32::Foundation::ERROR_SUCCESS;
         use windows::Win32::System::Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPEN_CREATE_OPTIONS,
-            RRF_RT_REG_DWORD, RegCreateKeyExW, RegDeleteKeyW, RegGetValueW,
+            RegCreateKeyExW, RegDeleteKeyW,
         };
         use windows::core::PCWSTR;
 
@@ -1408,26 +1494,6 @@ mod tests {
                     let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()));
                 }
             }
-        }
-
-        fn read_reg_dword(root: HKEY, subkey: &str, value_name: &str) -> Option<u32> {
-            let subkey_w = encode_wide_nul(subkey);
-            let name_w = encode_wide_nul(value_name);
-            let mut val: u32 = 0;
-            let mut byte_len = std::mem::size_of::<u32>() as u32;
-            // SAFETY: Read-only DWORD query into stack `val`.
-            let err = unsafe {
-                RegGetValueW(
-                    root,
-                    PCWSTR(subkey_w.as_ptr()),
-                    PCWSTR(name_w.as_ptr()),
-                    RRF_RT_REG_DWORD,
-                    None,
-                    Some((&mut val as *mut u32).cast::<c_void>()),
-                    Some(&mut byte_len),
-                )
-            };
-            (err == ERROR_SUCCESS).then_some(val)
         }
 
         let subkey = format!(r"Software\SeadiveTestUninstallSync_{}", std::process::id());
@@ -1515,5 +1581,19 @@ mod tests {
                 Some(2)
             );
         }
+
+        // Calling sync again once all fields match is a read-only no-op.
+        assert_eq!(
+            sync_uninstall_key_version(
+                HKEY_CURRENT_USER,
+                &subkey,
+                "Seadive",
+                Path::new(r"C:\Users\Test\AppData\Local\Programs\Seadive"),
+                "0.2.5",
+                0,
+                2,
+            ),
+            Ok(false)
+        );
     }
 }

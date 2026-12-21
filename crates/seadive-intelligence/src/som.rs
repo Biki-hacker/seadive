@@ -5,11 +5,13 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ndarray::ArrayViewD;
 use ort::inputs;
 use ort::session::Session;
 use ort::value::TensorRef;
+use reqwest::header::CONTENT_ENCODING;
 use seadive_core::{CapturedFrame, Rect, ScreenPoint, default_config_path};
 use seadive_runtime::CancelToken;
 use seadive_safety::redact_secrets;
@@ -27,6 +29,45 @@ pub const ICON_DETECT_MODEL_DIR_NAME: &str = "icon-detect";
 
 /// Canonical filename for the quantized icon detector ONNX model.
 pub const ICON_DETECT_MODEL_FILENAME: &str = "model_int8.onnx";
+
+/// Minimum plausible byte size for a valid `model_int8.onnx` download (~3.08 MiB real).
+pub const ICON_DETECT_MIN_BYTES: u64 = 100_000;
+
+/// Returns `true` when `path` is a regular file meeting at least `min_bytes`.
+#[must_use]
+pub fn is_valid_model_file(path: &Path, min_bytes: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() >= min_bytes)
+}
+
+const DOWNLOAD_MAX_ATTEMPTS: u32 = 3;
+const DOWNLOAD_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Retries `fs::rename` briefly to ride out transient Windows Defender/indexer locks on new models.
+pub(crate) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for delay_ms in [0_u64, 100, 200, 400, 800, 1_000] {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retryable = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(err);
+                if !retryable {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+}
 
 /// Default maximum SoM tags embedded on a frame/context to preserve token economy.
 pub const DEFAULT_MAX_SOM_MARKS: usize = 64;
@@ -150,7 +191,155 @@ pub fn resolve_icon_detect_model_path(data_dir: Option<&Path>) -> PathBuf {
     )
 }
 
-/// Streams a remote model file into `dest_path` atomically if missing.
+/// Downloads `url` to `part_path` with retries, per-chunk idle timeout, and length verification.
+pub(crate) async fn download_file_verified(
+    url: &str,
+    part_path: &Path,
+    min_bytes: u64,
+    label: &str,
+    cancel: &CancelToken,
+) -> Result<u64, IntelligenceError> {
+    let client = crate::catalog::download_http_client()?;
+    let mut last_err: Option<IntelligenceError> = None;
+
+    for attempt in 1..=DOWNLOAD_MAX_ATTEMPTS {
+        if cancel.is_cancelled() {
+            return Err(IntelligenceError::Cancelled);
+        }
+        if attempt > 1 {
+            let backoff = Duration::from_millis(500 * u64::from(attempt - 1));
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(IntelligenceError::Cancelled),
+                () = tokio::time::sleep(backoff) => {}
+            }
+        }
+
+        let _ = fs::remove_file(part_path);
+        let resp = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(IntelligenceError::Cancelled),
+            res = tokio::time::timeout(DOWNLOAD_HEADER_TIMEOUT, client.get(url).send()) => {
+                match res {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(err)) => {
+                        last_err = Some(IntelligenceError::ProviderUnavailable {
+                            detail: format!("failed fetching {label} from {url}: {err}"),
+                        });
+                        continue;
+                    }
+                    Err(_) => {
+                        last_err = Some(IntelligenceError::ProviderUnavailable {
+                            detail: format!("timed out connecting to {url} for {label}"),
+                        });
+                        continue;
+                    }
+                }
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let err = IntelligenceError::HttpStatus {
+                status: status.as_u16(),
+                detail: format!("failed downloading {label} from {url}"),
+            };
+            if is_retryable_status(status.as_u16()) && attempt < DOWNLOAD_MAX_ATTEMPTS {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+
+        // Only enforce Content-Length when the server did not apply transport content encoding.
+        let expected_len = resp
+            .headers()
+            .get(CONTENT_ENCODING)
+            .is_none()
+            .then(|| resp.content_length())
+            .flatten();
+
+        let mut file =
+            File::create(part_path).map_err(|err| IntelligenceError::ProviderUnavailable {
+                detail: format!("failed creating `{}`: {err}", part_path.display()),
+            })?;
+
+        let mut total_bytes: u64 = 0;
+        let mut resp = resp;
+        let mut stream_err: Option<IntelligenceError> = None;
+        loop {
+            let chunk_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(IntelligenceError::Cancelled),
+                res = tokio::time::timeout(DOWNLOAD_CHUNK_TIMEOUT, resp.chunk()) => res,
+            };
+            match chunk_res {
+                Ok(Ok(Some(chunk))) => {
+                    if let Err(err) = file.write_all(&chunk) {
+                        return Err(IntelligenceError::ProviderUnavailable {
+                            detail: format!("failed writing {label} chunk: {err}"),
+                        });
+                    }
+                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
+                    stream_err = Some(IntelligenceError::ProviderUnavailable {
+                        detail: format!("error streaming {label} download: {err}"),
+                    });
+                    break;
+                }
+                Err(_) => {
+                    stream_err = Some(IntelligenceError::ProviderUnavailable {
+                        detail: format!("stalled downloading {label} from {url}"),
+                    });
+                    break;
+                }
+            }
+        }
+        if let Err(err) = file.flush() {
+            return Err(IntelligenceError::ProviderUnavailable {
+                detail: format!("failed flushing {label} file: {err}"),
+            });
+        }
+        drop(file);
+
+        if let Some(err) = stream_err {
+            let _ = fs::remove_file(part_path);
+            last_err = Some(err);
+            continue;
+        }
+        if let Some(expected) = expected_len
+            && total_bytes != expected
+        {
+            let _ = fs::remove_file(part_path);
+            last_err = Some(IntelligenceError::ProviderUnavailable {
+                detail: format!(
+                    "incomplete {label} download (received {total_bytes} of {expected} bytes)"
+                ),
+            });
+            continue;
+        }
+        if total_bytes < min_bytes {
+            let _ = fs::remove_file(part_path);
+            last_err = Some(IntelligenceError::ProviderUnavailable {
+                detail: format!(
+                    "downloaded {label} file unexpectedly small ({total_bytes} bytes, need >= {min_bytes})"
+                ),
+            });
+            continue;
+        }
+        return Ok(total_bytes);
+    }
+
+    Err(
+        last_err.unwrap_or_else(|| IntelligenceError::ProviderUnavailable {
+            detail: format!("failed downloading {label} from {url}"),
+        }),
+    )
+}
+
+/// Streams a remote model file into `dest_path` atomically if missing or undersized.
 pub(crate) async fn download_binary_asset(
     url: &str,
     dest_path: &Path,
@@ -161,11 +350,10 @@ pub(crate) async fn download_binary_asset(
     if cancel.is_cancelled() {
         return Err(IntelligenceError::Cancelled);
     }
+    if is_valid_model_file(dest_path, min_bytes) {
+        return Ok(dest_path.to_path_buf());
+    }
     if dest_path.is_file() {
-        let existing_len = fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
-        if existing_len >= min_bytes {
-            return Ok(dest_path.to_path_buf());
-        }
         let _ = fs::remove_file(dest_path);
     }
 
@@ -194,59 +382,8 @@ pub(crate) async fn download_binary_asset(
         }
     }
     let _cleanup = PartCleanup(part_path.clone());
-    let client = crate::catalog::shared_http_client()?;
 
-    let mut resp = tokio::select! {
-        biased;
-        () = cancel.cancelled() => return Err(IntelligenceError::Cancelled),
-        res = client
-            .get(url)
-            .timeout(std::time::Duration::from_secs(120))
-            .send() => res.map_err(|err| IntelligenceError::ProviderUnavailable {
-                detail: format!("failed fetching {label} model: {err}"),
-            })?
-    };
-    if !resp.status().is_success() {
-        return Err(IntelligenceError::HttpStatus {
-            status: resp.status().as_u16(),
-            detail: format!("failed downloading {label} from {url}"),
-        });
-    }
-
-    let mut file =
-        File::create(&part_path).map_err(|err| IntelligenceError::ProviderUnavailable {
-            detail: format!("failed creating `{}`: {err}", part_path.display()),
-        })?;
-
-    let mut total_bytes: u64 = 0;
-    loop {
-        let chunk_opt = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(IntelligenceError::Cancelled),
-            res = resp.chunk() => res.map_err(|err| IntelligenceError::ProviderUnavailable {
-                detail: format!("error streaming {label} download: {err}"),
-            })?
-        };
-        let Some(chunk) = chunk_opt else {
-            break;
-        };
-        file.write_all(&chunk)
-            .map_err(|err| IntelligenceError::ProviderUnavailable {
-                detail: format!("failed writing {label} chunk: {err}"),
-            })?;
-        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-    }
-    file.flush()
-        .map_err(|err| IntelligenceError::ProviderUnavailable {
-            detail: format!("failed flushing {label} file: {err}"),
-        })?;
-    drop(file);
-
-    if total_bytes < min_bytes {
-        return Err(IntelligenceError::ProviderUnavailable {
-            detail: format!("downloaded {label} file unexpectedly small ({total_bytes} bytes)"),
-        });
-    }
+    let _total_bytes = download_file_verified(url, &part_path, min_bytes, label, cancel).await?;
 
     // Atomic backup-swap so an existing valid asset survives if rename fails.
     let backup_path = dest_path.exists().then(|| {
@@ -255,13 +392,15 @@ pub(crate) async fn download_binary_asset(
         bak
     });
     if let Some(ref bak) = backup_path {
-        fs::rename(dest_path, bak).map_err(|err| IntelligenceError::ProviderUnavailable {
-            detail: format!("failed backing up `{}`: {err}", dest_path.display()),
+        rename_with_retry(dest_path, bak).map_err(|err| {
+            IntelligenceError::ProviderUnavailable {
+                detail: format!("failed backing up `{}`: {err}", dest_path.display()),
+            }
         })?;
     }
-    if let Err(err) = fs::rename(&part_path, dest_path) {
+    if let Err(err) = rename_with_retry(&part_path, dest_path) {
         if let Some(ref bak) = backup_path {
-            let _ = fs::rename(bak, dest_path);
+            let _ = rename_with_retry(bak, dest_path);
         }
         return Err(IntelligenceError::ProviderUnavailable {
             detail: format!("failed finalizing `{}`: {err}", dest_path.display()),
@@ -282,7 +421,7 @@ pub async fn download_icon_detect_model(
     download_binary_asset(
         ICON_DETECT_MODEL_DOWNLOAD_URL,
         dest_path,
-        100_000,
+        ICON_DETECT_MIN_BYTES,
         "icon_detect",
         cancel,
     )
@@ -292,9 +431,12 @@ pub async fn download_icon_detect_model(
 impl IconDetectSession {
     /// Loads `model_int8.onnx` strictly on the CPU execution provider.
     pub fn load(model_path: &Path, threads: usize) -> Result<Self, IntelligenceError> {
-        if !model_path.is_file() {
+        if !is_valid_model_file(model_path, ICON_DETECT_MIN_BYTES) {
             return Err(IntelligenceError::ProviderUnavailable {
-                detail: format!("missing icon_detect model at `{}`", model_path.display()),
+                detail: format!(
+                    "missing or incomplete icon_detect model at `{}`",
+                    model_path.display()
+                ),
             });
         }
         let env = ort_cpu_environment()?;
@@ -2027,5 +2169,86 @@ const fn digit_glyph(byte: u8) -> [u8; 7] {
         b'8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
         b'9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    #[test]
+    fn download_binary_asset_retries_503_and_rejects_truncated_content_length()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            let responses = [
+                // First request: transient 503.
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy"
+                    .to_string(),
+                // Second request: 200 OK with valid payload.
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{}",
+                    "A".repeat(16)
+                ),
+                // Truncated test (3 attempts): always declares 100 bytes but closes after 16.
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789abcdef"
+                    .to_string(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789abcdef"
+                    .to_string(),
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n0123456789abcdef"
+                    .to_string(),
+            ];
+            for resp in responses {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf);
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.flush();
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("seadive-dl-retry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let ok_path = dir.join("ok.onnx");
+        let trunc_path = dir.join("trunc.onnx");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let url = format!("http://{addr}/model.onnx");
+        let ok_res = rt.block_on(download_binary_asset(
+            &url,
+            &ok_path,
+            16,
+            "test-ok",
+            &CancelToken::new(),
+        ));
+        assert!(
+            ok_res.is_ok(),
+            "expected retry on 503 to succeed: {ok_res:?}"
+        );
+        assert_eq!(fs::metadata(&ok_path)?.len(), 16);
+
+        let trunc_res = rt.block_on(download_binary_asset(
+            &url,
+            &trunc_path,
+            16,
+            "test-trunc",
+            &CancelToken::new(),
+        ));
+        assert!(trunc_res.is_err(), "truncated response must fail");
+        assert!(
+            !trunc_path.exists(),
+            "corrupt truncated file must never be committed to dest_path"
+        );
+
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

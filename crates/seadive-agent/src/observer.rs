@@ -1,8 +1,8 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::error::AgentError;
@@ -135,29 +135,33 @@ pub fn enrich_context_with_som_and_scale(
     (count, sx, sy)
 }
 
+static ICON_DETECT_CACHE: OnceLock<Mutex<Option<(PathBuf, IconDetectSession)>>> = OnceLock::new();
+
 pub(crate) fn enrich_context_with_som_shared(
     ctx: &mut CompactContext,
     frame: &Arc<CapturedFrame>,
     frame_origin: ScreenPoint,
     data_dir: Option<&Path>,
-    icon_session: &mut Option<IconDetectSession>,
+    _icon_session: &mut Option<IconDetectSession>,
     cached_icon_labels: &[(u64, String)],
 ) -> usize {
-    if icon_session.is_none() {
-        let model_path = resolve_icon_detect_model_path(data_dir);
-        if model_path.is_file() {
-            match IconDetectSession::load(&model_path, recommended_cpu_threads()) {
-                Ok(sess) => *icon_session = Some(sess),
-                Err(err) => {
-                    tracing::warn!("failed loading optional icon_detect ONNX model: {err}");
-                }
+    let model_path = resolve_icon_detect_model_path(data_dir);
+    let cache = ICON_DETECT_CACHE.get_or_init(|| Mutex::new(None));
+    let mut cache_guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if model_path.is_file() && cache_guard.as_ref().is_none_or(|(p, _)| p != &model_path) {
+        match IconDetectSession::load(&model_path, recommended_cpu_threads()) {
+            Ok(sess) => *cache_guard = Some((model_path.clone(), sess)),
+            Err(err) => {
+                tracing::warn!("failed loading optional icon_detect ONNX model: {err}");
             }
         }
     }
 
-    // When ONNX `icon_detect` is loaded, run Windows OCR and ONNX concurrently without cloning pixels;
+    // When ONNX `icon_detect` is cached, run Windows OCR and ONNX concurrently without cloning pixels;
     // otherwise pass shared OCR results into the OCR-masked pure-Rust icon fallback.
-    let (ocr_regions, icons) = if let Some(det) = icon_session.as_mut() {
+    let (ocr_regions, icons) = if let Some((_, det)) = cache_guard.as_mut() {
         std::thread::scope(|scope| {
             let ocr_handle = scope.spawn(|| {
                 let text_lines = match recognize_frame_text_shared(frame, frame_origin) {
@@ -206,6 +210,7 @@ pub(crate) fn enrich_context_with_som_shared(
         let icons = detect_edge_contrast_icons_with_ocr(frame, frame_origin, &ocr, 36);
         (ocr, icons)
     };
+    drop(cache_guard);
 
     compute_som_grounding_on_frame(
         ctx,

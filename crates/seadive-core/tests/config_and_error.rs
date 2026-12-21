@@ -25,7 +25,7 @@ fn defaults_when_no_file_or_overrides() {
     assert_eq!(loaded.config, AppConfig::default());
     assert_eq!(loaded.config.logging.level, LogLevel::Info);
     assert_eq!(loaded.config.logging.format, LogFormat::Compact);
-    assert_eq!(loaded.config.intelligence.timeout_ms, 120_000);
+    assert_eq!(loaded.config.intelligence.timeout_ms, 30_000);
     assert!(!loaded.source.config_file_loaded);
 }
 

@@ -40,7 +40,24 @@ pub enum TuiUpdateEvent {
     Installed(Result<UpdateInstallReport, String>),
 }
 
-/// Interactive `[F9]`/`[F3]` modal state for providers, onboarding, and settings.
+/// Sub-state inside the TUI multi-key manager modal (matches GUI key management).
+pub enum KeyManagerSubMode {
+    List,
+    Add {
+        name: String,
+        secret: String,
+        active_field: usize,
+    },
+    Rename {
+        key_id: u64,
+        input: String,
+    },
+    ConfirmDelete {
+        key_id: u64,
+    },
+}
+
+/// Interactive `[F9]`/`[F3]` modal state for providers, multi-key store, onboarding, and settings.
 pub enum ProviderModalView {
     Settings {
         selected: usize,
@@ -64,13 +81,15 @@ pub enum ProviderModalView {
         manual_mode: bool,
         manual_model: String,
     },
-    ApiKeyPrompt {
+    ManageKeys {
         provider_id: String,
         provider_name: String,
         base_url: String,
         credential_target: String,
         auth_optional: bool,
-        input: String,
+        keys: Vec<seadive_session::ProviderKeyMeta>,
+        selected: usize,
+        sub_mode: KeyManagerSubMode,
         open_models_after: bool,
         error: Option<String>,
     },

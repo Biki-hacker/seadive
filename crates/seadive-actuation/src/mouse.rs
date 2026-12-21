@@ -158,9 +158,9 @@ pub fn drag_path(points: &[ScreenPoint], button: MouseButton) -> Result<(), Desk
         armed: true,
         up_flag,
     };
-    timer.sleep(Duration::from_millis(2));
+    timer.sleep(Duration::from_millis(8));
 
-    let mut batch = Vec::with_capacity(32);
+    let mut batch = Vec::with_capacity(8);
     let mut last_norm = (sx, sy);
     for seg in normalized.windows(2) {
         let (a, _) = seg[0];
@@ -185,9 +185,11 @@ pub fn drag_path(points: &[ScreenPoint], button: MouseButton) -> Result<(), Desk
             if norm != last_norm {
                 batch.push(mouse_input(norm.0, norm.1, 0, move_flags));
                 last_norm = norm;
-                if batch.len() >= 24 {
+                // Pace small batches so WinUI 3 / Chromium ink pipelines do not coalesce away strokes.
+                if batch.len() >= 4 {
                     dispatch_mouse(&batch)?;
                     batch.clear();
+                    timer.sleep(Duration::from_millis(1));
                 }
             }
         }
@@ -196,7 +198,7 @@ pub fn drag_path(points: &[ScreenPoint], button: MouseButton) -> Result<(), Desk
         dispatch_mouse(&batch)?;
     }
 
-    timer.sleep(Duration::from_millis(2));
+    timer.sleep(Duration::from_millis(8));
     release_guard.armed = false;
     dispatch_mouse(&[mouse_input(0, 0, 0, up_flag)])
 }

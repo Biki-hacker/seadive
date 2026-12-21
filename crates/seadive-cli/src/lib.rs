@@ -35,7 +35,7 @@ use crate::providers::{run_credentials_command, run_provider_command, run_setup_
 use crate::tui::run_interactive_ui;
 use seadive_session::{
     build_doctor_report, cleanup_old_update_artifacts, collect_provider_env_keys,
-    resolve_saved_approval_mode, run_native_benchmarks,
+    resolve_saved_approval_mode, run_native_benchmarks, sync_current_install_version,
 };
 
 /// CLI selectable approval policy (`confirm`, `auto-ui`, `full-auto`, or `guide`).
@@ -183,7 +183,7 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Manage provider credentials in Windows Credential Manager.
+    /// Manage provider API keys in the shared encrypted store (`keys.dpapi`).
     Credentials {
         #[command(subcommand)]
         action: CredentialAction,
@@ -294,7 +294,7 @@ pub enum VoiceAction {
         #[arg(long)]
         json: bool,
     },
-    /// Download and verify the `moonshine-medium-streaming-en` CPU model (~192 MB).
+    /// Download and verify the `moonshine-medium-streaming-en` CPU model (~257 MiB).
     Download {
         /// Optional custom destination directory for model files.
         #[arg(long)]
@@ -502,7 +502,7 @@ pub enum ProviderAction {
         /// Optional default model ID for this provider.
         #[arg(long)]
         model: Option<String>,
-        /// Read API key from stdin and store securely in Windows Credential Manager.
+        /// Read API key from stdin and store securely in `keys.dpapi` (Windows DPAPI).
         #[arg(long)]
         api_key_stdin: bool,
         /// Mark authentication optional (automatic for localhost when no key is supplied).
@@ -532,6 +532,7 @@ where
 {
     enable_per_monitor_v2_dpi();
     cleanup_old_update_artifacts();
+    sync_current_install_version();
 
     let (config_path, explicit_file) = match cli.config {
         Some(path) => (Some(path), true),

@@ -42,7 +42,7 @@ pub enum ConfigError {
 
     /// A secret-like key was detected in a configuration file.
     #[error(
-        "secrets must not be stored in configuration file {} (detected key `{key}`); use Windows Credential Manager instead",
+        "secrets must not be stored in configuration file {} (detected key `{key}`); use the encrypted Seadive key store (keys.dpapi) instead",
         path.display()
     )]
     SecretInConfig { path: PathBuf, key: String },

@@ -825,20 +825,20 @@ fn moonshine_model_dir_validation_detects_missing_files_and_accepts_onnx_or_ort(
     std::fs::create_dir_all(&dir).unwrap();
 
     let missing = missing_moonshine_model_files(&dir);
-    assert_eq!(missing.len(), 7);
+    assert_eq!(missing.len(), 8);
     let err = match LocalMoonshineStt::load_cpu(&dir, 2) {
         Ok(_) => panic!("missing model files must fail cleanly"),
         Err(err) => err,
     };
     assert!(matches!(err, IntelligenceError::ProviderUnavailable { .. }));
 
-    std::fs::write(dir.join("streaming_config.json"), b"{}").unwrap();
-    std::fs::write(dir.join("tokenizer.bin"), b"\x00").unwrap();
-    std::fs::write(dir.join("frontend.ort"), b"").unwrap();
-    std::fs::write(dir.join("encoder.onnx"), b"").unwrap();
-    std::fs::write(dir.join("adapter.ort"), b"").unwrap();
-    std::fs::write(dir.join("cross_kv.ort"), b"").unwrap();
-    std::fs::write(dir.join("decoder_kv.ort"), b"").unwrap();
+    std::fs::write(dir.join("streaming_config.json"), vec![b'{'; 64]).unwrap();
+    std::fs::write(dir.join("tokenizer.bin"), vec![0x00; 1_024]).unwrap();
+    std::fs::write(dir.join("frontend.ort"), vec![0x00; 100_000]).unwrap();
+    std::fs::write(dir.join("encoder.onnx"), vec![0x00; 1_000_000]).unwrap();
+    std::fs::write(dir.join("adapter.ort"), vec![0x00; 100_000]).unwrap();
+    std::fs::write(dir.join("cross_kv.ort"), vec![0x00; 100_000]).unwrap();
+    std::fs::write(dir.join("decoder_kv.ort"), vec![0x00; 1_000_000]).unwrap();
     assert!(missing_moonshine_model_files(&dir).is_empty());
 
     let resolved = resolve_moonshine_model_dir(Some(dir.parent().unwrap()));
@@ -2117,4 +2117,107 @@ fn prefix_cache_key_targets_openai_statically_without_dynamic_tokens() {
         "turn_plan"
     ));
     assert!(ollama_body.is_empty());
+}
+
+#[test]
+fn compact_prompt_context_shrinks_payload_deduplicates_som_and_keeps_full_elements() {
+    use seadive_core::{Rect, ScreenPoint, UiElementInfo, UiTreeNode, WindowId, WindowInfo};
+    use seadive_intelligence::{
+        CompactSomMark, ElementAnchorState, build_compact_context, format_compact_prompt_context,
+    };
+    use seadive_perception::DesktopObservation;
+
+    let mut tree = Vec::new();
+    for i in 0..40 {
+        tree.push(UiTreeNode {
+            depth: 1,
+            element: UiElementInfo {
+                runtime_id: vec![i],
+                name: format!("Control Button {i}"),
+                automation_id: format!("btn_{i}"),
+                class_name: "Button".to_string(),
+                control_type: 50000,
+                control_type_name: "Button".to_string(),
+                bounding_rect: Rect {
+                    left: 10 + i * 20,
+                    top: 50,
+                    right: 28 + i * 20,
+                    bottom: 80,
+                },
+                is_enabled: true,
+                is_offscreen: false,
+                has_keyboard_focus: i == 0,
+                pid: 100,
+            },
+        });
+    }
+    let obs = DesktopObservation {
+        active_window: Some(WindowInfo {
+            id: WindowId(0x1234),
+            pid: 100,
+            process_name: Some("app.exe".to_string()),
+            title: "Main Window".to_string(),
+            class_name: "WinClass".to_string(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            client_rect: Rect::default(),
+            dpi: 96,
+            is_visible: true,
+            is_minimized: false,
+            is_foreground: true,
+        }),
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree,
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 0,
+    };
+    let mut ctx = build_compact_context("Click Control Button 5", &obs, &[], 40, None)
+        .with_som_marks(vec![CompactSomMark {
+            id: 1,
+            source: "ocr".to_string(),
+            label: "Control Button 0".to_string(),
+            rect: Rect {
+                left: 10,
+                top: 50,
+                right: 28,
+                bottom: 80,
+            },
+            center: ScreenPoint { x: 19, y: 65 },
+        }]);
+
+    let mut anchor = ElementAnchorState::new();
+    anchor.assign_persistent_ids(&mut ctx);
+    assert!(!ctx.is_diff);
+    let first_id = ctx.elements[0].id;
+    anchor.assign_persistent_ids(&mut ctx);
+    assert!(!ctx.is_diff);
+    assert_eq!(
+        ctx.elements.len(),
+        40,
+        "stateless turn must retain all elements"
+    );
+    assert_eq!(
+        ctx.elements[0].id, first_id,
+        "IDs remain stable across turns"
+    );
+
+    let json_bytes = serde_json::to_vec(&ctx).expect("serialize json").len();
+    let compact = format_compact_prompt_context("plan_turn", &ctx);
+    assert!(
+        compact.len() * 2 < json_bytes,
+        "compact format ({} B) should be <50% of verbose JSON ({json_bytes} B)",
+        compact.len()
+    );
+    assert!(compact.contains("Control Button 5"));
+    assert!(
+        !compact.contains("SOM (id src label"),
+        "duplicate overlapping SoM mark should be omitted"
+    );
 }

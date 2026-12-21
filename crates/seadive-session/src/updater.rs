@@ -411,8 +411,7 @@ pub async fn install_release_update(
     }
 
     let mut registry_note = None;
-    if is_gui
-        && let Some(install_dir) = current_exe.parent()
+    if let Some(install_dir) = current_exe.parent()
         && let Some((major, minor, _patch)) = parse_semver(&release.latest_version)
         && let (Ok(major_u32), Ok(minor_u32)) = (u32::try_from(major), u32::try_from(minor))
     {
@@ -437,6 +436,34 @@ pub async fn install_release_update(
         cli_note,
         registry_note,
     })
+}
+
+/// Repairs stale Windows Uninstall registry metadata (Control Panel / Settings) when the
+/// running binary lives in an Inno Setup install directory whose recorded version lags behind.
+pub fn sync_current_install_version() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(install_dir) = exe.parent() else {
+        return;
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    let Some((major, minor, _patch)) = parse_semver(current) else {
+        return;
+    };
+    let (Ok(major_u32), Ok(minor_u32)) = (u32::try_from(major), u32::try_from(minor)) else {
+        return;
+    };
+    if let Err(err) = seadive_windows::sync_installed_app_version(
+        INSTALLER_APP_ID,
+        "Seadive",
+        install_dir,
+        current,
+        major_u32,
+        minor_u32,
+    ) {
+        tracing::warn!(%err, "failed syncing Windows Uninstall version metadata on startup");
+    }
 }
 
 /// Removes stale `*.exe.old` files left behind after a Windows self-update swap.

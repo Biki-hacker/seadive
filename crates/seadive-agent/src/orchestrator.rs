@@ -177,7 +177,9 @@ impl Orchestrator {
                 step_state!(TaskState::Execution);
                 let mut baselines = Vec::with_capacity(approved_steps.len());
                 for step in &approved_steps {
-                    let b = if step.verification.needs_baseline() {
+                    let b = if verification_applies_to_action(&step.action, &step.verification)
+                        && step.verification.needs_baseline()
+                    {
                         let b_timeout = Duration::from_millis(step.timeout_ms.max(50));
                         run_with_cancel_deadline(
                             cancel,
@@ -211,14 +213,17 @@ impl Orchestrator {
                     .map(|((step, res), baseline)| {
                         let timeout = Duration::from_millis(step.timeout_ms.max(50));
                         async move {
-                            if res.is_ok() {
+                            if res.is_ok()
+                                && verification_applies_to_action(&step.action, &step.verification)
+                            {
                                 run_with_cancel_deadline(
                                     cancel,
                                     timeout,
-                                    executor.verify_with_baseline(
+                                    executor.verify_with_baseline_cancellable(
                                         &step.verification,
                                         baseline,
                                         timeout,
+                                        cancel,
                                     ),
                                 )
                                 .await
@@ -317,7 +322,8 @@ impl Orchestrator {
 
                 step_state!(TaskState::Execution);
                 let timeout = Duration::from_millis(step.timeout_ms.max(50));
-                let baseline = if step.verification.needs_baseline() {
+                let apply_verify = verification_applies_to_action(&step.action, &step.verification);
+                let baseline = if apply_verify && step.verification.needs_baseline() {
                     match run_with_cancel_deadline(
                         cancel,
                         timeout,
@@ -390,12 +396,21 @@ impl Orchestrator {
                         step_state!(TaskState::Observation);
                         step_state!(TaskState::Verification);
 
-                        let verify_res = run_with_cancel_deadline(
-                            cancel,
-                            timeout,
-                            executor.verify_with_baseline(&step.verification, &baseline, timeout),
-                        )
-                        .await;
+                        let verify_res = if apply_verify {
+                            run_with_cancel_deadline(
+                                cancel,
+                                timeout,
+                                executor.verify_with_baseline_cancellable(
+                                    &step.verification,
+                                    &baseline,
+                                    timeout,
+                                    cancel,
+                                ),
+                            )
+                            .await
+                        } else {
+                            Ok(())
+                        };
 
                         match verify_res {
                             Ok(()) => {
@@ -592,6 +607,21 @@ impl Orchestrator {
     }
 }
 
+/// Rejects incompatible `assert_dom_change` specs attached to non-browser actions (e.g. a UIA
+/// click on the browser's native New Tab button, where polling the previous tab's DOM stalls
+/// until timeout and causes recovery to misfire).
+fn verification_applies_to_action(action: &ActionKind, spec: &VerificationSpec) -> bool {
+    if matches!(spec, VerificationSpec::AssertDomChange { .. }) {
+        return matches!(
+            action,
+            ActionKind::BrowserNavigate { .. }
+                | ActionKind::BrowserClick { .. }
+                | ActionKind::BrowserType { .. }
+        );
+    }
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StepLane<'a> {
     Barrier,
@@ -745,6 +775,61 @@ mod tests {
             timeout_ms: 1000,
             verification: VerificationSpec::None,
         }
+    }
+
+    #[test]
+    fn assert_dom_change_applies_only_to_browser_actions() {
+        let dom_assert = VerificationSpec::AssertDomChange {
+            endpoint_port: 9222,
+            target_id: None,
+        };
+        assert!(verification_applies_to_action(
+            &ActionKind::BrowserClick {
+                endpoint_port: 9222,
+                target_id: None,
+                selector: "#btn".to_string(),
+            },
+            &dom_assert
+        ));
+        assert!(verification_applies_to_action(
+            &ActionKind::BrowserNavigate {
+                endpoint_port: 9222,
+                target_id: None,
+                url: "https://example.com".to_string(),
+            },
+            &dom_assert
+        ));
+        assert!(
+            !verification_applies_to_action(
+                &ActionKind::InvokeControl {
+                    target: seadive_core::UiTargetRef {
+                        window: WindowId(1),
+                        runtime_id: vec![1],
+                        fallback_query: seadive_core::UiQuery {
+                            name: Some("New Tab".to_string()),
+                            automation_id: None,
+                            control_type: None,
+                            max_results: 4,
+                        },
+                    },
+                },
+                &dom_assert
+            ),
+            "UIA New Tab click must not poll old-tab DOM for assert_dom_change"
+        );
+        assert!(verification_applies_to_action(
+            &ActionKind::Click {
+                target: seadive_core::ActionTarget::ScreenPoint(seadive_core::ScreenPoint {
+                    x: 10,
+                    y: 10,
+                }),
+                button: seadive_core::MouseButtonKind::Left,
+            },
+            &VerificationSpec::AssertScreenChange {
+                rect: None,
+                min_change_ratio_bps: None,
+            }
+        ));
     }
 
     #[test]

@@ -8,11 +8,12 @@ use seadive_core::{
     ActionId, ActionKind, ActionStep, AppConfig, ConfigSource, TaskId, TaskState, VerificationSpec,
 };
 use seadive_intelligence::{
-    ICON_DETECT_MODEL_DOWNLOAD_URL, LocalMoonshineStt, MOONSHINE_MEDIUM_DOWNLOAD_URL,
-    missing_moonshine_model_files, recommended_cpu_threads, resolve_icon_detect_model_path,
+    ICON_DETECT_MIN_BYTES, ICON_DETECT_MODEL_DOWNLOAD_URL, LocalMoonshineStt,
+    MOONSHINE_MEDIUM_DOWNLOAD_URL, is_valid_model_file, missing_moonshine_model_files,
+    recommended_cpu_threads, resolve_icon_detect_model_path,
     resolve_moonshine_model_dir_with_override,
 };
-use seadive_memory::{MemoryStore, default_database_path};
+use seadive_memory::{MemoryStore, TaskTelemetryRecord, default_database_path};
 use seadive_runtime::CancelToken;
 use seadive_safety::AuditEntry;
 use seadive_windows::{
@@ -191,7 +192,7 @@ pub fn build_vision_status_report(config: &AppConfig) -> VisionStatusReport {
     let icon_detect_path = resolve_icon_detect_model_path(config.paths.data_dir.as_deref());
     VisionStatusReport {
         windows_ocr_builtin: true,
-        icon_detect_installed: icon_detect_path.is_file(),
+        icon_detect_installed: is_valid_model_file(&icon_detect_path, ICON_DETECT_MIN_BYTES),
         icon_detect_path,
         icon_detect_download_url: ICON_DETECT_MODEL_DOWNLOAD_URL.to_string(),
         recommended_cpu_threads: recommended_cpu_threads(),
@@ -272,6 +273,32 @@ pub fn persist_task_execution(
     audit: &[AuditEntry],
     error: Option<&str>,
 ) {
+    persist_task_execution_with_telemetry(
+        cached_store,
+        config,
+        session_kind,
+        instruction,
+        summary,
+        final_state,
+        audit,
+        error,
+        None,
+    );
+}
+
+/// Persists a task execution alongside real start time, token usage, and per-stage latency totals.
+#[allow(clippy::too_many_arguments)]
+pub fn persist_task_execution_with_telemetry(
+    cached_store: Option<&MemoryStore>,
+    config: &AppConfig,
+    session_kind: &str,
+    instruction: &str,
+    summary: &str,
+    final_state: TaskState,
+    audit: &[AuditEntry],
+    error: Option<&str>,
+    telemetry: Option<&TaskTelemetryRecord>,
+) {
     let owned_store;
     let store = match cached_store {
         Some(existing) => existing,
@@ -292,7 +319,7 @@ pub fn persist_task_execution(
     match store.begin_session(session_kind, "{}") {
         Ok(session) => {
             let approvals = extract_approval_records(audit);
-            if let Err(err) = store.record_task_execution(
+            if let Err(err) = store.record_task_execution_with_telemetry(
                 &session.id,
                 instruction,
                 Some(summary),
@@ -300,6 +327,7 @@ pub fn persist_task_execution(
                 audit,
                 &approvals,
                 error,
+                telemetry,
             ) {
                 tracing::warn!(%err, "failed to persist task execution history");
             }
@@ -528,4 +556,34 @@ fn percentile(sorted: &[f64], pct: f64) -> f64 {
     let rank = ((pct / 100.0) * sorted.len() as f64).ceil() as usize;
     let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[idx]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vision_status_rejects_empty_or_truncated_icon_detect_model()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("seadive-vision-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let icon_dir = dir.join("models").join("icon-detect");
+        std::fs::create_dir_all(&icon_dir)?;
+        std::fs::write(icon_dir.join("model_int8.onnx"), b"truncated")?;
+
+        let cfg = AppConfig {
+            paths: seadive_core::PathsConfig {
+                data_dir: Some(dir.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let report = build_vision_status_report(&cfg);
+        assert!(
+            !report.icon_detect_installed,
+            "truncated model_int8.onnx must not be reported as installed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

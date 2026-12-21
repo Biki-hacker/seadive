@@ -353,7 +353,7 @@ fn prompt_line<W: Write>(out: &mut W, label: &str) -> anyhow::Result<String> {
     Ok(line.trim().to_string())
 }
 
-/// Interactive first-run CLI setup wizard saving secrets exclusively to Windows Credential Manager.
+/// Interactive first-run CLI setup wizard saving secrets exclusively to `keys.dpapi` (Windows DPAPI).
 pub(crate) fn run_setup_command<W: Write>(
     mut config: AppConfig,
     config_path: Option<&std::path::Path>,
@@ -436,7 +436,7 @@ pub(crate) fn run_setup_command<W: Write>(
         let key_prompt = if is_loopback_provider_url(&base_url) {
             "API Key (optional for localhost, press Enter to skip): "
         } else {
-            "API Key (stored in Windows Credential Manager; blank skips): "
+            "API Key (stored encrypted in keys.dpapi; blank skips): "
         };
         let key = prompt_line(out, key_prompt)?;
         let profile = add_custom_provider_in_config_at(
@@ -470,7 +470,7 @@ pub(crate) fn run_setup_command<W: Write>(
             )
         } else {
             format!(
-                "API Key for {} (stored in Windows Credential Manager; Enter skips): ",
+                "API Key for {} (stored encrypted in keys.dpapi; Enter skips): ",
                 chosen.name
             )
         };
@@ -509,7 +509,7 @@ pub(crate) fn run_setup_command<W: Write>(
 
     writeln!(
         out,
-        "\nNext steps:\n  - Launch dashboard:   seadive ui\n  - Check environment:  seadive doctor\n  - Optional voice STT: seadive voice download (~192 MB CPU model)\n  - Optional icons:     seadive vision download (~3 MiB ONNX)\n  - Run a task:         seadive ask \"Open Notepad\""
+        "\nNext steps:\n  - Launch dashboard:   seadive ui\n  - Check environment:  seadive doctor\n  - Optional voice STT: seadive voice download (~257 MiB CPU model)\n  - Optional icons:     seadive vision download (~3 MiB ONNX)\n  - Run a task:         seadive ask \"Open Notepad\""
     )?;
     Ok(())
 }

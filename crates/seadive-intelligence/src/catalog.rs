@@ -245,6 +245,24 @@ pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, Intellige
         })
 }
 
+/// Dedicated HTTP client for large model downloads (longer connect timeout, no total body timeout).
+pub(crate) fn download_http_client() -> Result<&'static reqwest::Client, IntelligenceError> {
+    static DOWNLOAD_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let entry = DOWNLOAD_CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .map_err(|e| format!("failed to build download HTTP client: {e}"))
+    });
+    entry
+        .as_ref()
+        .map_err(|detail| IntelligenceError::ProviderUnavailable {
+            detail: detail.clone(),
+        })
+}
+
 /// Queries `{base_url}/models` and returns compatible chat/planning models sorted by ID.
 pub async fn fetch_compatible_models(
     base_url: &str,

@@ -130,6 +130,13 @@ pub struct CompactSomMark {
     pub center: ScreenPoint,
 }
 
+/// Pre-encoded image bytes ready for vision API upload (e.g. native WinRT JPEG).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedFrameImage {
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
 /// Task-specific, redacted context sent to [`crate::IntelligenceProvider`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompactContext {
@@ -157,6 +164,8 @@ pub struct CompactContext {
     pub recent_results: Vec<String>,
     #[serde(skip_serializing)]
     pub screenshot: Option<CapturedFrame>,
+    #[serde(skip_serializing)]
+    pub encoded_image: Option<EncodedFrameImage>,
 }
 
 impl CompactContext {
@@ -372,6 +381,7 @@ fn build_compact_context_with_targets(
         removed_element_ids: Vec::new(),
         recent_results: redacted_results,
         screenshot,
+        encoded_image: None,
     }
 }
 
@@ -480,6 +490,59 @@ impl ElementAnchorState {
             || prev.label != cur.label
             || (prev.center.x - cur.center.x).abs() > 16
             || (prev.center.y - cur.center.y).abs() > 16
+    }
+
+    /// Assigns stable persistent IDs in-place across turns within the same window/URL scope
+    /// WITHOUT stripping unchanged elements — safe for stateless single-turn LLM calls.
+    pub fn assign_persistent_ids(&mut self, full_ctx: &mut CompactContext) {
+        let win_id = full_ctx.active_window.as_ref().map(|w| w.id);
+        let browser_key = full_ctx
+            .browser
+            .as_ref()
+            .map(|b| (b.target_id.clone(), b.url.clone()));
+        if self.anchor_window_id != win_id || self.anchor_browser_key != browser_key {
+            self.reset();
+            self.anchor_window_id = win_id;
+            self.anchor_browser_key = browser_key;
+        }
+        let mut som_counts: HashMap<String, usize> = HashMap::new();
+        for mark in &mut full_ctx.som_marks {
+            let base = format!(
+                "{}|{}|{},{}",
+                mark.source,
+                mark.label,
+                mark.rect.left / 24,
+                mark.rect.top / 24
+            );
+            let occ = som_counts.entry(base.clone()).or_insert(0);
+            let key = format!("{base}#{occ}");
+            *occ += 1;
+            mark.id = Self::alloc_id(&mut self.som_ids, &mut self.next_id, key);
+        }
+        let mut uia_counts: HashMap<String, usize> = HashMap::new();
+        for el in &mut full_ctx.elements {
+            let base = format!("{}|{}|{}", el.control_type, el.automation_id, el.name);
+            let occ = uia_counts.entry(base.clone()).or_insert(0);
+            let key = format!("{base}#{occ}");
+            *occ += 1;
+            el.id = Some(Self::alloc_id(&mut self.uia_ids, &mut self.next_id, key));
+        }
+        if let Some(br) = full_ctx.browser.as_mut() {
+            let mut dom_counts: HashMap<String, usize> = HashMap::new();
+            for dom in &mut br.elements {
+                let occ = dom_counts.entry(dom.selector.clone()).or_insert(0);
+                let key = if *occ == 0 {
+                    dom.selector.clone()
+                } else {
+                    format!("{}#{occ}", dom.selector)
+                };
+                *occ += 1;
+                dom.id = Some(Self::alloc_id(&mut self.dom_ids, &mut self.next_id, key));
+            }
+        }
+        full_ctx.is_diff = false;
+        full_ctx.removed_element_ids.clear();
+        self.has_anchor = true;
     }
 
     /// Assigns stable persistent IDs in-place onto `full_ctx` (retaining ALL current elements
@@ -912,6 +975,214 @@ pub fn encode_frame_png_bytes(frame: &CapturedFrame) -> Result<Vec<u8>, Intellig
             })?;
     }
     Ok(png_bytes)
+}
+
+/// Formats a [`CompactContext`] into a dense, token-lean line-oriented representation
+/// (~4-6x fewer tokens than verbose nested JSON keys) while preserving exact IDs, rects,
+/// selectors, pre-resolved hints, and prefix-cache ordering (static fields first, volatile last).
+#[must_use]
+pub fn format_compact_prompt_context(mode: &str, ctx: &CompactContext) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(2048);
+    let _ = writeln!(out, "MODE: {mode}");
+    let _ = writeln!(out, "GOAL: {}", ctx.instruction);
+
+    if let Some(pre) = &ctx.preprocess {
+        if let Some(app) = &pre.resolved_app {
+            let _ = writeln!(
+                out,
+                "APP: name=\"{}\" open={} wid={} aumid={}",
+                app.name,
+                app.already_open,
+                app.window_id
+                    .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                app.aumid.as_deref().unwrap_or("-")
+            );
+        }
+        if let Some(br) = &pre.resolved_browser {
+            let _ = writeln!(
+                out,
+                "BROWSER_EXE: name=\"{}\" exe=\"{}\" cdp={} default={}",
+                br.name, br.executable, br.supports_cdp, br.is_default
+            );
+        }
+        if !pre.required_tools.is_empty() {
+            let _ = writeln!(out, "REQ_TOOLS: {}", pre.required_tools.join(","));
+        }
+        if !pre.forbidden_tools.is_empty() {
+            let _ = writeln!(out, "FORBID_TOOLS: {}", pre.forbidden_tools.join(","));
+        }
+        if pre.requires_annotation {
+            let _ = writeln!(out, "MUST_ANNOTATE: true");
+        }
+        if pre.requires_drawing {
+            let _ = writeln!(out, "MUST_DRAW: true");
+        }
+        if !pre.quoted_literals.is_empty() {
+            let _ = writeln!(out, "QUOTED: {}", pre.quoted_literals.join(" | "));
+        }
+        if !pre.pre_matched_targets.is_empty() {
+            let _ = writeln!(out, "MATCHED:");
+            for m in pre.pre_matched_targets.iter().take(12) {
+                let _ = writeln!(
+                    out,
+                    "  {} \"{}\" score={} {}",
+                    m.source,
+                    m.label,
+                    m.score,
+                    m.rect.map_or_else(
+                        || "-".to_string(),
+                        |r| format!("[{},{}..{},{}]", r.left, r.top, r.right, r.bottom)
+                    )
+                );
+            }
+        }
+    }
+
+    if let Some(w) = &ctx.active_window {
+        let _ = writeln!(
+            out,
+            "ACTIVE: {} \"{}\" ({}) [{},{}..{},{}] dpi={}{}",
+            w.id.0,
+            w.title,
+            w.process_name.as_deref().unwrap_or("-"),
+            w.rect.left,
+            w.rect.top,
+            w.rect.right,
+            w.rect.bottom,
+            w.dpi,
+            if w.is_minimized { " min" } else { "" }
+        );
+    }
+
+    if !ctx.windows.is_empty() {
+        let _ = writeln!(out, "WINDOWS:");
+        for w in &ctx.windows {
+            let _ = writeln!(
+                out,
+                "  {} \"{}\" ({}) [{},{}..{},{}]{}{}",
+                w.id.0,
+                w.title,
+                w.process_name.as_deref().unwrap_or("-"),
+                w.rect.left,
+                w.rect.top,
+                w.rect.right,
+                w.rect.bottom,
+                if w.is_foreground { " fg" } else { "" },
+                if w.is_minimized { " min" } else { "" }
+            );
+        }
+    }
+
+    if !ctx.elements.is_empty() {
+        let _ = writeln!(out, "UI_ELEMENTS (id type name [l,t..r,b] flags):");
+        for el in &ctx.elements {
+            let id = el.id.unwrap_or(0);
+            let _ = write!(out, "  #{id} {} \"{}\"", el.control_type_name, el.name);
+            if !el.automation_id.is_empty() {
+                let _ = write!(out, " aid={}", el.automation_id);
+            }
+            let _ = write!(
+                out,
+                " [{},{}..{},{}]",
+                el.rect.left, el.rect.top, el.rect.right, el.rect.bottom
+            );
+            if !el.is_enabled {
+                let _ = write!(out, " dis");
+            }
+            if el.has_focus {
+                let _ = write!(out, " focus");
+            }
+            let _ = writeln!(out);
+        }
+    }
+
+    if let Some(br) = &ctx.browser {
+        let _ = writeln!(
+            out,
+            "BROWSER port={} tid={} url={} title=\"{}\"",
+            br.port, br.target_id, br.url, br.title
+        );
+        if let Some(st) = &br.page_state {
+            let _ = writeln!(out, "PAGE: {st}");
+        }
+        if !br.elements.is_empty() {
+            let _ = writeln!(out, "DOM (id tag sel label/text):");
+            for dom in &br.elements {
+                let id = dom.id.unwrap_or(0);
+                let _ = write!(out, "  #{id} {} {}", dom.tag, dom.selector);
+                if !dom.role.is_empty() {
+                    let _ = write!(out, " role={}", dom.role);
+                }
+                if !dom.input_type.is_empty() {
+                    let _ = write!(out, " type={}", dom.input_type);
+                }
+                if !dom.label.is_empty() {
+                    let _ = write!(out, " lbl=\"{}\"", dom.label);
+                }
+                if !dom.text.is_empty() && dom.text != dom.label {
+                    let _ = write!(out, " txt=\"{}\"", dom.text);
+                }
+                let _ = writeln!(out);
+            }
+        }
+    }
+
+    // Deduplicate SoM marks that share label & near-identical center with an already-listed UI element
+    // so we stop paying tokens twice for every visible control.
+    if !ctx.som_marks.is_empty() {
+        let mut wrote_header = false;
+        for mark in &ctx.som_marks {
+            let dup_uia = mark.source == "uia"
+                || ctx.elements.iter().any(|el| {
+                    !el.name.is_empty()
+                        && el.name.eq_ignore_ascii_case(&mark.label)
+                        && el.rect.center().is_some_and(|c| {
+                            (c.x - mark.center.x).abs() <= 14 && (c.y - mark.center.y).abs() <= 14
+                        })
+                });
+            if dup_uia {
+                continue;
+            }
+            if !wrote_header {
+                let _ = writeln!(out, "SOM (id src label @x,y [l,t..r,b]):");
+                wrote_header = true;
+            }
+            let _ = writeln!(
+                out,
+                "  #{} {} \"{}\" @{},{} [{},{}..{},{}]",
+                mark.id,
+                mark.source,
+                mark.label,
+                mark.center.x,
+                mark.center.y,
+                mark.rect.left,
+                mark.rect.top,
+                mark.rect.right,
+                mark.rect.bottom
+            );
+        }
+    }
+
+    if !ctx.sections.is_empty() {
+        let _ = writeln!(out, "SECTIONS:");
+        for s in ctx.sections.iter().take(12) {
+            let _ = writeln!(
+                out,
+                "  {} [{},{}..{},{}]",
+                s.label, s.rect.left, s.rect.top, s.rect.right, s.rect.bottom
+            );
+        }
+    }
+
+    if !ctx.recent_results.is_empty() {
+        let _ = writeln!(out, "RECENT:");
+        for r in &ctx.recent_results {
+            let _ = writeln!(out, "  - {r}");
+        }
+    }
+
+    out
 }
 
 /// Encodes a BGRA8 [`CapturedFrame`] into a `data:image/png;base64,...` URL for vision fallback.

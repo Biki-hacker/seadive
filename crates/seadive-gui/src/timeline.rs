@@ -304,7 +304,7 @@ impl ExecutionTimeline {
                         TimelineMeta::default(),
                     );
                 }
-                AgentEvent::OverlayUpdated { .. } => {}
+                AgentEvent::OverlayUpdated { .. } | AgentEvent::TurnTelemetry { .. } => {}
             },
             SessionEvent::ApprovalNeeded {
                 step, fingerprint, ..

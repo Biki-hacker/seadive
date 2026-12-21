@@ -9,7 +9,10 @@ use super::*;
 fn tui_state_handles_voice_agent_and_approval_events() {
     let cfg = AppConfig::default();
     let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 10, true, ApprovalMode::Confirm);
-    assert!(state.credential_present);
+    assert!(
+        !state.credential_present,
+        "API keys must never be accepted from non-keystore arguments/env"
+    );
     assert!(state.vision_enabled);
     assert_eq!(state.approval_mode, ApprovalMode::Confirm);
 
@@ -633,6 +636,96 @@ fn f3_opens_settings_modal_and_persists_approval_mode() -> Result<(), Box<dyn st
 
     handle_key_event(KeyCode::Esc, KeyModifiers::NONE, &rt, &mut state, &tx);
     assert!(state.provider_modal.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn tui_manage_keys_supports_add_rename_reorder_toggle_guard_and_delete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("seadive_tui_multikey_{nanos}"));
+    std::fs::create_dir_all(&dir)?;
+    let cfg_path = dir.join("config.toml");
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
+    let (tx, _rx) = mpsc::channel();
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, None, 9222, 0, true, ApprovalMode::Confirm)
+        .with_runtime_env(Some(cfg_path.clone()), HashMap::new());
+    let keys_path =
+        seadive_session::resolve_keys_path(Some(&cfg_path)).ok_or("missing keys path")?;
+
+    // Open Providers -> [K] on OpenAI -> starts directly in Add mode since 0 keys saved.
+    handle_key_event(KeyCode::F(9), KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Char('k'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    for ch in "sk-primary-11111".chars() {
+        handle_key_event(KeyCode::Char(ch), KeyModifiers::NONE, &rt, &mut state, &tx);
+    }
+    handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(state.session.credential_present);
+
+    // Attempting to disable the sole enabled key must keep it enabled and show an error.
+    handle_key_event(KeyCode::Char(' '), KeyModifiers::NONE, &rt, &mut state, &tx);
+    let listed = seadive_session::list_provider_keys(&keys_path, "Seadive/OpenAI/api_key")?;
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].enabled);
+    assert!(matches!(
+        &state.provider_modal,
+        Some(ProviderModalView::ManageKeys { error: Some(_), .. })
+    ));
+
+    // Add a second named key: [A] -> label "Backup" -> Tab -> secret -> Enter.
+    handle_key_event(KeyCode::Char('a'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    for ch in "Backup".chars() {
+        handle_key_event(KeyCode::Char(ch), KeyModifiers::NONE, &rt, &mut state, &tx);
+    }
+    handle_key_event(KeyCode::Tab, KeyModifiers::NONE, &rt, &mut state, &tx);
+    for ch in "sk-backup-22222".chars() {
+        handle_key_event(KeyCode::Char(ch), KeyModifiers::NONE, &rt, &mut state, &tx);
+    }
+    handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &tx);
+    let listed2 = seadive_session::list_provider_keys(&keys_path, "Seadive/OpenAI/api_key")?;
+    assert_eq!(listed2.len(), 2);
+    assert_eq!(listed2[1].name, "Backup");
+
+    // Move Backup up to #1 with [U], then disable it with [E], then rename it with [R].
+    handle_key_event(KeyCode::Char('u'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert_eq!(
+        seadive_session::list_provider_keys(&keys_path, "Seadive/OpenAI/api_key")?[0].name,
+        "Backup"
+    );
+    handle_key_event(KeyCode::Char('e'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    let after_toggle = seadive_session::list_provider_keys(&keys_path, "Seadive/OpenAI/api_key")?;
+    assert!(!after_toggle[0].enabled);
+    assert!(after_toggle[1].enabled);
+
+    handle_key_event(KeyCode::Char('r'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    for _ in 0..6 {
+        handle_key_event(KeyCode::Backspace, KeyModifiers::NONE, &rt, &mut state, &tx);
+    }
+    for ch in "Fallback".chars() {
+        handle_key_event(KeyCode::Char(ch), KeyModifiers::NONE, &rt, &mut state, &tx);
+    }
+    handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert_eq!(
+        seadive_session::list_provider_keys(&keys_path, "Seadive/OpenAI/api_key")?[0].name,
+        "Fallback"
+    );
+
+    // Delete Fallback with [D] -> [Y].
+    handle_key_event(KeyCode::Char('d'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Char('y'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    let final_keys = seadive_session::list_provider_keys(&keys_path, "Seadive/OpenAI/api_key")?;
+    assert_eq!(final_keys.len(), 1);
+    assert_eq!(final_keys[0].name, "Key 1");
+
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }

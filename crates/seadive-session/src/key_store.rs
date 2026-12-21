@@ -79,12 +79,18 @@ impl Default for KeyStoreFile {
 /// Derives the shared `keys.dpapi` path sitting beside `config.toml`.
 #[must_use]
 pub fn resolve_keys_path(config_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(cfg) = config_path {
-        let dir = cfg.parent().filter(|p| !p.as_os_str().is_empty())?;
-        return Some(dir.join(KEY_STORE_FILENAME));
-    }
-    let cfg = default_config_path()?;
-    let dir = cfg.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let cfg_buf;
+    let cfg = match config_path {
+        Some(p) => p,
+        None => {
+            cfg_buf = default_config_path()?;
+            cfg_buf.as_path()
+        }
+    };
+    let dir = match cfg.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     Some(dir.join(KEY_STORE_FILENAME))
 }
 

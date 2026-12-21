@@ -68,6 +68,8 @@ pub fn render(
     vision: &VisionStatusReport,
     icon_downloading: bool,
     icon_status_msg: Option<&str>,
+    stt_downloading: bool,
+    stt_status_msg: Option<&str>,
     benchmark_running: bool,
     benchmark_result: Option<&Result<BenchmarkReport, String>>,
     update: UpdateUiState<'_>,
@@ -387,18 +389,26 @@ pub fn render(
                                 } else {
                                     badge(ui, p, "Missing", p.warning);
                                 }
-                                if button(
-                                    ui,
-                                    p,
-                                    if voice.installed { "Preload" } else { "Download" },
-                                    Some(Icon::Download),
-                                    BtnVariant::Secondary,
-                                    26.0,
-                                )
-                                .clicked()
-                                {
-                                    actions.push(SettingsAction::PrepareStt);
-                                }
+                                ui.add_enabled_ui(!stt_downloading, |ui| {
+                                    if button(
+                                        ui,
+                                        p,
+                                        if stt_downloading {
+                                            "Downloading…"
+                                        } else if voice.installed {
+                                            "Preload"
+                                        } else {
+                                            "Download (~257 MiB)"
+                                        },
+                                        Some(Icon::Download),
+                                        BtnVariant::Secondary,
+                                        26.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(SettingsAction::PrepareStt);
+                                    }
+                                });
                             },
                         );
                         if !voice.missing_files.is_empty() {
@@ -407,6 +417,10 @@ pub fn render(
                                 format!("Missing files: {}", voice.missing_files.join(", ")),
                                 p.warning,
                             ));
+                        }
+                        if let Some(msg) = stt_status_msg {
+                            ui.add_space(4.0);
+                            ui.label(text_caption(msg, p.error));
                         }
                         ui.add_space(SPACE_3);
                         hairline(ui, p);

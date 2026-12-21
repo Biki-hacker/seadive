@@ -684,3 +684,44 @@ fn analyze_handles_bare_app_names_close_off_and_negative_commands() {
         Some(FastPathIntent::CloseApp { .. })
     ));
 }
+
+#[test]
+fn paint_app_name_open_and_close_never_trigger_requires_drawing() {
+    for prompt in [
+        "Close MS Paint",
+        "Close ms paint.",
+        "Now close Emir's Paint and don't save this.",
+        "Now close ava's paint.",
+        "Open MS Paint",
+        "Open name is paint",
+        "close paint",
+    ] {
+        let a = analyze_prompt(prompt);
+        assert!(
+            !a.requires_drawing,
+            "prompt `{prompt}` must not set requires_drawing=true: {a:?}"
+        );
+    }
+
+    let close_paint = analyze_prompt("Close MS Paint");
+    assert!(matches!(
+        close_paint.fast_path,
+        Some(FastPathIntent::CloseApp { .. })
+    ));
+
+    let open_paint = analyze_prompt("Open MS Paint");
+    assert!(open_paint.app_intent.is_some());
+
+    for draw_prompt in [
+        "Open MS Paint and draw a cat",
+        "Draw a circle in Paint",
+        "Paint a house",
+        "Paint an apple on the canvas",
+    ] {
+        let a = analyze_prompt(draw_prompt);
+        assert!(
+            a.requires_drawing,
+            "prompt `{draw_prompt}` should set requires_drawing=true: {a:?}"
+        );
+    }
+}

@@ -5,9 +5,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use seadive_intelligence::{
-    LocalMoonshineStt, LocalTranscriptionStats, MoonshineStreamSession, SileroVadSession,
-    VAD_CHUNK_SAMPLES, VadEvent, VoiceActivityTracker, download_moonshine_medium_model,
-    download_silero_vad_model, missing_moonshine_model_files,
+    LocalMoonshineStt, LocalTranscriptionStats, MoonshineStreamSession, SILERO_VAD_MIN_BYTES,
+    SileroVadSession, VAD_CHUNK_SAMPLES, VadEvent, VoiceActivityTracker,
+    download_moonshine_medium_model, download_silero_vad_model, is_valid_model_file,
+    missing_moonshine_model_files,
 };
 use seadive_runtime::CancelToken;
 use seadive_windows::{MicRecorder, NotchHandle, NotchStatus, microphone_device_count};
@@ -219,7 +220,7 @@ pub fn prepare_moonshine_model(
     state.downloading_stt = true;
     state.stage = "DOWNLOADING STT".to_string();
     state.push_log(format!(
-        "Downloading Moonshine Medium CPU (~192 MB) to {}...",
+        "Downloading Moonshine Medium CPU (~257 MiB) to {}...",
         model_dir.display()
     ));
     rt.spawn(async move {
@@ -263,7 +264,7 @@ pub fn toggle_hands_free_mode(
     {
         state.stt_ready = false;
         state.push_log(format!(
-            "Moonshine English model not installed at {}. Press [F3] first (~192 MB).",
+            "Moonshine English model not installed at {}. Press [F3] first (~257 MiB).",
             state.stt_model_dir.display()
         ));
         return;
@@ -309,7 +310,7 @@ pub fn toggle_hands_free_mode(
     let audio_level = Arc::clone(&state.hands_free_audio_level);
 
     rt.spawn(async move {
-        if !vad_path.is_file()
+        if !is_valid_model_file(&vad_path, SILERO_VAD_MIN_BYTES)
             && let Err(err) = download_silero_vad_model(&vad_path, &cancel).await
         {
             if !cancel.is_cancelled() {
@@ -823,7 +824,7 @@ pub fn toggle_voice_capture(
         {
             state.stt_ready = false;
             state.push_log(format!(
-                "Moonshine model not installed at {}. Press [F3] or run `seadive voice download` (~192 MB).",
+                "Moonshine model not installed at {}. Press [F3] or run `seadive voice download` (~257 MiB).",
                 state.stt_model_dir.display()
             ));
             return;

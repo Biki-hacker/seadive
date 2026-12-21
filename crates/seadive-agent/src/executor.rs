@@ -85,6 +85,17 @@ pub trait ActionExecutor: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         self.verify(spec, timeout)
     }
+
+    /// Cancellable variant of [`Self::verify_with_baseline`].
+    fn verify_with_baseline_cancellable<'a>(
+        &'a self,
+        spec: &'a VerificationSpec,
+        baseline: &'a AssertionBaseline,
+        timeout: Duration,
+        _cancel: &'a CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        self.verify_with_baseline(spec, baseline, timeout)
+    }
 }
 
 /// Live Windows executor bridging [`seadive_windows`], [`seadive_perception`], [`seadive_actuation`],
@@ -205,7 +216,9 @@ impl ActionExecutor for DesktopExecutor {
                 target_id,
             } = &spec_owned
             {
-                return verify_browser_tab_closed(*endpoint_port, target_id, timeout).await;
+                let cancel = CancelToken::new();
+                return verify_browser_tab_closed(*endpoint_port, target_id, timeout, &cancel)
+                    .await;
             }
             tokio::task::spawn_blocking(move || {
                 verify_blocking(&uia, fs_scope.as_deref(), &spec_owned, timeout)
@@ -295,11 +308,36 @@ impl ActionExecutor for DesktopExecutor {
         baseline: &'a AssertionBaseline,
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let cancel = CancelToken::new();
+        Box::pin(async move {
+            self.verify_with_baseline_cancellable(spec, baseline, timeout, &cancel)
+                .await
+        })
+    }
+
+    fn verify_with_baseline_cancellable<'a>(
+        &'a self,
+        spec: &'a VerificationSpec,
+        baseline: &'a AssertionBaseline,
+        timeout: Duration,
+        cancel: &'a CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
         let uia = self.uia.clone();
         let spec_owned = spec.clone();
         let baseline_owned = baseline.clone();
+        let cancel_owned = cancel.clone();
         Box::pin(async move {
+            if cancel_owned.is_cancelled() {
+                return Err(AgentError::Runtime(RuntimeError::Cancelled));
+            }
             match &spec_owned {
+                VerificationSpec::BrowserTabClosed {
+                    endpoint_port,
+                    target_id,
+                } => {
+                    verify_browser_tab_closed(*endpoint_port, target_id, timeout, &cancel_owned)
+                        .await
+                }
                 VerificationSpec::AssertDomChange {
                     endpoint_port,
                     target_id,
@@ -310,7 +348,6 @@ impl ActionExecutor for DesktopExecutor {
                             detail: "assert_dom_change missing pre-action DOM baseline".to_string(),
                         });
                     };
-                    let cancel = CancelToken::new();
                     execute_pooled_target_command(
                         *endpoint_port,
                         target_id.as_deref(),
@@ -319,7 +356,7 @@ impl ActionExecutor for DesktopExecutor {
                             since_sig,
                         },
                         timeout,
-                        &cancel,
+                        &cancel_owned,
                     )
                     .await?;
                     Ok(())
@@ -458,6 +495,7 @@ async fn verify_browser_tab_closed(
     port: u16,
     target_id: &str,
     timeout: Duration,
+    cancel: &CancelToken,
 ) -> Result<(), AgentError> {
     if port == 0 || target_id.trim().is_empty() {
         return Err(AgentError::Failure {
@@ -466,14 +504,16 @@ async fn verify_browser_tab_closed(
                 .to_string(),
         });
     }
-    let cancel = CancelToken::new();
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        if cancel.is_cancelled() {
+            return Err(AgentError::Runtime(RuntimeError::Cancelled));
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let probe_timeout = remaining
             .min(Duration::from_millis(250))
             .max(Duration::from_millis(1));
-        match discover_targets(port, probe_timeout, &cancel).await {
+        match discover_targets(port, probe_timeout, cancel).await {
             Ok(targets) => {
                 if !targets.iter().any(|t| t.id == target_id) {
                     return Ok(());

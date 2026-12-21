@@ -8,7 +8,9 @@ use ort::value::TensorRef;
 use seadive_runtime::CancelToken;
 
 use crate::error::IntelligenceError;
-use crate::som::{default_model_asset_path, download_binary_asset, resolve_model_asset_path};
+use crate::som::{
+    default_model_asset_path, download_binary_asset, is_valid_model_file, resolve_model_asset_path,
+};
 use crate::stt::{load_cpu_session_file, ort_cpu_environment, ort_err};
 
 /// Official Silero VAD ONNX release URL (`2,204,103` bytes / `2.10 MiB`, 16 kHz 512-sample chunks).
@@ -20,6 +22,9 @@ pub const SILERO_VAD_MODEL_DIR_NAME: &str = "silero-vad";
 
 /// Canonical ONNX filename for Silero VAD.
 pub const SILERO_VAD_MODEL_FILENAME: &str = "silero_vad.onnx";
+
+/// Minimum plausible byte size for a valid `silero_vad.onnx` download (`2.10 MiB` real).
+pub const SILERO_VAD_MIN_BYTES: u64 = 500_000;
 
 /// Audio chunk length expected by 16 kHz Silero VAD (`32 ms` = `512` samples).
 pub const VAD_CHUNK_SAMPLES: usize = 512;
@@ -247,9 +252,12 @@ pub struct SileroVadSession {
 impl SileroVadSession {
     /// Loads `silero_vad.onnx` strictly on single-threaded CPU ONNX Runtime.
     pub fn load(model_path: &Path) -> Result<Self, IntelligenceError> {
-        if !model_path.is_file() {
+        if !is_valid_model_file(model_path, SILERO_VAD_MIN_BYTES) {
             return Err(IntelligenceError::ProviderUnavailable {
-                detail: format!("missing Silero VAD ONNX at `{}`", model_path.display()),
+                detail: format!(
+                    "missing or incomplete Silero VAD ONNX at `{}`",
+                    model_path.display()
+                ),
             });
         }
         let env = ort_cpu_environment()?;
@@ -367,7 +375,7 @@ pub async fn download_silero_vad_model(
     download_binary_asset(
         SILERO_VAD_DOWNLOAD_URL,
         dest_path,
-        500_000,
+        SILERO_VAD_MIN_BYTES,
         "silero_vad",
         cancel,
     )

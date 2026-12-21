@@ -15,7 +15,7 @@ use seadive_safety::{AuditEntry, redact_secrets};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const LATEST_SCHEMA_VERSION: u32 = 2;
+const LATEST_SCHEMA_VERSION: u32 = 3;
 const BUSY_TIMEOUT_MS: u64 = 5_000;
 const MAX_BUSY_RETRIES: usize = 8;
 
@@ -104,6 +104,24 @@ pub struct ActionRecord {
     pub outcome: String,
     pub verified: bool,
     pub timestamp_ms: u64,
+}
+
+/// Aggregated timing, token, and payload telemetry persisted alongside a task record (`v3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskTelemetryRecord {
+    pub started_at_ms: Option<u64>,
+    pub turns_executed: usize,
+    pub model_name: Option<String>,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_llm_ms: u64,
+    pub total_observe_ms: u64,
+    pub total_som_ms: u64,
+    pub total_encode_ms: u64,
+    pub total_wire_bytes: u64,
+    pub total_image_bytes: u64,
 }
 
 /// Complete persisted record of a task together with its actions and approvals.
@@ -411,6 +429,30 @@ fn configure_and_migrate(conn: &mut Connection) -> Result<(), MemoryError> {
         .map_err(|e| MemoryError::MigrationFailed(e.to_string()))?;
     }
 
+    if current_version < 3 {
+        tx.execute_batch(
+            "ALTER TABLE tasks ADD COLUMN turns_executed INTEGER;
+             ALTER TABLE tasks ADD COLUMN model_name TEXT;
+             ALTER TABLE tasks ADD COLUMN prompt_tokens INTEGER;
+             ALTER TABLE tasks ADD COLUMN cached_tokens INTEGER;
+             ALTER TABLE tasks ADD COLUMN completion_tokens INTEGER;
+             ALTER TABLE tasks ADD COLUMN reasoning_tokens INTEGER;
+             ALTER TABLE tasks ADD COLUMN total_llm_ms INTEGER;
+             ALTER TABLE tasks ADD COLUMN total_observe_ms INTEGER;
+             ALTER TABLE tasks ADD COLUMN total_som_ms INTEGER;
+             ALTER TABLE tasks ADD COLUMN total_encode_ms INTEGER;
+             ALTER TABLE tasks ADD COLUMN total_wire_bytes INTEGER;
+             ALTER TABLE tasks ADD COLUMN total_image_bytes INTEGER;",
+        )
+        .map_err(|e| MemoryError::MigrationFailed(e.to_string()))?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![3_u32, "task_telemetry", to_sql_i64(now_utc_ms())],
+        )
+        .map_err(|e| MemoryError::MigrationFailed(e.to_string()))?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -559,15 +601,44 @@ impl MemoryStore {
         approvals: &[ApprovalRecord],
         error: Option<&str>,
     ) -> Result<i64, MemoryError> {
+        self.record_task_execution_with_telemetry(
+            session_id,
+            instruction,
+            summary,
+            final_state,
+            audit,
+            approvals,
+            error,
+            None,
+        )
+    }
+
+    /// Persists a task execution with optional real start time, token usage, and stage timings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_task_execution_with_telemetry(
+        &self,
+        session_id: &str,
+        instruction: &str,
+        summary: Option<&str>,
+        final_state: TaskState,
+        audit: &[AuditEntry],
+        approvals: &[ApprovalRecord],
+        error: Option<&str>,
+        telemetry: Option<&TaskTelemetryRecord>,
+    ) -> Result<i64, MemoryError> {
         if instruction.trim().is_empty() {
             return Err(MemoryError::Validation(
                 "task instruction must not be empty".to_string(),
             ));
         }
 
-        let created_at = now_utc_ms();
+        let finished_at = now_utc_ms();
+        let created_at = telemetry
+            .and_then(|t| t.started_at_ms)
+            .filter(|&ts| ts > 0 && ts <= finished_at)
+            .unwrap_or(finished_at);
         let completed_at = if final_state.is_terminal() {
-            Some(to_sql_i64(created_at))
+            Some(to_sql_i64(finished_at))
         } else {
             None
         };
@@ -575,13 +646,29 @@ impl MemoryStore {
         let clean_summary = summary.map(redact_secrets);
         let clean_error = error.map(redact_secrets);
         let state_str = final_state.to_string();
+        let t_turns = telemetry.map(|t| to_sql_i64(t.turns_executed as u64));
+        let t_model = telemetry.and_then(|t| t.model_name.as_deref());
+        let t_in = telemetry.map(|t| to_sql_i64(t.prompt_tokens));
+        let t_cache = telemetry.map(|t| to_sql_i64(t.cached_tokens));
+        let t_out = telemetry.map(|t| to_sql_i64(t.completion_tokens));
+        let t_think = telemetry.map(|t| to_sql_i64(t.reasoning_tokens));
+        let t_llm = telemetry.map(|t| to_sql_i64(t.total_llm_ms));
+        let t_obs = telemetry.map(|t| to_sql_i64(t.total_observe_ms));
+        let t_som = telemetry.map(|t| to_sql_i64(t.total_som_ms));
+        let t_enc = telemetry.map(|t| to_sql_i64(t.total_encode_ms));
+        let t_wire = telemetry.map(|t| to_sql_i64(t.total_wire_bytes));
+        let t_img = telemetry.map(|t| to_sql_i64(t.total_image_bytes));
 
         retry_busy(|| {
             let mut conn = self.lock_conn()?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
-                "INSERT INTO tasks (session_id, instruction, summary, final_state, created_at_ms, completed_at_ms, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO tasks (
+                     session_id, instruction, summary, final_state, created_at_ms, completed_at_ms, error,
+                     turns_executed, model_name, prompt_tokens, cached_tokens, completion_tokens,
+                     reasoning_tokens, total_llm_ms, total_observe_ms, total_som_ms, total_encode_ms,
+                     total_wire_bytes, total_image_bytes
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     session_id,
                     &clean_instruction,
@@ -590,6 +677,18 @@ impl MemoryStore {
                     to_sql_i64(created_at),
                     completed_at,
                     clean_error.as_deref(),
+                    t_turns,
+                    t_model,
+                    t_in,
+                    t_cache,
+                    t_out,
+                    t_think,
+                    t_llm,
+                    t_obs,
+                    t_som,
+                    t_enc,
+                    t_wire,
+                    t_img,
                 ],
             )?;
             let task_id = tx.last_insert_rowid();

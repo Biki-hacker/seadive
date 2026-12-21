@@ -8,7 +8,7 @@ use seadive_runtime::CancelToken;
 use seadive_windows::{
     activate_start_app, fixed_non_system_drive_roots, is_uri_scheme_registered,
     list_start_apps_shared, match_start_app, resolve_app_path_registry, resolve_browser_executable,
-    resolve_known_folder_executable, shell_open_target, suggest_start_apps,
+    resolve_direct_start_app_executable, shell_open_target, suggest_start_apps,
 };
 use tokio::io::AsyncReadExt;
 
@@ -736,7 +736,7 @@ fn resolve_and_activate_start_app(
             apps.iter().find(|e| e.aumid.eq_ignore_ascii_case(aumid))
         });
     if let Some(entry) = exact_entry.or_else(|| match_start_app(query, &apps)) {
-        if let Some(exe) = resolve_known_folder_executable(&entry.aumid) {
+        if let Some(exe) = resolve_direct_start_app_executable(&entry.aumid) {
             let filtered = filter_cdp_args(&exe, args, is_chromium_exe_path(&exe));
             let mut cmd = std::process::Command::new(&exe);
             cmd.args(&filtered);

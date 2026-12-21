@@ -57,6 +57,13 @@ pub enum AgentEvent {
     OverlayUpdated {
         active: bool,
     },
+    TurnTelemetry {
+        turn: usize,
+        observe_ms: u64,
+        som_ms: u64,
+        encode_ms: u64,
+        usage: seadive_intelligence::TurnUsage,
+    },
 }
 
 const fn annotation_intent(color: AnnotationColor) -> OverlayIntent {

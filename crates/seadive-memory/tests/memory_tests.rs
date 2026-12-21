@@ -438,3 +438,43 @@ fn recent_context_summaries_filters_completed_before_limit_and_end_session_is_id
     store.end_session(&s.id).unwrap();
     assert!(store.end_session("missing-session-id").is_err());
 }
+
+#[test]
+fn v3_telemetry_migration_persists_real_start_time_and_token_totals() {
+    let store = MemoryStore::open_in_memory().unwrap();
+    assert!(store.schema_version().unwrap() >= 3);
+    let s = store.begin_session("interactive_ui", "{}").unwrap();
+    let tel = seadive_memory::TaskTelemetryRecord {
+        started_at_ms: Some(1_700_000_000_000),
+        turns_executed: 3,
+        model_name: Some("gemini-3.5-flash-lite".to_string()),
+        prompt_tokens: 4_200,
+        cached_tokens: 1_800,
+        completion_tokens: 210,
+        reasoning_tokens: 0,
+        total_llm_ms: 3_450,
+        total_observe_ms: 480,
+        total_som_ms: 0,
+        total_encode_ms: 42,
+        total_wire_bytes: 280_000,
+        total_image_bytes: 195_000,
+    };
+    let task_id = store
+        .record_task_execution_with_telemetry(
+            &s.id,
+            "Open Notepad",
+            Some("Done"),
+            TaskState::Completed,
+            &[],
+            &[],
+            None,
+            Some(&tel),
+        )
+        .unwrap();
+    let detail = store.get_task_detail(task_id).unwrap();
+    assert_eq!(detail.task.created_at_ms, 1_700_000_000_000);
+    assert!(
+        detail.task.completed_at_ms.unwrap() > detail.task.created_at_ms,
+        "completed_at_ms must be strictly later than started_at_ms"
+    );
+}

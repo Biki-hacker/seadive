@@ -202,14 +202,23 @@ fn ask_executes_validated_plan_from_provider_through_local_runtime() {
         .unwrap()
         .as_nanos();
     let data_dir = std::env::temp_dir().join(format!("seadive_cli_m5_{nanos}"));
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
     let data_dir_str = data_dir.to_string_lossy().into_owned();
+    let cfg_path = data_dir.join("config.toml");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    seadive_core::save_config(&cfg_path, &seadive_core::AppConfig::default()).expect("write cfg");
+    seadive_session::store_credential_at(
+        Some(&cfg_path),
+        "Seadive/OpenAI/api_key",
+        "sk-cli-test-key",
+    )
+    .expect("seed keys.dpapi");
 
-    let env = HashMap::from([
-        ("SEADIVE_BASE_URL", format!("http://{addr}/v1")),
-        ("OPENAI_API_KEY", "sk-cli-test-key".to_string()),
-    ]);
+    let env = HashMap::from([("SEADIVE_BASE_URL", format!("http://{addr}/v1"))]);
     let cli = Cli::try_parse_from([
         "seadive",
+        "--config",
+        &cfg_str,
         "--data-dir",
         &data_dir_str,
         "ask",
@@ -351,14 +360,23 @@ fn ask_executes_iterative_multi_turn_loop_via_http_provider() {
         .unwrap()
         .as_nanos();
     let data_dir = std::env::temp_dir().join(format!("seadive_cli_loop_{nanos}"));
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
     let data_dir_str = data_dir.to_string_lossy().into_owned();
-    let env = HashMap::from([
-        ("SEADIVE_BASE_URL", format!("http://{addr}/v1")),
-        ("OPENAI_API_KEY", "sk-cli-loop-key".to_string()),
-    ]);
+    let cfg_path = data_dir.join("config.toml");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    seadive_core::save_config(&cfg_path, &seadive_core::AppConfig::default()).expect("write cfg");
+    seadive_session::store_credential_at(
+        Some(&cfg_path),
+        "Seadive/OpenAI/api_key",
+        "sk-cli-loop-key",
+    )
+    .expect("seed keys.dpapi");
+    let env = HashMap::from([("SEADIVE_BASE_URL", format!("http://{addr}/v1"))]);
 
     let cli = Cli::try_parse_from([
         "seadive",
+        "--config",
+        &cfg_str,
         "--data-dir",
         &data_dir_str,
         "ask",
@@ -466,7 +484,7 @@ fn voice_status_json_reports_engine_and_missing_files() {
         serde_json::from_slice(&out).expect("valid VoiceStatusReport JSON");
     assert!(report.engine.contains("moonshine-medium-streaming-en"));
     assert!(!report.installed);
-    assert_eq!(report.missing_files.len(), 7);
+    assert_eq!(report.missing_files.len(), 8);
     assert!(report.recommended_cpu_threads >= 1);
 
     let _ = std::fs::remove_dir_all(data_dir);
@@ -500,15 +518,24 @@ fn ask_and_ui_mode_flags_enforce_approval_policies() {
         .unwrap()
         .as_nanos();
     let data_dir = std::env::temp_dir().join(format!("seadive_cli_mode_{nanos}"));
+    std::fs::create_dir_all(&data_dir).expect("create temp data dir");
     let data_dir_str = data_dir.to_string_lossy().into_owned();
-    let env = HashMap::from([
-        ("SEADIVE_BASE_URL", format!("http://{addr}/v1")),
-        ("OPENAI_API_KEY", "sk-cli-mode-key".to_string()),
-    ]);
+    let cfg_path = data_dir.join("config.toml");
+    let cfg_str = cfg_path.to_string_lossy().into_owned();
+    seadive_core::save_config(&cfg_path, &seadive_core::AppConfig::default()).expect("write cfg");
+    seadive_session::store_credential_at(
+        Some(&cfg_path),
+        "Seadive/OpenAI/api_key",
+        "sk-cli-mode-key",
+    )
+    .expect("seed keys.dpapi");
+    let env = HashMap::from([("SEADIVE_BASE_URL", format!("http://{addr}/v1"))]);
 
     // Auto-UI still requires interactive confirmation for FsDelete and fails at authorization non-interactively.
     let cli_auto_ui = Cli::try_parse_from([
         "seadive",
+        "--config",
+        &cfg_str,
         "--data-dir",
         &data_dir_str,
         "ask",
@@ -541,6 +568,8 @@ fn ask_and_ui_mode_flags_enforce_approval_policies() {
     // Full-Auto approves at authorization without prompting, while DesktopExecutor scope still guards FsDelete safely.
     let cli_full = Cli::try_parse_from([
         "seadive",
+        "--config",
+        &cfg_str,
         "--data-dir",
         &data_dir_str,
         "ask",

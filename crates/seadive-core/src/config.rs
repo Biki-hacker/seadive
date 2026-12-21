@@ -152,7 +152,7 @@ impl FromStr for ProviderKind {
     }
 }
 
-const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 120_000;
+const DEFAULT_PROVIDER_TIMEOUT_MS: u64 = 30_000;
 
 const fn is_false(b: &bool) -> bool {
     !*b

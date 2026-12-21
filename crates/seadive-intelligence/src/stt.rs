@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -204,33 +204,69 @@ pub fn resolve_moonshine_model_dir_with_override(
     default_moonshine_model_dir(data_dir)
 }
 
-fn has_split_frontend(model_dir: &Path) -> bool {
-    SPLIT_FRONTEND_FILES
-        .iter()
-        .all(|name| model_dir.join(name).is_file())
+fn min_moonshine_file_bytes(filename: &str) -> u64 {
+    match filename {
+        "streaming_config.json" => 64,
+        "tokenizer.bin" | "frontend.model.ort" => 1_024,
+        "frontend.weights.ort"
+        | "frontend.ort"
+        | "frontend.onnx"
+        | "adapter.ort"
+        | "adapter.onnx"
+        | "cross_kv.ort"
+        | "cross_kv.onnx" => 100_000,
+        "encoder.ort" | "encoder.onnx" | "decoder_kv.ort" | "decoder_kv.onnx" => 1_000_000,
+        _ => 1,
+    }
 }
 
-/// Lists any missing required model/tokenizer files under a Moonshine Streaming directory.
+fn has_split_frontend(model_dir: &Path) -> bool {
+    SPLIT_FRONTEND_FILES.iter().all(|name| {
+        crate::som::is_valid_model_file(&model_dir.join(name), min_moonshine_file_bytes(name))
+    })
+}
+
+/// Lists any missing or truncated required model/tokenizer files under a Moonshine Streaming directory.
 /// Accepts either the folded split frontend pair (`frontend.model.ort` + `frontend.weights.ort`)
 /// or a legacy monolithic `frontend.ort` / `frontend.onnx`.
 #[must_use]
 pub fn missing_moonshine_model_files(model_dir: &Path) -> Vec<String> {
     let mut missing = Vec::new();
     for file in ["streaming_config.json", "tokenizer.bin"] {
-        if !model_dir.join(file).is_file() {
+        if !crate::som::is_valid_model_file(&model_dir.join(file), min_moonshine_file_bytes(file)) {
             missing.push(file.to_string());
         }
     }
-    let has_legacy_frontend =
-        model_dir.join("frontend.ort").is_file() || model_dir.join("frontend.onnx").is_file();
+    let has_legacy_frontend = crate::som::is_valid_model_file(
+        &model_dir.join("frontend.ort"),
+        min_moonshine_file_bytes("frontend.ort"),
+    ) || crate::som::is_valid_model_file(
+        &model_dir.join("frontend.onnx"),
+        min_moonshine_file_bytes("frontend.onnx"),
+    );
     if !has_split_frontend(model_dir) && !has_legacy_frontend {
-        missing.push("frontend.ort".to_string());
+        for name in SPLIT_FRONTEND_FILES {
+            if !crate::som::is_valid_model_file(
+                &model_dir.join(name),
+                min_moonshine_file_bytes(name),
+            ) {
+                missing.push(name.to_string());
+            }
+        }
     }
     for component in NON_FRONTEND_COMPONENTS {
-        let ort_path = model_dir.join(format!("{component}.ort"));
-        let onnx_path = model_dir.join(format!("{component}.onnx"));
-        if !ort_path.is_file() && !onnx_path.is_file() {
-            missing.push(format!("{component}.ort"));
+        let ort_name = format!("{component}.ort");
+        let onnx_name = format!("{component}.onnx");
+        let ort_ok = crate::som::is_valid_model_file(
+            &model_dir.join(&ort_name),
+            min_moonshine_file_bytes(&ort_name),
+        );
+        let onnx_ok = crate::som::is_valid_model_file(
+            &model_dir.join(&onnx_name),
+            min_moonshine_file_bytes(&onnx_name),
+        );
+        if !ort_ok && !onnx_ok {
+            missing.push(ort_name);
         }
     }
     missing
@@ -406,67 +442,43 @@ pub async fn download_moonshine_medium_model(
         stage: stage_dir.clone(),
     };
 
-    let client = crate::catalog::shared_http_client()?;
     for filename in DOWNLOAD_MODEL_FILES {
         if cancel.is_cancelled() {
             return Err(IntelligenceError::Cancelled);
         }
         let url = format!("{MOONSHINE_MEDIUM_DOWNLOAD_URL}/{filename}");
-        let mut resp = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(IntelligenceError::Cancelled),
-            res = client.get(&url).timeout(std::time::Duration::from_secs(300)).send() => {
-                res.map_err(|err| IntelligenceError::ProviderUnavailable {
-                    detail: format!("failed to fetch Moonshine asset `{filename}`: {err}"),
-                })?
-            }
-        };
-        if !resp.status().is_success() {
-            return Err(IntelligenceError::HttpStatus {
-                status: resp.status().as_u16(),
-                detail: format!("failed downloading Moonshine asset from {url}"),
-            });
-        }
-
+        let part_path = stage_dir.join(format!("{filename}.part"));
         let target_path = stage_dir.join(filename);
-        let mut file =
-            File::create(&target_path).map_err(|err| IntelligenceError::ProviderUnavailable {
+        let _ = crate::som::download_file_verified(
+            &url,
+            &part_path,
+            min_moonshine_file_bytes(filename),
+            filename,
+            cancel,
+        )
+        .await?;
+        crate::som::rename_with_retry(&part_path, &target_path).map_err(|err| {
+            IntelligenceError::ProviderUnavailable {
                 detail: format!(
-                    "failed creating staged asset `{}`: {err}",
+                    "failed finalizing staged asset `{}`: {err}",
                     target_path.display()
                 ),
-            })?;
-        loop {
-            let chunk_opt = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(IntelligenceError::Cancelled),
-                res = resp.chunk() => res.map_err(|err| IntelligenceError::ProviderUnavailable {
-                    detail: format!("error streaming Moonshine asset `{filename}`: {err}"),
-                })?
-            };
-            let Some(chunk) = chunk_opt else {
-                break;
-            };
-            file.write_all(&chunk)
-                .map_err(|err| IntelligenceError::ProviderUnavailable {
-                    detail: format!("failed writing `{filename}` chunk: {err}"),
-                })?;
-        }
-        file.flush()
-            .map_err(|err| IntelligenceError::ProviderUnavailable {
-                detail: format!("failed flushing `{}`: {err}", target_path.display()),
-            })?;
+            }
+        })?;
     }
 
     let missing = missing_moonshine_model_files(&stage_dir);
     if !missing.is_empty() {
         return Err(IntelligenceError::ProviderUnavailable {
             detail: format!(
-                "downloaded Moonshine model missing required files: {}",
+                "downloaded Moonshine model missing or incomplete files: {}",
                 missing.join(", ")
             ),
         });
     }
+    // Validate config and tokenizer parse cleanly before replacing any existing install.
+    StreamingConfig::load(&stage_dir)?;
+    BinTokenizer::load(&stage_dir)?;
 
     // Atomic backup-swap so an existing model is never deleted before the new directory is in place.
     let backup_dir = dest_dir.exists().then(|| {
@@ -475,16 +487,18 @@ pub async fn download_moonshine_medium_model(
         bak
     });
     if let Some(ref bak) = backup_dir {
-        fs::rename(dest_dir, bak).map_err(|err| IntelligenceError::ProviderUnavailable {
-            detail: format!(
-                "failed backing up existing Moonshine model `{}`: {err}",
-                dest_dir.display()
-            ),
+        crate::som::rename_with_retry(dest_dir, bak).map_err(|err| {
+            IntelligenceError::ProviderUnavailable {
+                detail: format!(
+                    "failed backing up existing Moonshine model `{}`: {err}",
+                    dest_dir.display()
+                ),
+            }
         })?;
     }
-    if let Err(err) = fs::rename(&stage_dir, dest_dir) {
+    if let Err(err) = crate::som::rename_with_retry(&stage_dir, dest_dir) {
         if let Some(ref bak) = backup_dir {
-            let _ = fs::rename(bak, dest_dir);
+            let _ = crate::som::rename_with_retry(bak, dest_dir);
         }
         return Err(IntelligenceError::ProviderUnavailable {
             detail: format!(
@@ -2571,6 +2585,10 @@ mod tests {
                 .unwrap_or(0)
         ));
         let _ = fs::create_dir_all(&dir);
+        let write_sized = |name: &str| {
+            let len = min_moonshine_file_bytes(name) as usize;
+            let _ = fs::write(dir.join(name), vec![b'x'; len]);
+        };
         for name in [
             "streaming_config.json",
             "tokenizer.bin",
@@ -2579,14 +2597,45 @@ mod tests {
             "cross_kv.ort",
             "decoder_kv.ort",
         ] {
-            let _ = fs::write(dir.join(name), b"x");
+            write_sized(name);
         }
-        assert_eq!(missing_moonshine_model_files(&dir), vec!["frontend.ort"]);
-        let _ = fs::write(dir.join("frontend.model.ort"), b"x");
-        assert_eq!(missing_moonshine_model_files(&dir), vec!["frontend.ort"]);
-        let _ = fs::write(dir.join("frontend.weights.ort"), b"x");
+        assert_eq!(
+            missing_moonshine_model_files(&dir),
+            vec!["frontend.model.ort", "frontend.weights.ort"]
+        );
+        write_sized("frontend.model.ort");
+        assert_eq!(
+            missing_moonshine_model_files(&dir),
+            vec!["frontend.weights.ort"]
+        );
+        write_sized("frontend.weights.ort");
         assert!(missing_moonshine_model_files(&dir).is_empty());
         assert!(has_split_frontend(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_files_rejects_empty_and_truncated_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "seadive-stt-trunc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        // Empty / 1-byte files must be flagged as missing so truncated downloads re-fetch cleanly.
+        for name in DOWNLOAD_MODEL_FILES {
+            let _ = fs::write(dir.join(name), b"x");
+        }
+        let missing = missing_moonshine_model_files(&dir);
+        assert!(
+            missing.contains(&"encoder.ort".to_string())
+                && missing.contains(&"decoder_kv.ort".to_string())
+                && missing.contains(&"frontend.weights.ort".to_string()),
+            "expected truncated files to be rejected, got: {missing:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

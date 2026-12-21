@@ -27,6 +27,7 @@ use seadive_core::{CliOverrides, default_config_path, load_config};
 use seadive_intelligence::configure_ort_hardware_hint;
 use seadive_session::{
     cleanup_old_update_artifacts, collect_provider_env_keys, resolve_saved_approval_mode,
+    sync_current_install_version,
 };
 use seadive_telemetry::init_logging;
 use seadive_windows::{
@@ -398,6 +399,7 @@ fn run() -> anyhow::Result<()> {
 
     enable_per_monitor_v2_dpi();
     cleanup_old_update_artifacts();
+    sync_current_install_version();
 
     let config_path = default_config_path();
     let env_lookup = |key: &str| std::env::var(key).ok();

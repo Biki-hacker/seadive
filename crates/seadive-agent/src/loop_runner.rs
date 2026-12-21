@@ -34,7 +34,7 @@ use seadive_windows::{
     DesktopIconInfo, OverlayActions, OverlayCue, OverlayIntent, OverlayTarget,
     choose_highlight_shape, close_window, cursor_position, enumerate_windows, focus_window,
     is_uri_scheme_registered, match_installed_start_app, poll_left_click_inside_rect,
-    resolve_app_path_registry, resolve_browser_executable, resolve_known_folder_executable,
+    resolve_app_path_registry, resolve_browser_executable, resolve_direct_start_app_executable,
     validate_window,
 };
 
@@ -239,7 +239,6 @@ impl crate::orchestrator::Orchestrator {
         let mut next_look_region: Option<Rect> = None;
         let mut last_full_frame_sent = false;
         let mut element_anchor = ElementAnchorState::new();
-        let mut prev_turn_succeeded = true;
         let mut prefer_dom_over_vision = false;
         let mut invalid_plan_retries = 0usize;
         let mut consecutive_failed_turns = 0usize;
@@ -313,7 +312,6 @@ impl crate::orchestrator::Orchestrator {
                 next_look_region = None;
                 last_full_frame_sent = false;
                 element_anchor.reset();
-                prev_turn_succeeded = false;
                 launched_targets.clear();
                 last_navigated_url = None;
                 last_typed_text = None;
@@ -572,6 +570,7 @@ impl crate::orchestrator::Orchestrator {
             }
 
             emit(AgentEvent::Observing { turn });
+            let observe_started = Instant::now();
             let active_look_region = next_look_region.take();
             let force_vision_this_turn = next_turn_needs_vision || active_look_region.is_some();
             let prefer_full_monitor_this_turn = active_look_region.is_some()
@@ -1671,15 +1670,39 @@ impl crate::orchestrator::Orchestrator {
                 _ => Vec::new(),
             };
             let mut vlm_scale = (1.0f64, 1.0f64);
+            let mut som_ms = 0u64;
+            let mut encode_ms = 0u64;
             let mut pending_scaled_frame: Option<(
                 seadive_core::CapturedFrame,
                 ScreenPoint,
                 f64,
                 f64,
             )> = None;
+            let high_detail_vision = is_zoomed_roi_frame
+                || analysis.requires_drawing
+                || analysis.requires_annotation
+                || ink_verification_blocked
+                || overlay_verification_pending;
+            let vlm_max_edge: u32 = if high_detail_vision { 1568 } else { 1280 };
+            let browser_has_rich_dom = snapshot
+                .browser
+                .as_ref()
+                .is_some_and(|b| b.elements.len() >= 6);
+            let uia_has_rich_controls = ctx
+                .elements
+                .iter()
+                .filter(|e| !e.name.trim().is_empty())
+                .count()
+                >= 10;
+            // Skip costly Windows OCR (~180ms) + icon_detect ONNX (~75ms) on standard turns where
+            // structured browser DOM or UIA already exposes labeled interactive controls.
+            let run_som_this_turn = config.som_enabled
+                && (high_detail_vision
+                    || force_vision_this_turn
+                    || (!browser_has_rich_dom && !uia_has_rich_controls));
             if let Some((raw_f, raw_orig)) = raw_snapshot_for_diff.as_ref() {
                 let mut pre_scaled: Option<(seadive_core::CapturedFrame, f64, f64)> = None;
-                if config.som_enabled {
+                if run_som_this_turn {
                     if let Some((cached_marks, cached_sections)) = reused_cached_som {
                         if !cached_marks.is_empty() {
                             ctx.som_marks = cached_marks;
@@ -1688,17 +1711,19 @@ impl crate::orchestrator::Orchestrator {
                             ctx.sections = cached_sections;
                         }
                     } else {
+                        let som_started = Instant::now();
                         let frame_shared = Arc::clone(raw_f);
                         let origin = *raw_orig;
                         let data_dir = config.data_dir.clone();
                         let mut sess_slot = icon_session.take();
                         let labels_for_som = cached_icon_labels;
+                        let edge = vlm_max_edge;
                         // Run frame downscaling concurrently with OCR/ONNX SoM grounding.
                         let enriched = tokio::task::spawn_blocking(move || {
                             let scale_res = std::thread::scope(|scope| {
                                 let fs = &frame_shared;
                                 let downscale_handle =
-                                    scope.spawn(move || downscale_frame_for_vlm(fs, 1568));
+                                    scope.spawn(move || downscale_frame_for_vlm(fs, edge));
                                 let _ = enrich_context_with_som_shared(
                                     &mut ctx,
                                     fs,
@@ -1716,6 +1741,7 @@ impl crate::orchestrator::Orchestrator {
                             class: FailureClass::Fatal,
                             detail: format!("SoM grounding task panicked: {e}"),
                         });
+                        som_ms = som_started.elapsed().as_millis() as u64;
                         match enriched {
                             Ok((updated_ctx, updated_sess, scale_res)) => {
                                 ctx = updated_ctx;
@@ -1738,7 +1764,7 @@ impl crate::orchestrator::Orchestrator {
                 }
                 if skip_unchanged_screenshot {
                     // Unchanged full frame was already sent on a prior turn; keep SoM marks and
-                    // skip re-encoding/uploading duplicate PNG bytes.
+                    // skip re-encoding/uploading duplicate image bytes.
                     ctx.screenshot = None;
                 } else {
                     if let Some((thumb, _, _)) = raw_diff_thumb {
@@ -1751,7 +1777,7 @@ impl crate::orchestrator::Orchestrator {
                     }
                     let (scaled, sx, sy) = match pre_scaled {
                         Some(res) => res,
-                        None => downscale_frame_for_vlm(raw_f, 1568),
+                        None => downscale_frame_for_vlm(raw_f, vlm_max_edge),
                     };
                     vlm_scale = (sx, sy);
                     // Defer SoM badge painting until persistent element IDs are assigned below so
@@ -1793,10 +1819,10 @@ impl crate::orchestrator::Orchestrator {
                 suppress_next_vision = true;
             }
             ctx = ctx.with_preprocess(final_pre.clone());
-            // Keep `ctx` holding ALL current elements + persistent IDs for `resolve_element_id_targets`;
-            // transmit `wire_ctx` (anchored diff or full snapshot) to the LLM.
-            let mut wire_ctx =
-                element_anchor.assign_ids_and_build_wire_context(&mut ctx, prev_turn_succeeded);
+            // Keep persistent `element_id` mappings stable across turns while ALWAYS transmitting
+            // the full current element set (stateless LLM requests have no prior-turn snapshot).
+            element_anchor.assign_persistent_ids(&mut ctx);
+            let mut wire_ctx = ctx.clone();
             if let Some((mut scaled, raw_orig, sx, sy)) = pending_scaled_frame {
                 if !ctx.som_marks.is_empty() {
                     paint_som_marks_scaled_in_place(&mut scaled, raw_orig, &ctx.som_marks, sx, sy);
@@ -1809,8 +1835,29 @@ impl crate::orchestrator::Orchestrator {
                     sx,
                     sy,
                 );
-                wire_ctx.screenshot = Some(scaled);
+                let enc_started = Instant::now();
+                let jpeg_quality = if high_detail_vision { 0.85 } else { 0.80 };
+                let scaled_arc = scaled;
+                let encoded = tokio::task::spawn_blocking(move || {
+                    let jpg = seadive_windows::encode_frame_jpeg_bytes(&scaled_arc, jpeg_quality);
+                    (scaled_arc, jpg)
+                })
+                .await
+                .ok();
+                encode_ms = enc_started.elapsed().as_millis() as u64;
+                if let Some((frame_back, jpg_res)) = encoded {
+                    if let Ok(bytes) = jpg_res {
+                        wire_ctx.encoded_image = Some(seadive_intelligence::EncodedFrameImage {
+                            mime_type: "image/jpeg",
+                            bytes,
+                        });
+                    }
+                    // Retain the scaled/cropped frame metadata for callers/tests inspecting
+                    // `ctx.screenshot`; `OpenAiProvider` prefers `encoded_image` on the wire.
+                    wire_ctx.screenshot = Some(frame_back);
+                }
             }
+            let observe_ms = observe_started.elapsed().as_millis() as u64;
 
             // Re-check pause/steering that arrived during observation/SoM before calling the LLM.
             match control.wait_if_paused_or_steered().await {
@@ -1948,7 +1995,6 @@ impl crate::orchestrator::Orchestrator {
                     if invalid_plan_retries < 2 && !cancel.is_cancelled() =>
                 {
                     invalid_plan_retries += 1;
-                    prev_turn_succeeded = false;
                     let reason = err.to_string();
                     tracing::warn!(%task_id, turn, retry = invalid_plan_retries, %reason, "retrying after invalid model response");
                     emit(AgentEvent::Retrying {
@@ -1985,6 +2031,14 @@ impl crate::orchestrator::Orchestrator {
                 }
             };
             let model_latency_ms = plan_start.elapsed().as_millis() as u64;
+            let turn_usage = provider.take_last_turn_usage().unwrap_or_default();
+            emit(AgentEvent::TurnTelemetry {
+                turn,
+                observe_ms,
+                som_ms,
+                encode_ms,
+                usage: turn_usage,
+            });
 
             // Check if the user paused or steered while waiting for the model response.
             match control.wait_if_paused_or_steered().await {
@@ -3006,7 +3060,26 @@ impl crate::orchestrator::Orchestrator {
                 .iter()
                 .map(|s| s.action.target_summary())
                 .collect();
-            let pending_pre_draw = if plan_has_canvas_draw(&turn_plan.steps)
+            let cleared_before_draw = {
+                let first_draw = turn_plan.steps.iter().position(|s| {
+                    matches!(
+                        s.action,
+                        ActionKind::DrawCanvas { .. } | ActionKind::Drag { .. }
+                    )
+                });
+                first_draw.is_some_and(|draw_idx| {
+                    turn_plan.steps[..draw_idx].iter().any(|s| match &s.action {
+                        ActionKind::PressKey { keys } => keys.iter().any(|k| {
+                            k.eq_ignore_ascii_case("delete")
+                                || k.eq_ignore_ascii_case("backspace")
+                                || k.eq_ignore_ascii_case("del")
+                        }),
+                        _ => false,
+                    })
+                })
+            };
+            let pending_pre_draw = if !cleared_before_draw
+                && plan_has_canvas_draw(&turn_plan.steps)
                 && let Some((raw_f, raw_orig)) = raw_snapshot_for_diff.as_ref()
             {
                 let step_roi =
@@ -3060,7 +3133,6 @@ impl crate::orchestrator::Orchestrator {
                 }
                 TaskState::Completed => {
                     consecutive_failed_turns = 0;
-                    prev_turn_succeeded = true;
                     if pending_pre_draw.is_some() {
                         pre_draw_frame = pending_pre_draw;
                     }
@@ -3382,7 +3454,6 @@ impl crate::orchestrator::Orchestrator {
                         };
                     }
                     consecutive_failed_turns = consecutive_failed_turns.saturating_add(1);
-                    prev_turn_succeeded = false;
                     if consecutive_failed_turns >= STUCK_FAILURE_TURNS {
                         return AgentLoopReport {
                             task_id,
@@ -3673,7 +3744,7 @@ fn record_executed_signatures(
 }
 
 fn format_start_app_launch_target(entry: &seadive_windows::StartAppEntry) -> String {
-    if let Some(exe) = resolve_known_folder_executable(&entry.aumid) {
+    if let Some(exe) = resolve_direct_start_app_executable(&entry.aumid) {
         return exe.to_string_lossy().into_owned();
     }
     format!("shell:AppsFolder\\{}", entry.aumid)

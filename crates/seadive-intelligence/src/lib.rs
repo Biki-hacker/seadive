@@ -28,9 +28,9 @@ pub use catalog::{
 
 pub use context::{
     CompactBrowserContext, CompactBrowserElement, CompactContext, CompactElement, CompactSomMark,
-    CompactWindow, ElementAnchorState, assign_unified_element_ids, build_compact_context,
-    build_compact_context_with_analysis, downscale_frame_for_vlm, encode_frame_png_bytes,
-    encode_frame_png_data_url,
+    CompactWindow, ElementAnchorState, EncodedFrameImage, assign_unified_element_ids,
+    build_compact_context, build_compact_context_with_analysis, downscale_frame_for_vlm,
+    encode_frame_png_bytes, encode_frame_png_data_url, format_compact_prompt_context,
 };
 pub use error::IntelligenceError;
 pub use mock::MockProvider;
@@ -46,19 +46,19 @@ pub use preprocess::{
     analyze_prompt, ground_prompt, preprocess_prompt, score_element_relevance,
 };
 pub use provider::{
-    CredentialSource, IntelligenceProvider, OpenAiProvider, RecoveryContext,
+    CredentialSource, IntelligenceProvider, OpenAiProvider, RecoveryContext, TurnUsage,
     apply_prefix_cache_key, apply_thinking_params, supported_thinking_modes,
 };
 pub use schema::StructuredSchemaKind;
 pub use som::{
-    DEFAULT_MAX_SOM_MARKS, ICON_DETECT_MODEL_DIR_NAME, ICON_DETECT_MODEL_DOWNLOAD_URL,
-    ICON_DETECT_MODEL_FILENAME, IconCandidate, IconDetectSession, LetterboxSpec, SomTextRegion,
-    UiSection, apply_som_grounding, apply_som_grounding_with_icons,
+    DEFAULT_MAX_SOM_MARKS, ICON_DETECT_MIN_BYTES, ICON_DETECT_MODEL_DIR_NAME,
+    ICON_DETECT_MODEL_DOWNLOAD_URL, ICON_DETECT_MODEL_FILENAME, IconCandidate, IconDetectSession,
+    LetterboxSpec, SomTextRegion, UiSection, apply_som_grounding, apply_som_grounding_with_icons,
     apply_som_grounding_with_memory, classify_icon_geometry, compute_icon_dhash,
     compute_som_grounding_on_frame, compute_som_grounding_with_memory,
     decode_yolov8_icon_detections, default_icon_detect_model_path, detect_edge_contrast_icons,
     detect_edge_contrast_icons_with_ocr, download_icon_detect_model, fuse_som_marks,
-    letterbox_bgra_to_640_nchw, paint_som_marks, paint_som_marks_in_place,
+    is_valid_model_file, letterbox_bgra_to_640_nchw, paint_som_marks, paint_som_marks_in_place,
     paint_som_marks_scaled_in_place, paint_vision_telemetry_grid_in_place,
     paint_vision_telemetry_grid_scaled_in_place, resolve_icon_detect_model_path,
     segment_ui_sections,
@@ -72,7 +72,7 @@ pub use stt::{
     resolve_moonshine_model_dir, resolve_moonshine_model_dir_with_override,
 };
 pub use vad::{
-    SILERO_VAD_DOWNLOAD_URL, SILERO_VAD_MODEL_DIR_NAME, SILERO_VAD_MODEL_FILENAME,
-    SileroVadSession, VAD_CHUNK_SAMPLES, VadEvent, VoiceActivityTracker,
+    SILERO_VAD_DOWNLOAD_URL, SILERO_VAD_MIN_BYTES, SILERO_VAD_MODEL_DIR_NAME,
+    SILERO_VAD_MODEL_FILENAME, SileroVadSession, VAD_CHUNK_SAMPLES, VadEvent, VoiceActivityTracker,
     default_silero_vad_model_path, download_silero_vad_model, resolve_silero_vad_model_path,
 };

@@ -1,48 +1,52 @@
-# Seadive v0.1.6
+# Seadive v0.1.7
 
-Release **v0.1.6** introduces anchored hybrid DOM/UIA diffs with persistent
-`element_id` stability, OpenAI `prompt_cache_key` prefix caching,
-`look_at_region` high-resolution ROI zoom, diff-based local step assertions
-(`assert_dom_change`, `assert_screen_change`, `assert_focus_changed`), a
-task-scoped `EventBus` with `WinEventWatcher`, CDP `MutationObserver` /
-network-idle helpers, speculative local speech-onset pre-warming, and updated
-README documentation.
+Release **v0.1.7** adds dense token-lean prompt formatting, native WinRT WIC
+JPEG vision encoding, persisted SQLite v3 task telemetry (tokens, cache hits,
+stage timings, and payload sizes), a full TUI multi-key manager for
+`keys.dpapi`, startup Uninstall registry sync, hardened model downloads,
+cached ONNX icon detection, paced ink dragging, and a tighter default provider
+timeout (`30 s`).
 
-## What's new in v0.1.6
+## What's new in v0.1.7
 
-- **Anchored hybrid DOM/UIA diffs & persistent `element_id`s:** Introduces
-  `ElementAnchorState` to keep `element_id` mappings stable across turns within
-  the same window/URL scope. Subsequent turns emit compact diff payloads
-  (`is_diff: true`, changed elements, and `removed_element_ids`) while keeping
-  full elements locally for resolution; full snapshots refresh every 5th turn,
-  on window/URL change, on failure, or when ≥30% of elements change.
-- **Prefix-cache optimization (`prompt_cache_key`):** Orders `CompactContext`
-  fields with task-invariant fields first and volatile state last, and sends a
-  static `prompt_cache_key` on OpenAI endpoints (with automatic downgrade if an
-  endpoint rejects the field).
-- **High-resolution region zoom (`look_at_region`):** Adds a read-only
-  `LookAtRegion { rect }` action (`>= 16x16` physical screen pixels) that crops
-  and delivers a full-detail ROI vision frame on the next turn without losing
-  physical coordinate alignment.
-- **Diff-based local step assertions:** Adds `VerificationSpec` variants
-  `assert_dom_change`, `assert_screen_change`, and `assert_focus_changed` with
-  pre-action `AssertionBaseline` capture and `verify_with_baseline` execution
-  in the orchestrator (supporting both serial steps and parallel waves) so
-  sequential UI chains stop immediately on mismatch.
-- **Task-scoped `EventBus` & `WinEventWatcher`:** Adds an in-process broadcast
-  + lossless watch-revision `EventBus` in `seadive-runtime` and a Win32
-  `WinEventWatcher` in `seadive-windows` for event-driven window/focus waits
-  without busy polling.
-- **CDP `MutationObserver` & network-idle tracking:** Adds
-  `read_dom_change_marker`, `wait_for_dom_change`, and `wait_for_network_idle`
-  (tracking non-streaming `Network.requestWillBeSent` / `loadingFinished` /
-  `loadingFailed` events) to `CdpSession`.
-- **Hands-Free local pre-warming:** Speculatively refreshes Start Menu,
-  browser, and window caches on speech onset (cooldown-gated every 15 s, zero
-  LLM calls, zero actuation).
-- **Updated documentation:** Refreshes [README.md](https://github.com/Biki-hacker/seadive/blob/main/README.md)
-  with anchored diffs, event-bus architecture, performance snapshot, and
-  stop-control guidance.
+- **Dense token-lean prompt formatting (`format_compact_prompt_context`):**
+  Formats `CompactContext` into a compact line-oriented representation (~4–6×
+  fewer tokens than verbose nested JSON) while preserving exact element IDs,
+  rects, selectors, pre-resolved hints, and prefix-cache ordering. Adds
+  `ElementAnchorState::assign_persistent_ids` for stateless single-turn calls.
+- **Native WinRT WIC JPEG encoding (`seadive-windows::image`):** Encodes
+  vision screenshots via `Windows.Graphics.Imaging.BitmapEncoder` with zero
+  extra crate dependencies (`EncodedFrameImage`), significantly shrinking
+  vision upload payloads.
+- **Persisted task telemetry (SQLite schema v3):** Adds `TurnUsage` reporting
+  across `IntelligenceProvider` and migrates `tasks` to schema v3 to persist
+  `turns_executed`, `model_name`, prompt/cached/completion/reasoning tokens,
+  LLM/observe/SoM/encode timings, and wire/image byte totals.
+- **TUI multi-key manager (`keys.dpapi`):** Expands the terminal provider
+  modal with full `ManageKeys` support — list masked keys, add, rename, toggle
+  enabled/disabled, reorder priority, and confirm delete — matching the GUI
+  and CLI.
+- **Startup Uninstall registry sync:** Calls `sync_current_install_version()`
+  on startup to repair stale Control Panel / Settings version entries when the
+  running binary lives inside a matching Inno Setup install directory, skipping
+  writes when already in sync.
+- **Hardened model downloads & validation:** Validates minimum file sizes on
+  `model_int8.onnx` and Moonshine Streaming assets (`is_valid_model_file`,
+  `min_moonshine_file_bytes`), retries HTTP `503`/transient errors with
+  per-chunk idle timeouts and content-length verification, and retries
+  `fs::rename` briefly against Windows Defender/indexer locks.
+- **Runtime reliability & responsiveness:**
+  - Caches the loaded ONNX `icon_detect` session globally across runs in
+    `observer.rs`.
+  - Paces `drag_path` mouse batches (`4` points / `1 ms`, `8 ms` down/up dwell)
+    so WinUI 3 and Chromium ink pipelines do not coalesce away strokes.
+  - Rejects incompatible `assert_dom_change` specs attached to non-browser
+    actions (such as native New Tab button clicks) before timeout recovery can
+    misfire.
+  - Adds `resolve_direct_start_app_executable` for faster direct Win32 Start
+    Menu launches.
+  - Lowers the default provider timeout from `120 s` to `30 s`.
+  - Adds a `perf_xray` example under `crates/seadive-session/examples/`.
 
 ## Download assets
 

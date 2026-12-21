@@ -40,7 +40,7 @@ pub use providers::{
 pub use updater::{
     GITHUB_REPO, LATEST_RELEASE_URL, ReleaseAssetInfo, ReleaseCheckResult, UpdateInstallReport,
     check_latest_release, cleanup_old_update_artifacts, install_release_update, is_newer_version,
-    parse_semver, parse_sha256sums, sha256_hex, spawn_restarted_app,
+    parse_semver, parse_sha256sums, sha256_hex, spawn_restarted_app, sync_current_install_version,
 };
 pub use voice::{
     HandsFreeRuntime, drop_hands_free_async, prepare_moonshine_model, toggle_hands_free_mode,

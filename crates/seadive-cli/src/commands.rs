@@ -679,7 +679,7 @@ pub(crate) fn run_voice_command<W: Write>(
             )?;
             if !report.missing_files.is_empty() {
                 writeln!(out, "Missing Files: {}", report.missing_files.join(", "))?;
-                writeln!(out, "Run `seadive voice download` to install (~192 MB).")?;
+                writeln!(out, "Run `seadive voice download` to install (~257 MiB).")?;
             }
             Ok(())
         }

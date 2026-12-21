@@ -10,6 +10,7 @@ pub mod dpapi;
 pub mod dpi;
 pub mod drives;
 pub mod dwm;
+pub mod image;
 pub mod metrics;
 pub mod net;
 pub mod notch;
@@ -24,8 +25,9 @@ pub use apps::{
     extract_executable_from_command, is_uri_scheme_registered, jaro_winkler,
     list_installed_browsers, list_installed_browsers_shared, list_start_apps,
     list_start_apps_shared, match_installed_start_app, match_start_app, resolve_app_path_registry,
-    resolve_browser_executable, resolve_known_folder_executable, shell_open_target,
-    suggest_start_apps, sync_installed_app_version, warm_shell_caches,
+    resolve_browser_executable, resolve_direct_start_app_executable,
+    resolve_known_folder_executable, shell_open_target, suggest_start_apps,
+    sync_installed_app_version, warm_shell_caches,
 };
 pub use audio::{MicRecorder, encode_pcm16_wav, microphone_device_count};
 pub use cpu::{
@@ -43,6 +45,7 @@ pub use dwm::{
     WindowBackdrop, WindowChromeOptions, apply_window_chrome, is_windows_11_or_newer,
     show_error_dialog, system_prefers_reduced_motion, system_uses_dark_mode,
 };
+pub use image::encode_frame_jpeg_bytes;
 pub use metrics::{ProcessResourceSnapshot, current_process_resources};
 pub use net::is_tcp_port_listening_local;
 pub use notch::{
