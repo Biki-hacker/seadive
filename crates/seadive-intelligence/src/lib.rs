@@ -28,7 +28,7 @@ pub use catalog::{
 
 pub use context::{
     CompactBrowserContext, CompactBrowserElement, CompactContext, CompactElement, CompactSomMark,
-    CompactWindow, assign_unified_element_ids, build_compact_context,
+    CompactWindow, ElementAnchorState, assign_unified_element_ids, build_compact_context,
     build_compact_context_with_analysis, downscale_frame_for_vlm, encode_frame_png_bytes,
     encode_frame_png_data_url,
 };
@@ -46,8 +46,8 @@ pub use preprocess::{
     analyze_prompt, ground_prompt, preprocess_prompt, score_element_relevance,
 };
 pub use provider::{
-    CredentialSource, IntelligenceProvider, OpenAiProvider, RecoveryContext, apply_thinking_params,
-    supported_thinking_modes,
+    CredentialSource, IntelligenceProvider, OpenAiProvider, RecoveryContext,
+    apply_prefix_cache_key, apply_thinking_params, supported_thinking_modes,
 };
 pub use schema::StructuredSchemaKind;
 pub use som::{

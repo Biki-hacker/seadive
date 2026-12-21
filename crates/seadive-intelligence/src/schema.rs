@@ -331,6 +331,10 @@ fn action_defs() -> Value {
                 ("capture", bool_type()),
             ]),
             strict_object(vec![
+                ("action", string_enum(&["look_at_region"])),
+                ("rect", def_ref("rect")),
+            ]),
+            strict_object(vec![
                 ("action", string_enum(&["wait"])),
                 ("duration_ms", int_type()),
             ]),
@@ -428,6 +432,17 @@ fn action_defs() -> Value {
                 ("type", string_enum(&["file_exists"])),
                 ("path", str_type()),
             ]),
+            strict_object(vec![
+                ("type", string_enum(&["assert_dom_change"])),
+                ("endpoint_port", int_type()),
+                ("target_id", nullable(str_type())),
+            ]),
+            strict_object(vec![
+                ("type", string_enum(&["assert_screen_change"])),
+                ("rect", nullable(def_ref("rect"))),
+                ("min_change_ratio_bps", nullable(int_type())),
+            ]),
+            strict_object(vec![("type", string_enum(&["assert_focus_changed"]))]),
         ]
     });
     let action_step = strict_object(vec![
@@ -523,6 +538,7 @@ fn _assert_exhaustive_schema_coverage(
         | ActionKind::SetControlValue { .. }
         | ActionKind::SelectControlItem { .. }
         | ActionKind::Observe { .. }
+        | ActionKind::LookAtRegion { .. }
         | ActionKind::Wait { .. }
         | ActionKind::LaunchApp { .. }
         | ActionKind::FsList { .. }
@@ -561,6 +577,9 @@ fn _assert_exhaustive_schema_coverage(
         | VerificationSpec::BrowserTabClosed { .. }
         | VerificationSpec::ElementPresent { .. }
         | VerificationSpec::ElementValueEquals { .. }
-        | VerificationSpec::FileExists { .. } => {}
+        | VerificationSpec::FileExists { .. }
+        | VerificationSpec::AssertDomChange { .. }
+        | VerificationSpec::AssertScreenChange { .. }
+        | VerificationSpec::AssertFocusChanged => {}
     }
 }

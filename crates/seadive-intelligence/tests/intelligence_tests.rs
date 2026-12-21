@@ -1869,3 +1869,252 @@ fn parser_accepts_dumb_model_shorthands_and_extra_turn_commentary() {
     assert_eq!(ctx.elements[0].id, Some(6));
     assert_eq!(ctx.browser.as_ref().unwrap().elements[0].id, Some(7));
 }
+
+#[test]
+fn parses_and_validates_local_assertion_verification_specs() {
+    let ok_json = r##"{
+        "done": false,
+        "summary": "Click search and verify DOM updated",
+        "display_text": "Searching",
+        "question": null,
+        "needs_vision": false,
+        "blocked": false,
+        "steps": [
+            {
+                "id": 1,
+                "action": { "action": "browser_click", "endpoint_port": 9222, "target_id": null, "selector": "#go" },
+                "timeout_ms": 2000,
+                "verification": { "type": "assert_dom_change", "endpoint_port": 9222, "target_id": null }
+            },
+            {
+                "id": 2,
+                "action": { "action": "press_key", "keys": ["enter"] },
+                "timeout_ms": 2000,
+                "verification": { "type": "assert_screen_change", "rect": { "left": 0, "top": 0, "right": 100, "bottom": 100 }, "min_change_ratio_bps": 10 }
+            },
+            {
+                "id": 3,
+                "action": { "action": "press_key", "keys": ["tab"] },
+                "timeout_ms": 1500,
+                "verification": { "type": "assert_focus_changed" }
+            }
+        ]
+    }"##;
+    let parsed = parse_and_validate_turn_plan(ok_json).expect("valid assertions parse");
+    assert_eq!(parsed.steps.len(), 3);
+    assert!(parsed.steps[0].verification.needs_baseline());
+    assert!(parsed.steps[1].verification.needs_baseline());
+    assert!(parsed.steps[2].verification.needs_baseline());
+
+    let bad_port = r#"{
+        "done": false,
+        "summary": "Invalid port",
+        "steps": [
+            {
+                "id": 1,
+                "action": { "action": "press_key", "keys": ["enter"] },
+                "timeout_ms": 1000,
+                "verification": { "type": "assert_dom_change", "endpoint_port": 0 }
+            }
+        ]
+    }"#;
+    assert!(parse_and_validate_turn_plan(bad_port).is_err());
+
+    let bad_bps = r#"{
+        "done": false,
+        "summary": "Invalid bps",
+        "steps": [
+            {
+                "id": 1,
+                "action": { "action": "press_key", "keys": ["enter"] },
+                "timeout_ms": 1000,
+                "verification": { "type": "assert_screen_change", "min_change_ratio_bps": 20000 }
+            }
+        ]
+    }"#;
+    assert!(parse_and_validate_turn_plan(bad_bps).is_err());
+}
+
+#[test]
+fn parses_and_validates_look_at_region_action() {
+    let ok_json = r#"{
+        "done": false,
+        "summary": "Zoom into toolbar icon",
+        "steps": [
+            {
+                "id": 1,
+                "action": { "action": "look_at_region", "rect": { "left": 20, "top": 40, "right": 140, "bottom": 120 } },
+                "timeout_ms": 2000,
+                "verification": { "type": "none" }
+            }
+        ]
+    }"#;
+    let plan = parse_and_validate_turn_plan(ok_json).expect("look_at_region parses");
+    assert_eq!(
+        plan.steps[0].action.permission_class(),
+        seadive_core::PermissionClass::Read
+    );
+    assert!(plan.steps[0].action.is_safe_to_retry());
+
+    let bad_tiny = r#"{
+        "done": false,
+        "summary": "Too small",
+        "steps": [
+            {
+                "id": 1,
+                "action": { "action": "look_at_region", "rect": { "left": 10, "top": 10, "right": 14, "bottom": 14 } },
+                "timeout_ms": 2000,
+                "verification": { "type": "none" }
+            }
+        ]
+    }"#;
+    assert!(parse_and_validate_turn_plan(bad_tiny).is_err());
+}
+
+#[test]
+fn element_anchor_emits_diffs_keeps_stable_ids_and_reanchors_periodically_and_on_error() {
+    use seadive_core::{Rect, WindowId};
+    use seadive_intelligence::{CompactElement, ElementAnchorState};
+    use seadive_perception::DesktopObservation;
+
+    let make_ctx = |win_id: u64, url: &str, names: &[&str]| {
+        let obs = DesktopObservation {
+            active_window: Some(seadive_core::WindowInfo {
+                id: WindowId(win_id as isize),
+                title: "App".to_string(),
+                class_name: "C".to_string(),
+                pid: 1,
+                process_name: Some("app.exe".to_string()),
+                rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 800,
+                    bottom: 600,
+                },
+                client_rect: Rect {
+                    left: 0,
+                    top: 0,
+                    right: 800,
+                    bottom: 600,
+                },
+                dpi: 96,
+                is_visible: true,
+                is_minimized: false,
+                is_foreground: true,
+            }),
+            target_window: None,
+            windows: Vec::new(),
+            focused_element: None,
+            tree: Vec::new(),
+            uia_error: None,
+            capture: None,
+            timestamp_ms: 1,
+        };
+        let mut ctx = build_compact_context("test", &obs, &[], 32, None);
+        ctx.elements = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| CompactElement {
+                id: None,
+                name: (*n).to_string(),
+                automation_id: format!("id-{n}"),
+                control_type: 50000,
+                control_type_name: "Button".to_string(),
+                rect: Rect {
+                    left: 10,
+                    top: (i as i32) * 30,
+                    right: 120,
+                    bottom: (i as i32) * 30 + 24,
+                },
+                is_enabled: true,
+                has_focus: false,
+            })
+            .collect();
+        ctx.browser = Some(CompactBrowserContext {
+            port: 9222,
+            target_id: "tab-1".to_string(),
+            title: "Page".to_string(),
+            url: url.to_string(),
+            page_state: None,
+            elements: Vec::new(),
+        });
+        ctx
+    };
+
+    let mut anchor = ElementAnchorState::new();
+    let base_names = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+
+    // Turn 1: always full snapshot.
+    let mut c1 = make_ctx(1, "https://example.com/1", &base_names);
+    let w1 = anchor.assign_ids_and_build_wire_context(&mut c1, true);
+    assert!(!w1.is_diff);
+    assert_eq!(w1.elements.len(), 10);
+    let id_a = c1.elements[0].id.unwrap();
+    let id_j = c1.elements[9].id.unwrap();
+
+    // Turn 2: 1 added + 1 removed out of 10 (20% < 30%) -> diff mode, existing IDs unchanged!
+    let mut names_t2 = vec!["A", "B", "C", "D", "E", "F", "G", "H", "I", "K"];
+    let mut c2 = make_ctx(1, "https://example.com/1", &names_t2);
+    let w2 = anchor.assign_ids_and_build_wire_context(&mut c2, true);
+    assert!(w2.is_diff, "expected compact diff on <30% delta");
+    assert_eq!(c2.elements[0].id, Some(id_a), "element A keeps stable ID");
+    assert_eq!(w2.elements.len(), 1);
+    assert_eq!(w2.elements[0].name, "K");
+    assert_eq!(w2.removed_element_ids, vec![id_j]);
+    // Full ctx still keeps all 10 elements for ID resolution!
+    assert_eq!(c2.elements.len(), 10);
+
+    // Turns 3, 4, 5: diffs until periodic anchor refresh (interval = 4).
+    for _ in 0..3 {
+        let mut cx = make_ctx(1, "https://example.com/1", &names_t2);
+        let wx = anchor.assign_ids_and_build_wire_context(&mut cx, true);
+        assert!(wx.is_diff);
+        assert!(wx.elements.is_empty());
+    }
+    let mut c_reanchor = make_ctx(1, "https://example.com/1", &names_t2);
+    let w_reanchor = anchor.assign_ids_and_build_wire_context(&mut c_reanchor, true);
+    assert!(
+        !w_reanchor.is_diff,
+        "periodic re-anchor must send full snapshot"
+    );
+    assert_eq!(w_reanchor.elements.len(), 10);
+
+    // Error forces full snapshot immediately.
+    let mut c_err = make_ctx(1, "https://example.com/1", &names_t2);
+    let w_err = anchor.assign_ids_and_build_wire_context(&mut c_err, false);
+    assert!(!w_err.is_diff, "failure must force full snapshot");
+
+    // URL switch forces full snapshot and resets scope IDs.
+    names_t2.push("L");
+    let mut c_url = make_ctx(1, "https://example.com/2", &names_t2);
+    let w_url = anchor.assign_ids_and_build_wire_context(&mut c_url, true);
+    assert!(!w_url.is_diff, "URL switch must force full snapshot");
+    assert_eq!(w_url.elements.len(), 11);
+
+    // Window switch forces full snapshot.
+    let mut c_win = make_ctx(2, "https://example.com/2", &names_t2);
+    let w_win = anchor.assign_ids_and_build_wire_context(&mut c_win, true);
+    assert!(!w_win.is_diff, "window switch must force full snapshot");
+}
+
+#[test]
+fn prefix_cache_key_targets_openai_statically_without_dynamic_tokens() {
+    let mut openai_body = serde_json::Map::new();
+    assert!(seadive_intelligence::apply_prefix_cache_key(
+        &mut openai_body,
+        "https://api.openai.com/v1",
+        "turn_plan"
+    ));
+    assert_eq!(
+        openai_body.get("prompt_cache_key"),
+        Some(&serde_json::json!("seadive-turn_plan-v1"))
+    );
+
+    let mut ollama_body = serde_json::Map::new();
+    assert!(!seadive_intelligence::apply_prefix_cache_key(
+        &mut ollama_body,
+        "http://127.0.0.1:11434/v1",
+        "turn_plan"
+    ));
+    assert!(ollama_body.is_empty());
+}

@@ -50,10 +50,22 @@ service.
 
 ### Highlights
 
-- **Native desktop access:** Windows UI Automation, window discovery, on-demand
-  Windows Graphics Capture, OCR, independent custom agent cursor
-  (`assets/cursor.png`) with background `PostMessageW` mouse input, and action
-  verification.
+- **Native desktop access:** Windows UI Automation (`IUIAutomationCacheRequest`
+  prefetch), window discovery, persistent DXGI Desktop Duplication with Windows
+  Graphics Capture fallback, built-in Windows OCR + optional
+  `OmniParser-icon_detect` Set-of-Marks (`~3.08 MiB`), `SendInput` actuation with
+  an independent custom virtual cursor overlay (`assets/cursor.png`), and
+  post-action verification.
+- **Fast, token-lean agent loop:** anchored hybrid DOM/UIA diffs with persistent
+  `element_id`s, unchanged-screenshot skipping, `look_at_region` high-res ROI
+  zoom, lane-parallel waves + local post-condition assertions
+  (`assert_dom_change`, `assert_screen_change`, `assert_focus_changed`), and
+  prompt prefix caching (static-top layout, Anthropic `cache_control`, OpenAI
+  `prompt_cache_key`).
+- **Task-scoped event awareness (0% idle CPU):** in-process `EventBus`
+  (`tokio::sync::broadcast` + `watch`), task-scoped `SetWinEventHook` listeners,
+  and CDP `MutationObserver` + `Network.enable` idle tracking—active only when
+  needed and torn down on completion.
 - **Two front ends:** `seadive.exe` provides CLI commands and an interactive
   Ratatui terminal UI; `seadive-gui.exe` provides the native desktop app (`wgpu`
   with automatic `glow` fallback).
@@ -63,15 +75,17 @@ service.
   model-specific thinking/reasoning depth controls.
 - **Safety controls & overlays:** confirmation by default (persisted across
   restarts), typed and validated actions, always-on-top overlays with clickable
-  **Yes / No / Turn Off** buttons and global hotkeys, protected filesystem
-  locations, cancellation, and an inspectable action history.
-- **Browser and computer workflows:** loopback-only Chrome DevTools Protocol
-  integration, primary logged-in Chrome profile launching, scoped filesystem
-  operations, and bounded process execution.
+  **Yes / No / Turn Off** buttons and global hotkeys, `Esc×2` runtime abort,
+  protected filesystem locations, cancellation, and an inspectable action
+  history.
+- **Browser and computer workflows:** pooled loopback-only Chrome DevTools
+  Protocol integration, primary logged-in Chrome profile launching, scoped
+  filesystem operations, and bounded process execution.
 - **Local voice & self-updates:** push-to-talk and optional hands-free English
-  speech recognition using CPU-based Moonshine with a floating notch (global
-  shortcuts while visible), plus SHA-256-verified GitHub Releases updates for
-  both GUI and CLI.
+  speech recognition using CPU-based Moonshine + Silero VAD with local-only
+  speculative pre-warming (TLS + shell/window caches on speech onset; zero LLM
+  calls until utterance end) and a floating notch, plus SHA-256-verified GitHub
+  Releases updates for both GUI and CLI.
 - **Persistent history:** local SQLite task history and precondition-checked
   workflow replay.
 
@@ -189,23 +203,27 @@ For the native desktop interface:
 | Command | Purpose |
 |---|---|
 | `seadive doctor` | Check configuration and runtime readiness |
+| `seadive setup` | Run the interactive first-time setup wizard |
 | `seadive windows` | List visible desktop windows |
 | `seadive observe --capture` | Inspect the active window and optionally capture a frame |
+| `seadive benchmark [--iterations N] [--capture]` | Measure native Windows operation latencies (P50/P95/P99) |
 | `seadive ask "<instruction>" --dry-run` | Preview a structured plan without executing it |
 | `seadive ask "<instruction>"` | Run an iterative task with the selected approval mode |
 | `seadive ui` | Start the interactive terminal dashboard |
 | `seadive provider list` / `provider models <provider>` | List providers and discover models |
+| `seadive models [provider]` | List compatible chat/planning models from the active or specified provider |
 | `seadive history` | Inspect recent tasks and action records |
 | `seadive workflow list` | List saved workflows |
-| `seadive voice status` | Check local speech-model availability |
+| `seadive vision status` / `vision download` | Inspect built-in Windows OCR and install optional `OmniParser-icon_detect` (`~3.08 MiB`) |
+| `seadive voice status` / `download` / `transcribe <wav>` | Manage and benchmark the local CPU Moonshine model |
 | `seadive update [--check]` | Check GitHub Releases and self-update `seadive.exe` |
 | `seadive --help` | Show all commands and options |
 
-Add `--json` to supported commands for machine-readable output. `ask` accepts
-`--vision`, `--no-vision`, `--no-som`, `--cdp-port`, `--max-turns`, and `--mode`
-(omitting `--mode` uses your last saved approval mode from `config.toml`).
-The default turn limit is `0` (unlimited); conservative no-progress guards remain
-active.
+Add `--json` to supported commands for machine-readable output. `ask` and `ui`
+accept `--vision`, `--no-vision`, `--no-som`, `--cdp-port`, `--max-turns`, and
+`--mode` (omitting `--mode` uses your last saved approval mode from
+`config.toml`); `ui` also accepts `--hands-free` and `--setup`. The default turn
+limit is `0` (unlimited); conservative no-progress guards remain active.
 
 ### Interactive TUI controls
 
@@ -238,10 +256,13 @@ active.
 | `Ctrl+Alt+S` | Hands-Free notch visible | Stop active task / Hands-Free |
 | `Ctrl+Alt+T` | Hands-Free notch visible | Toggle inline Type input |
 
-Voice recognition uses the CPU-based `moonshine-medium-streaming-en` model. It is
-not bundled with the executable; the first download currently occupies about
-270 MB on disk (download/preload from `F3` Settings). Hands-free mode keeps the
-microphone active while explicitly enabled—use `F7` or `Ctrl+Alt+S` to turn it off.
+Voice recognition uses the CPU-based `moonshine-medium-streaming-en` model
+(paired with `silero_vad.onnx`, `~2.10 MiB`, downloaded automatically when
+Hands-Free starts). It is not bundled with the executable; the Moonshine
+download is about `192 MB` (`~289 MiB` unpacked on disk, `~336–338 MiB` RAM
+delta while loaded; download/preload from `F3` Settings or `seadive voice
+download`). Hands-free mode keeps the microphone active while explicitly
+enabled—use `F7` or `Ctrl+Alt+S` to turn it off.
 
 ## Approval modes
 
@@ -343,34 +364,56 @@ flowchart LR
 
 ### Task lifecycle
 
-1. **Observe:** gather relevant window/UI Automation information; capture pixels
-   only when visual reasoning is enabled or requested.
-2. **Plan:** optionally ask the configured provider for a typed, structured plan.
-   Provider output is untrusted input.
-3. **Validate and authorize:** validate action schemas, targets, URLs, and
-   filesystem scope; apply the selected approval policy.
-4. **Execute:** serialize desktop mutations, perform native actions, and propagate
-   cancellation and timeouts.
-5. **Verify and record:** inspect resulting state, recover within bounded safety
-   limits, and persist task/action history locally.
+1. **Observe:** gather pruned UIA/window state and loopback CDP DOM (with
+   persistent `element_id`s); send anchored diffs when eligible and re-anchor
+   periodically or on window/URL/error transitions. Capture pixels via DXGI/WGC
+   only when needed, skipping unchanged PNGs and supporting `look_at_region`
+   high-res crops.
+2. **Plan:** optionally ask the configured provider for a typed, structured plan
+   using static-prefix caching (`cache_control` / `prompt_cache_key`). Provider
+   output is untrusted input.
+3. **Validate and authorize:** validate action schemas, verification specs,
+   targets, URLs, and filesystem scope; apply the selected approval policy.
+4. **Execute:** run disjoint lanes in parallel and keep desktop/barrier steps
+   ordered; capture lightweight pre-action baselines for `assert_dom_change`,
+   `assert_screen_change`, and `assert_focus_changed`, halting sequential chains
+   immediately on mismatch.
+5. **Verify and record:** check post-conditions using task-scoped WinEvent/CDP
+   hooks where applicable, recover within bounded safety limits, and persist
+   task/action history locally.
+
+### Measured performance snapshot
+
+From [`docs/benchmarks/M6-baseline.md`](docs/benchmarks/M6-baseline.md)
+(Windows 11 x64 release build, `Intel Core Ultra 7 255H`):
+
+| Metric | Measured |
+|---|---|
+| Idle RAM (without local model) | `8.28 MiB` Working Set (`1.57 MiB` Private) |
+| Idle CPU | `0.00%` (no background capture polling) |
+| Local action dispatch | `P50 = 0.41 ms`, `P95 = 0.68 ms` |
+| UIA shallow tree (`IUIAutomationCacheRequest`) | `P50 = 11.96 ms`, `P95 = 15.13 ms` |
+| Primary monitor capture (DXGI / WGC reuse) | `P50 = 117.65 ms` |
+| Moonshine Medium streaming finish (CPU-only) | `513 ms` post-speech (`716 ms` cold CLI / `0.094` RTF on `7.6 s` speech) |
+| Silero VAD (`32 ms` frame, 1-thread CPU) | `138 µs` avg |
 
 ### Workspace crates
 
 | Crate | Responsibility |
 |---|---|
-| `seadive-core` | Domain types, configuration, validation, and typed errors |
+| `seadive-core` | Domain types, configuration, action/assertion validation, and typed errors |
 | `seadive-telemetry` | Structured logging and tracing |
-| `seadive-windows` | Win32 integration, UI Automation, Credential Manager, audio, OCR, and window utilities |
-| `seadive-capture` | Windows Graphics Capture and frame resources |
-| `seadive-perception` | Desktop observations, screen analysis, and change detection |
-| `seadive-actuation` | Validated mouse/keyboard input and post-action verification |
+| `seadive-windows` | Win32 integration, UIA, task-scoped `WinEventWatcher`, Credential Manager, audio, virtual cursor, OCR, and `Esc×2` abort |
+| `seadive-capture` | Persistent DXGI Desktop Duplication with Windows Graphics Capture fallback |
+| `seadive-perception` | Desktop observations, screen analysis, and tight bbox frame diffing |
+| `seadive-actuation` | Validated `SendInput` mouse/keyboard input and post-action verification |
 | `seadive-safety` | Permissions, approval policies, action fingerprints, redaction, and audit records |
-| `seadive-runtime` | Single-active-task scheduling, timeouts, and cancellation |
-| `seadive-intelligence` | Provider abstraction, context construction, schema validation, and local speech/vision models |
-| `seadive-browser` | Chrome DevTools Protocol adapter restricted to loopback endpoints |
-| `seadive-memory` | Bundled SQLite database, migrations, history, and workflow storage |
-| `seadive-agent` | Task orchestration, execution, observation, recovery, and workflow replay |
-| `seadive-session` | UI-independent session, provider, credential, voice, and persistence services |
+| `seadive-runtime` | Single-active-task scheduling, timeouts, cancellation, and in-process `EventBus` (`broadcast` + `watch`) |
+| `seadive-intelligence` | Provider adapters, prefix caching, `ElementAnchorState` diffs, schema validation, SoM, and local Moonshine/Silero VAD |
+| `seadive-browser` | Pooled loopback-only CDP client with `MutationObserver` and `Network.enable` idle tracking |
+| `seadive-memory` | Bundled SQLite database, migrations, history, icon labels, and workflow storage |
+| `seadive-agent` | Lane-parallel orchestration, execution, assertion baselines, ROI vision, recovery, and workflow replay |
+| `seadive-session` | UI-independent session, provider, credential, voice (with local speculative pre-warm), and persistence services |
 | `seadive-cli` | `seadive` commands and Ratatui terminal interface |
 | `seadive-gui` | `seadive-gui`, the native desktop interface |
 
@@ -398,7 +441,8 @@ configured scope. Keep these points in mind:
   validated argument list rather than expanding model-generated shell text.
 - **Local browser debugging:** CDP connects to loopback addresses only. Do not
   expose a browser debugging port to the network.
-- **Stop when needed:** use `F5` in the TUI or cancel the task from the GUI.
+- **Stop when needed:** use `F5` in the TUI, double-tap `Esc` (`Esc×2`) while a
+  task runs, or cancel the task from the GUI.
 
 These safeguards reduce risk; they do not make automated desktop use risk-free.
 

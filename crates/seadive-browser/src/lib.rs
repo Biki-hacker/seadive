@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Chrome DevTools Protocol (CDP) browser automation adapter for Seadive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -241,6 +241,8 @@ pub struct CdpSession {
     next_id: u64,
     page_events_enabled: bool,
     saw_page_loaded: bool,
+    network_events_enabled: bool,
+    inflight_requests: HashSet<String>,
 }
 
 impl CdpSession {
@@ -272,7 +274,39 @@ impl CdpSession {
             next_id: 1,
             page_events_enabled: false,
             saw_page_loaded: false,
+            network_events_enabled: false,
+            inflight_requests: HashSet::new(),
         })
+    }
+
+    fn record_cdp_event(&mut self, method: &str, params: Option<&serde_json::Value>) {
+        match method {
+            "Page.loadEventFired" | "Page.domContentEventFired" => {
+                self.saw_page_loaded = true;
+            }
+            "Network.requestWillBeSent" => {
+                let is_stream = params
+                    .and_then(|p| p.get("type"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| matches!(t, "WebSocket" | "EventSource" | "Ping"));
+                if !is_stream
+                    && let Some(req_id) = params
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(Value::as_str)
+                {
+                    self.inflight_requests.insert(req_id.to_string());
+                }
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                if let Some(req_id) = params
+                    .and_then(|p| p.get("requestId"))
+                    .and_then(Value::as_str)
+                {
+                    self.inflight_requests.remove(req_id);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Sends a batch of CDP commands in a single WebSocket flush and collects their results.
@@ -354,6 +388,8 @@ impl CdpSession {
                 #[serde(default)]
                 method: Option<String>,
                 #[serde(default)]
+                params: Option<serde_json::Value>,
+                #[serde(default)]
                 result: Option<serde_json::Value>,
                 #[serde(default)]
                 error: Option<serde_json::Value>,
@@ -364,11 +400,8 @@ impl CdpSession {
                 })?;
 
             let Some(msg_id) = parsed.id else {
-                if matches!(
-                    parsed.method.as_deref(),
-                    Some("Page.loadEventFired" | "Page.domContentEventFired")
-                ) {
-                    self.saw_page_loaded = true;
+                if let Some(method) = parsed.method.as_deref() {
+                    self.record_cdp_event(method, parsed.params.as_ref());
                 }
                 continue;
             };
@@ -1085,6 +1118,174 @@ impl CdpSession {
         Ok((parsed.elements, state))
     }
 
+    /// Installs an idempotent task-scoped `MutationObserver` and returns `(revision, signature)`.
+    pub async fn read_dom_change_marker(
+        &mut self,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<(u64, String), BrowserError> {
+        const EXPR: &str = r#"(() => {
+  if (!window.__seadiveDomObs && document.documentElement && typeof MutationObserver === 'function') {
+    window.__seadiveDomRev = 1;
+    const obs = new MutationObserver(() => { window.__seadiveDomRev = (window.__seadiveDomRev || 0) + 1; });
+    obs.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'hidden', 'open', 'aria-expanded', 'aria-selected', 'aria-checked', 'aria-hidden', 'value', 'href', 'src', 'data-state']
+    });
+    window.__seadiveDomObs = obs;
+  } else if (typeof window.__seadiveDomRev !== 'number') {
+    window.__seadiveDomRev = 1;
+  }
+  const active = document.activeElement;
+  const activeDesc = active ? (active.tagName + ':' + (active.id || '') + ':' + String((active.value || '').length)) : '';
+  const n = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="dialog"],dialog[open]').length;
+  const sig = (location.href || '') + '|' + (document.title || '') + '|' + n + '|' + ((document.body && document.body.innerText ? document.body.innerText.length : 0)) + '|' + activeDesc;
+  return { rev: window.__seadiveDomRev, sig };
+})()"#;
+        let res = self
+            .send_command(
+                "Runtime.evaluate",
+                serde_json::json!({ "expression": EXPR, "returnByValue": true }),
+                timeout,
+                cancel,
+            )
+            .await?;
+        check_eval_exception(&res, "read_dom_change_marker")?;
+        let rev = res
+            .pointer("/result/value/rev")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let sig = res
+            .pointer("/result/value/sig")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((rev, sig))
+    }
+
+    /// Waits until the page's `MutationObserver` revision or semantic DOM signature differs from
+    /// `(since_rev, since_sig)`.
+    pub async fn wait_for_dom_change(
+        &mut self,
+        since_rev: u64,
+        since_sig: &str,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<(u64, String), BrowserError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut delay_ms = 15u64;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(BrowserError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            match self.read_dom_change_marker(remaining, cancel).await {
+                Ok((rev, sig)) if rev != since_rev || sig != since_sig => return Ok((rev, sig)),
+                Ok(_) => {}
+                Err(BrowserError::Cancelled) => return Err(BrowserError::Cancelled),
+                Err(err @ BrowserError::Timeout { .. }) => return Err(err),
+                Err(BrowserError::ProtocolError { .. }) => {}
+                Err(other) => return Err(other),
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(BrowserError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let sleep_for = Duration::from_millis(delay_ms).min(remaining);
+            delay_ms = (delay_ms * 2).min(50);
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+                () = tokio::time::sleep(sleep_for) => {}
+            }
+        }
+    }
+
+    /// Enables CDP `Network` tracking once for this session and waits until no non-streaming
+    /// requests remain in flight for `quiet_window`.
+    pub async fn wait_for_network_idle(
+        &mut self,
+        quiet_window: Duration,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<(), BrowserError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        if !self.network_events_enabled {
+            self.send_command("Network.enable", serde_json::json!({}), timeout, cancel)
+                .await?;
+            self.network_events_enabled = true;
+        }
+        let mut quiet_since = tokio::time::Instant::now();
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(BrowserError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let wait_for = if self.inflight_requests.is_empty() {
+                let elapsed_quiet = now.saturating_duration_since(quiet_since);
+                if elapsed_quiet >= quiet_window {
+                    return Ok(());
+                }
+                (quiet_window - elapsed_quiet).min(deadline - now)
+            } else {
+                deadline - now
+            };
+            let msg_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+                res = tokio::time::timeout(wait_for, self.stream.next()) => res,
+            };
+            match msg_res {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    #[derive(Deserialize)]
+                    struct CdpEventFrame {
+                        #[serde(default)]
+                        method: Option<String>,
+                        #[serde(default)]
+                        params: Option<serde_json::Value>,
+                    }
+                    if let Ok(ev) = serde_json::from_str::<CdpEventFrame>(&text)
+                        && let Some(method) = ev.method.as_deref()
+                    {
+                        let was_empty = self.inflight_requests.is_empty();
+                        self.record_cdp_event(method, ev.params.as_ref());
+                        if !was_empty || !self.inflight_requests.is_empty() {
+                            quiet_since = tokio::time::Instant::now();
+                        }
+                    }
+                }
+                Ok(Some(Ok(_))) => continue,
+                Err(_) => {
+                    if self.inflight_requests.is_empty() {
+                        return Ok(());
+                    }
+                    return Err(BrowserError::Timeout {
+                        timeout_ms: timeout.as_millis() as u64,
+                    });
+                }
+                Ok(Some(Err(e))) => {
+                    return Err(BrowserError::CdpUnavailable {
+                        detail: e.to_string(),
+                    });
+                }
+                Ok(None) => {
+                    return Err(BrowserError::CdpUnavailable {
+                        detail: "CDP socket closed".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     /// Closes the CDP WebSocket session gracefully.
     pub async fn close(mut self) {
         let _ = self.sink.close().await;
@@ -1223,6 +1424,12 @@ pub enum PooledBrowserCommand<'a> {
     InspectDom { max_elements: usize },
     /// Resolve `selector` bounding box into desktop screen coordinates.
     LocateElementScreenRect { selector: &'a str },
+    /// Install/read task-scoped `MutationObserver` revision and semantic DOM signature.
+    ReadDomMarker,
+    /// Wait until DOM mutation revision or semantic signature advances past baseline.
+    WaitForDomChange { since_rev: u64, since_sig: &'a str },
+    /// Wait until non-streaming network requests stay idle for `quiet_ms`.
+    WaitForNetworkIdle { quiet_ms: u64 },
 }
 
 /// Typed result returned by [`execute_pooled_target_command`].
@@ -1235,6 +1442,10 @@ pub enum PooledCommandOutput {
         page_state: Option<String>,
     },
     Rect(seadive_core::Rect),
+    DomMarker {
+        rev: u64,
+        sig: String,
+    },
 }
 
 async fn run_pooled_command(
@@ -1276,6 +1487,25 @@ async fn run_pooled_command(
                 .locate_element_screen_rect(selector, timeout, cancel)
                 .await?;
             Ok(PooledCommandOutput::Rect(rect))
+        }
+        PooledBrowserCommand::ReadDomMarker => {
+            let (rev, sig) = session.read_dom_change_marker(timeout, cancel).await?;
+            Ok(PooledCommandOutput::DomMarker { rev, sig })
+        }
+        PooledBrowserCommand::WaitForDomChange {
+            since_rev,
+            since_sig,
+        } => {
+            let (rev, sig) = session
+                .wait_for_dom_change(since_rev, since_sig, timeout, cancel)
+                .await?;
+            Ok(PooledCommandOutput::DomMarker { rev, sig })
+        }
+        PooledBrowserCommand::WaitForNetworkIdle { quiet_ms } => {
+            session
+                .wait_for_network_idle(Duration::from_millis(quiet_ms.max(1)), timeout, cancel)
+                .await?;
+            Ok(PooledCommandOutput::None)
         }
     }
 }

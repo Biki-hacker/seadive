@@ -18,9 +18,9 @@ use seadive_core::{
     ScreenPoint, TaskId, TaskState, VerificationSpec,
 };
 use seadive_intelligence::{
-    AnnotationStyle, CompactSomMark, FastPathIntent, IconDetectSession, IntelligenceError,
-    IntelligenceProvider, ObservationPlan, PreResolvedApp, PreResolvedBrowser, SteeringCommand,
-    UiSection, WindowControlKind, analyze_prompt, assign_unified_element_ids,
+    AnnotationStyle, CompactSomMark, ElementAnchorState, FastPathIntent, IconDetectSession,
+    IntelligenceError, IntelligenceProvider, ObservationPlan, PreResolvedApp, PreResolvedBrowser,
+    SteeringCommand, UiSection, WindowControlKind, analyze_prompt,
     build_compact_context_with_analysis, compute_icon_dhash, compute_ink_change_summary,
     downscale_frame_for_vlm, ground_prompt, paint_som_marks_scaled_in_place,
     paint_vision_telemetry_grid_scaled_in_place, parse_steering_command,
@@ -236,6 +236,10 @@ impl crate::orchestrator::Orchestrator {
         let mut summary = String::new();
         let mut icon_session: Option<IconDetectSession> = None;
         let mut next_turn_needs_vision = false;
+        let mut next_look_region: Option<Rect> = None;
+        let mut last_full_frame_sent = false;
+        let mut element_anchor = ElementAnchorState::new();
+        let mut prev_turn_succeeded = true;
         let mut prefer_dom_over_vision = false;
         let mut invalid_plan_retries = 0usize;
         let mut consecutive_failed_turns = 0usize;
@@ -306,6 +310,10 @@ impl crate::orchestrator::Orchestrator {
                 consecutive_vision_requests = 0;
                 suppress_next_vision = false;
                 next_turn_needs_vision = observer.vision_enabled();
+                next_look_region = None;
+                last_full_frame_sent = false;
+                element_anchor.reset();
+                prev_turn_succeeded = false;
                 launched_targets.clear();
                 last_navigated_url = None;
                 last_typed_text = None;
@@ -564,8 +572,10 @@ impl crate::orchestrator::Orchestrator {
             }
 
             emit(AgentEvent::Observing { turn });
-            let force_vision_this_turn = next_turn_needs_vision;
-            let prefer_full_monitor_this_turn = overlay_verification_pending
+            let active_look_region = next_look_region.take();
+            let force_vision_this_turn = next_turn_needs_vision || active_look_region.is_some();
+            let prefer_full_monitor_this_turn = active_look_region.is_some()
+                || overlay_verification_pending
                 || (turn == 1
                     && (analysis.observation_plan.need_full_monitor
                         || prompt_needs_desktop_capture(&active_instruction)));
@@ -1473,10 +1483,18 @@ impl crate::orchestrator::Orchestrator {
                 }
             }
 
-            let raw_snapshot_for_diff = snapshot
+            let mut raw_snapshot_for_diff = snapshot
                 .screenshot
                 .take()
                 .map(|f| (Arc::new(f), snapshot.frame_origin));
+            let mut is_zoomed_roi_frame = false;
+            if let Some(roi) = active_look_region
+                && let Some((ref raw_f, raw_orig)) = raw_snapshot_for_diff
+                && let Some((cropped, cropped_origin)) = crop_physical_roi(raw_f, raw_orig, roi)
+            {
+                raw_snapshot_for_diff = Some((Arc::new(cropped), cropped_origin));
+                is_zoomed_roi_frame = true;
+            }
             let uia_canvas_surface = detect_uia_canvas_surface(&snapshot.observation);
             let detected_canvas_roi = resolve_canvas_candidate_rect(
                 &snapshot.observation,
@@ -1568,9 +1586,14 @@ impl crate::orchestrator::Orchestrator {
                 .and_then(|w| w.process_name.clone());
 
             let mut reused_cached_som: Option<(Vec<CompactSomMark>, Vec<UiSection>)> = None;
-            let raw_diff_thumb = raw_snapshot_for_diff
-                .as_ref()
-                .map(|(raw_f, _)| downscale_frame_for_vlm(raw_f, 480));
+            let mut skip_unchanged_screenshot = false;
+            let raw_diff_thumb = if is_zoomed_roi_frame {
+                None
+            } else {
+                raw_snapshot_for_diff
+                    .as_ref()
+                    .map(|(raw_f, _)| downscale_frame_for_vlm(raw_f, 480))
+            };
             if let Some((_, raw_origin)) = &raw_snapshot_for_diff
                 && let Some((thumb, dsx, dsy)) = &raw_diff_thumb
             {
@@ -1580,7 +1603,20 @@ impl crate::orchestrator::Orchestrator {
                         && *raw_origin == prev.origin
                         && diff.change_ratio < 0.0005
                     {
-                        recent_window.push("screen_delta: unchanged_since_last_turn".to_string());
+                        let may_omit = last_full_frame_sent
+                            && !force_vision_this_turn
+                            && !visual_verification_required
+                            && !overlay_verification_pending;
+                        if may_omit {
+                            skip_unchanged_screenshot = true;
+                            recent_window.push(
+                                "screen_delta: unchanged_since_last_turn (screenshot omitted; prior frame still valid)"
+                                    .to_string(),
+                            );
+                        } else {
+                            recent_window
+                                .push("screen_delta: unchanged_since_last_turn".to_string());
+                        }
                         reused_cached_som = Some((prev.som_marks.clone(), prev.sections.clone()));
                     } else if let Some(bbox) = diff_bbox {
                         let abs_l = raw_origin
@@ -1635,6 +1671,12 @@ impl crate::orchestrator::Orchestrator {
                 _ => Vec::new(),
             };
             let mut vlm_scale = (1.0f64, 1.0f64);
+            let mut pending_scaled_frame: Option<(
+                seadive_core::CapturedFrame,
+                ScreenPoint,
+                f64,
+                f64,
+            )> = None;
             if let Some((raw_f, raw_orig)) = raw_snapshot_for_diff.as_ref() {
                 let mut pre_scaled: Option<(seadive_core::CapturedFrame, f64, f64)> = None;
                 if config.som_enabled {
@@ -1694,31 +1736,37 @@ impl crate::orchestrator::Orchestrator {
                         }
                     }
                 }
-                if let Some((thumb, _, _)) = raw_diff_thumb {
-                    prev_frame_cache = Some(PrevFrameCache {
-                        frame: thumb,
-                        origin: *raw_orig,
-                        som_marks: ctx.som_marks.clone(),
-                        sections: ctx.sections.clone(),
-                    });
+                if skip_unchanged_screenshot {
+                    // Unchanged full frame was already sent on a prior turn; keep SoM marks and
+                    // skip re-encoding/uploading duplicate PNG bytes.
+                    ctx.screenshot = None;
+                } else {
+                    if let Some((thumb, _, _)) = raw_diff_thumb {
+                        prev_frame_cache = Some(PrevFrameCache {
+                            frame: thumb,
+                            origin: *raw_orig,
+                            som_marks: ctx.som_marks.clone(),
+                            sections: ctx.sections.clone(),
+                        });
+                    }
+                    let (scaled, sx, sy) = match pre_scaled {
+                        Some(res) => res,
+                        None => downscale_frame_for_vlm(raw_f, 1568),
+                    };
+                    vlm_scale = (sx, sy);
+                    // Defer SoM badge painting until persistent element IDs are assigned below so
+                    // badge numbers on the image always match `som_marks[i].id`.
+                    pending_scaled_frame = Some((scaled, *raw_orig, sx, sy));
+                    if is_zoomed_roi_frame {
+                        last_full_frame_sent = false;
+                        ctx.recent_results.push(format!(
+                            "zoomed_roi: origin=({},{}) size={}x{} (1:1 physical virtual-screen pixels)",
+                            raw_orig.x, raw_orig.y, raw_f.width, raw_f.height
+                        ));
+                    } else {
+                        last_full_frame_sent = true;
+                    }
                 }
-                let (mut scaled, sx, sy) = match pre_scaled {
-                    Some(res) => res,
-                    None => downscale_frame_for_vlm(raw_f, 1568),
-                };
-                vlm_scale = (sx, sy);
-                if !ctx.som_marks.is_empty() {
-                    paint_som_marks_scaled_in_place(&mut scaled, *raw_orig, &ctx.som_marks, sx, sy);
-                }
-                paint_vision_telemetry_grid_scaled_in_place(
-                    &mut scaled,
-                    *raw_orig,
-                    live_cursor,
-                    detected_canvas_roi,
-                    sx,
-                    sy,
-                );
-                ctx.screenshot = Some(scaled);
             }
             if vlm_scale.0 > 1.001 || vlm_scale.1 > 1.001 {
                 ctx.recent_results.push(format!(
@@ -1745,7 +1793,24 @@ impl crate::orchestrator::Orchestrator {
                 suppress_next_vision = true;
             }
             ctx = ctx.with_preprocess(final_pre.clone());
-            assign_unified_element_ids(&mut ctx);
+            // Keep `ctx` holding ALL current elements + persistent IDs for `resolve_element_id_targets`;
+            // transmit `wire_ctx` (anchored diff or full snapshot) to the LLM.
+            let mut wire_ctx =
+                element_anchor.assign_ids_and_build_wire_context(&mut ctx, prev_turn_succeeded);
+            if let Some((mut scaled, raw_orig, sx, sy)) = pending_scaled_frame {
+                if !ctx.som_marks.is_empty() {
+                    paint_som_marks_scaled_in_place(&mut scaled, raw_orig, &ctx.som_marks, sx, sy);
+                }
+                paint_vision_telemetry_grid_scaled_in_place(
+                    &mut scaled,
+                    raw_orig,
+                    live_cursor,
+                    detected_canvas_roi,
+                    sx,
+                    sy,
+                );
+                wire_ctx.screenshot = Some(scaled);
+            }
 
             // Re-check pause/steering that arrived during observation/SoM before calling the LLM.
             match control.wait_if_paused_or_steered().await {
@@ -1815,7 +1880,7 @@ impl crate::orchestrator::Orchestrator {
             let plan_start = Instant::now();
             let plan_res = tokio::select! {
                 biased;
-                res = provider.plan_turn(&ctx, cancel) => Some(res),
+                res = provider.plan_turn(&wire_ctx, cancel) => Some(res),
                 () = async {
                     while !control.has_pending_steering() && !control.is_cancelled() {
                         control.wait_for_interrupt().await;
@@ -1883,6 +1948,7 @@ impl crate::orchestrator::Orchestrator {
                     if invalid_plan_retries < 2 && !cancel.is_cancelled() =>
                 {
                     invalid_plan_retries += 1;
+                    prev_turn_succeeded = false;
                     let reason = err.to_string();
                     tracing::warn!(%task_id, turn, retry = invalid_plan_retries, %reason, "retrying after invalid model response");
                     emit(AgentEvent::Retrying {
@@ -2475,6 +2541,7 @@ impl crate::orchestrator::Orchestrator {
                             s.action,
                             ActionKind::Wait { .. }
                                 | ActionKind::Observe { .. }
+                                | ActionKind::LookAtRegion { .. }
                                 | ActionKind::AnnotateScreen { .. }
                         )
                     })
@@ -2802,6 +2869,10 @@ impl crate::orchestrator::Orchestrator {
                 .steps
                 .iter()
                 .any(|s| matches!(s.action, ActionKind::Observe { capture: true, .. }));
+            let requested_look_region = turn_plan.steps.iter().rev().find_map(|s| match s.action {
+                ActionKind::LookAtRegion { rect } => Some(rect),
+                _ => None,
+            });
             if final_pre
                 .forbidden_tools
                 .iter()
@@ -2989,6 +3060,7 @@ impl crate::orchestrator::Orchestrator {
                 }
                 TaskState::Completed => {
                     consecutive_failed_turns = 0;
+                    prev_turn_succeeded = true;
                     if pending_pre_draw.is_some() {
                         pre_draw_frame = pending_pre_draw;
                     }
@@ -3073,6 +3145,10 @@ impl crate::orchestrator::Orchestrator {
                         prefer_dom_over_vision = true;
                     }
                     if had_explicit_capture {
+                        next_turn_needs_vision = true;
+                    }
+                    if let Some(roi) = requested_look_region {
+                        next_look_region = Some(roi);
                         next_turn_needs_vision = true;
                     }
                     let close_request = instruction_has_close_intent(&active_instruction);
@@ -3306,6 +3382,7 @@ impl crate::orchestrator::Orchestrator {
                         };
                     }
                     consecutive_failed_turns = consecutive_failed_turns.saturating_add(1);
+                    prev_turn_succeeded = false;
                     if consecutive_failed_turns >= STUCK_FAILURE_TURNS {
                         return AgentLoopReport {
                             task_id,
@@ -3691,6 +3768,53 @@ async fn wait_for_launched_app_window(
             _ = tokio::task::spawn_blocking(move || seadive_windows::wait_for_window_event(wait_for)) => {}
         }
     }
+}
+
+/// Crops `frame` (whose top-left sits at physical `origin`) to physical virtual-screen `roi`,
+/// returning the cropped frame and its updated physical top-left origin.
+fn crop_physical_roi(
+    frame: &seadive_core::CapturedFrame,
+    origin: ScreenPoint,
+    roi: Rect,
+) -> Option<(seadive_core::CapturedFrame, ScreenPoint)> {
+    if !roi.is_valid()
+        || frame.width == 0
+        || frame.height == 0
+        || frame.bgra_pixels.len()
+            != seadive_core::CapturedFrame::expected_len(frame.width, frame.height)
+    {
+        return None;
+    }
+    let fw = frame.width as i32;
+    let fh = frame.height as i32;
+    let x0 = roi.left.saturating_sub(origin.x).clamp(0, fw);
+    let y0 = roi.top.saturating_sub(origin.y).clamp(0, fh);
+    let x1 = roi.right.saturating_sub(origin.x).clamp(0, fw);
+    let y1 = roi.bottom.saturating_sub(origin.y).clamp(0, fh);
+    if x1 - x0 < 16 || y1 - y0 < 16 {
+        return None;
+    }
+    let cw = (x1 - x0) as u32;
+    let ch = (y1 - y0) as u32;
+    let stride = (frame.width as usize) * 4;
+    let row_bytes = (cw as usize) * 4;
+    let x_off = (x0 as usize) * 4;
+    let mut dst = Vec::with_capacity(seadive_core::CapturedFrame::expected_len(cw, ch));
+    for y in (y0 as usize)..(y1 as usize) {
+        let start = y * stride + x_off;
+        dst.extend_from_slice(&frame.bgra_pixels[start..start + row_bytes]);
+    }
+    Some((
+        seadive_core::CapturedFrame {
+            width: cw,
+            height: ch,
+            bgra_pixels: dst,
+        },
+        ScreenPoint {
+            x: origin.x.saturating_add(x0),
+            y: origin.y.saturating_add(y0),
+        },
+    ))
 }
 
 #[cfg(test)]

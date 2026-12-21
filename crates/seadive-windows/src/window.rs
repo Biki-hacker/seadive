@@ -20,11 +20,12 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    MSG, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_REMOVE, PeekMessageW, PostMessageW,
-    QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, WM_CLOSE, WS_EX_TRANSPARENT,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_NOREMOVE, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostThreadMessageW, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CLOSE, WM_QUIT,
+    WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
@@ -659,6 +660,172 @@ pub fn wait_for_window_event(timeout: std::time::Duration) -> bool {
     }
 }
 
+/// Top-level window event emitted by [`WinEventWatcher`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinEventKind {
+    Foreground,
+    Shown,
+    Destroyed,
+}
+
+type WinEventCallback = Box<dyn Fn(WinEventKind) + Send + 'static>;
+
+std::thread_local! {
+    static WATCHER_CB: std::cell::RefCell<Option<WinEventCallback>> = const { std::cell::RefCell::new(None) };
+}
+
+unsafe extern "system" fn watcher_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _event_time: u32,
+) {
+    // Only emit top-level window lifecycle transitions (OBJID_WINDOW == 0, CHILDID_SELF == 0).
+    if id_object != 0 || id_child != 0 {
+        return;
+    }
+    let kind = match event {
+        0x0003 => WinEventKind::Foreground,
+        0x8002 => WinEventKind::Shown,
+        0x8001 => WinEventKind::Destroyed,
+        _ => return,
+    };
+    WATCHER_CB.with(|slot| {
+        if let Ok(guard) = slot.try_borrow()
+            && let Some(cb) = guard.as_ref()
+        {
+            cb(kind);
+        }
+    });
+}
+
+/// Task-scoped out-of-context `SetWinEventHook` listener. Spawns zero threads when unused and
+/// unhooks/joins immediately on drop so idle CPU remains 0%.
+pub struct WinEventWatcher {
+    thread_id: u32,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WinEventWatcher {
+    /// Starts listening for top-level foreground, show, and destroy events until dropped.
+    pub fn start<F>(on_event: F) -> Result<Self, DesktopError>
+    where
+        F: Fn(WinEventKind) + Send + 'static,
+    {
+        const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+        const EVENT_OBJECT_DESTROY: u32 = 0x8001;
+        const EVENT_OBJECT_SHOW: u32 = 0x8002;
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+        let worker = std::thread::Builder::new()
+            .name("seadive-winevent".to_string())
+            .spawn(move || {
+                // SAFETY: Calling `GetCurrentThreadId` and initializing a message queue before signaling ready.
+                let tid = unsafe { GetCurrentThreadId() };
+                let mut init_msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut init_msg, None, 0, 0, PM_NOREMOVE);
+                }
+
+                WATCHER_CB.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(on_event));
+                });
+
+                let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                // SAFETY: Out-of-context hooks on this thread's message loop; `HookGuard` unhooks before callback drop.
+                let fg_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        None,
+                        Some(watcher_event_proc),
+                        0,
+                        0,
+                        flags,
+                    )
+                };
+                let obj_hook = unsafe {
+                    SetWinEventHook(
+                        EVENT_OBJECT_DESTROY,
+                        EVENT_OBJECT_SHOW,
+                        None,
+                        Some(watcher_event_proc),
+                        0,
+                        0,
+                        flags,
+                    )
+                };
+                let _fg_guard = HookGuard(fg_hook);
+                let _obj_guard = HookGuard(obj_hook);
+
+                if fg_hook.0.is_null() && obj_hook.0.is_null() {
+                    WATCHER_CB.with(|slot| {
+                        *slot.borrow_mut() = None;
+                    });
+                    let _ = ready_tx.send(Err("SetWinEventHook returned null".to_string()));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(tid));
+
+                let mut msg = MSG::default();
+                // SAFETY: Blocks cleanly until `WM_QUIT` arrives on drop (0% idle CPU).
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                drop(_obj_guard);
+                drop(_fg_guard);
+                WATCHER_CB.with(|slot| {
+                    *slot.borrow_mut() = None;
+                });
+            })
+            .map_err(|err| DesktopError::PlatformError {
+                operation: "WinEventWatcher::start",
+                detail: err.to_string(),
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(thread_id)) => Ok(Self {
+                thread_id,
+                worker: Some(worker),
+            }),
+            Ok(Err(detail)) => {
+                let _ = worker.join();
+                Err(DesktopError::PlatformError {
+                    operation: "WinEventWatcher::start",
+                    detail,
+                })
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(DesktopError::PlatformError {
+                    operation: "WinEventWatcher::start",
+                    detail: "winevent watcher exited before initialization".to_string(),
+                })
+            }
+        }
+    }
+}
+
+impl Drop for WinEventWatcher {
+    fn drop(&mut self) {
+        if self.thread_id != 0 {
+            // SAFETY: Posts `WM_QUIT` to the watcher thread's message loop so `GetMessageW` exits immediately.
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::enumerate_desktop_icons;
@@ -677,5 +844,18 @@ mod tests {
         let t0 = std::time::Instant::now();
         let _ = super::wait_for_window_event(std::time::Duration::from_millis(30));
         assert!(t0.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn win_event_watcher_starts_and_drops_immediately() {
+        let t0 = std::time::Instant::now();
+        let watcher = super::WinEventWatcher::start(|_| {});
+        assert!(
+            watcher.is_ok(),
+            "watcher failed to start: {:?}",
+            watcher.err()
+        );
+        drop(watcher);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(300));
     }
 }

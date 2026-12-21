@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use seadive_runtime::{
-    CancelToken, RuntimeError, RuntimeScheduler, TaskControl, run_cancellable_timeout,
+    CancelToken, EventBus, RuntimeError, RuntimeEvent, RuntimeScheduler, TaskControl,
+    WindowEventKind, run_cancellable_timeout,
 };
 
 #[tokio::test]
@@ -136,4 +137,36 @@ async fn task_control_notify_does_not_lose_wakeups_under_race() {
             .expect("interrupt wakeup must not be lost")
             .expect("join ok");
     }
+}
+
+#[tokio::test]
+async fn event_bus_broadcasts_events_and_advances_watch_revision() {
+    let bus = EventBus::new(4);
+    let mut rx = bus.subscribe();
+    let mut rev_rx = bus.watch_revision();
+    assert_eq!(bus.revision(), 0);
+
+    bus.publish(RuntimeEvent::WindowChanged {
+        reason: WindowEventKind::Foreground,
+    });
+    assert_eq!(bus.revision(), 1);
+    assert_eq!(
+        rx.recv().await.expect("broadcast received"),
+        RuntimeEvent::WindowChanged {
+            reason: WindowEventKind::Foreground
+        }
+    );
+    rev_rx.changed().await.expect("watch updated");
+    assert_eq!(*rev_rx.borrow(), 1);
+
+    // Flooding past broadcast capacity still advances the lossless watch counter.
+    for i in 1..=10u64 {
+        bus.publish(RuntimeEvent::BrowserDomChanged {
+            port: 9222,
+            target_id: "tab-1".to_string(),
+            revision: i,
+        });
+    }
+    assert_eq!(bus.revision(), 11);
+    assert_eq!(*rev_rx.borrow_and_update(), 11);
 }

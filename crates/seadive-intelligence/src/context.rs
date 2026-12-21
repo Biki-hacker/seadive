@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{Cursor, Write};
 
 use base64::Engine;
@@ -132,11 +133,14 @@ pub struct CompactSomMark {
 /// Task-specific, redacted context sent to [`crate::IntelligenceProvider`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CompactContext {
+    // Prefix-cache discipline: task-invariant fields sit first; volatile state sits last.
     pub instruction: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_window: Option<CompactWindow>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<CompactWindow>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_diff: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<CompactElement>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -147,6 +151,8 @@ pub struct CompactContext {
     pub browser: Option<CompactBrowserContext>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preprocess: Option<PromptPreprocessResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_element_ids: Vec<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent_results: Vec<String>,
     #[serde(skip_serializing)]
@@ -357,11 +363,13 @@ fn build_compact_context_with_targets(
         instruction: redacted_capped(instruction, MAX_INSTRUCTION_CHARS),
         active_window,
         windows,
+        is_diff: false,
         elements,
         som_marks: Vec::new(),
         sections: Vec::new(),
         browser: None,
         preprocess: None,
+        removed_element_ids: Vec::new(),
         recent_results: redacted_results,
         screenshot,
     }
@@ -386,6 +394,253 @@ pub fn assign_unified_element_ids(ctx: &mut CompactContext) {
             dom.id = Some(next_id);
             next_id = next_id.saturating_add(1);
         }
+    }
+}
+
+const FULL_SNAPSHOT_INTERVAL: usize = 4;
+const DIFF_CHANGE_RATIO_LIMIT: f64 = 0.30;
+
+/// Maintains persistent `element_id` mappings across turns and produces anchored hybrid diffs
+/// (full snapshot every 5th turn, on window/URL switch, on failure, or when >= 30% changed).
+#[derive(Debug, Default)]
+pub struct ElementAnchorState {
+    anchor_window_id: Option<WindowId>,
+    anchor_browser_key: Option<(String, String)>,
+    has_anchor: bool,
+    turns_since_full: usize,
+    next_id: usize,
+    som_ids: HashMap<String, usize>,
+    uia_ids: HashMap<String, usize>,
+    dom_ids: HashMap<String, usize>,
+    prev_som: HashMap<usize, CompactSomMark>,
+    prev_uia: HashMap<usize, CompactElement>,
+    prev_dom: HashMap<usize, CompactBrowserElement>,
+}
+
+impl ElementAnchorState {
+    /// Creates an empty anchor state starting IDs at `1`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            ..Self::default()
+        }
+    }
+
+    /// Clears all anchored snapshots and ID maps (e.g. after steering to a new goal).
+    pub fn reset(&mut self) {
+        self.anchor_window_id = None;
+        self.anchor_browser_key = None;
+        self.has_anchor = false;
+        self.turns_since_full = 0;
+        self.next_id = 1;
+        self.som_ids.clear();
+        self.uia_ids.clear();
+        self.dom_ids.clear();
+        self.prev_som.clear();
+        self.prev_uia.clear();
+        self.prev_dom.clear();
+    }
+
+    fn alloc_id(map: &mut HashMap<String, usize>, next_id: &mut usize, key: String) -> usize {
+        if let Some(&existing) = map.get(&key) {
+            return existing;
+        }
+        let id = (*next_id).max(1);
+        *next_id = id.saturating_add(1);
+        map.insert(key, id);
+        id
+    }
+
+    fn rect_shifted(a: Rect, b: Rect) -> bool {
+        (a.left - b.left).abs() > 16
+            || (a.top - b.top).abs() > 16
+            || (a.right - b.right).abs() > 16
+            || (a.bottom - b.bottom).abs() > 16
+    }
+
+    fn uia_changed(prev: &CompactElement, cur: &CompactElement) -> bool {
+        prev.name != cur.name
+            || prev.automation_id != cur.automation_id
+            || prev.is_enabled != cur.is_enabled
+            || prev.has_focus != cur.has_focus
+            || Self::rect_shifted(prev.rect, cur.rect)
+    }
+
+    fn dom_changed(prev: &CompactBrowserElement, cur: &CompactBrowserElement) -> bool {
+        prev.label != cur.label
+            || prev.text != cur.text
+            || prev.role != cur.role
+            || prev.tag != cur.tag
+            || prev.input_type != cur.input_type
+    }
+
+    fn som_changed(prev: &CompactSomMark, cur: &CompactSomMark) -> bool {
+        prev.source != cur.source
+            || prev.label != cur.label
+            || (prev.center.x - cur.center.x).abs() > 16
+            || (prev.center.y - cur.center.y).abs() > 16
+    }
+
+    /// Assigns stable persistent IDs in-place onto `full_ctx` (retaining ALL current elements
+    /// in `full_ctx` for target resolution) and returns the wire payload to send to the LLM
+    /// (compact diff when eligible, full anchor snapshot otherwise). Moves `screenshot` into
+    /// the returned wire context without cloning frame pixels.
+    pub fn assign_ids_and_build_wire_context(
+        &mut self,
+        full_ctx: &mut CompactContext,
+        prev_turn_ok: bool,
+    ) -> CompactContext {
+        let win_id = full_ctx.active_window.as_ref().map(|w| w.id);
+        let browser_key = full_ctx
+            .browser
+            .as_ref()
+            .map(|b| (b.target_id.clone(), b.url.clone()));
+        let scope_same = self.anchor_window_id == win_id && self.anchor_browser_key == browser_key;
+        if !scope_same {
+            self.reset();
+            self.anchor_window_id = win_id;
+            self.anchor_browser_key = browser_key;
+        }
+
+        let mut som_counts: HashMap<String, usize> = HashMap::new();
+        for mark in &mut full_ctx.som_marks {
+            let base = format!(
+                "{}|{}|{},{}",
+                mark.source,
+                mark.label,
+                mark.rect.left / 24,
+                mark.rect.top / 24
+            );
+            let occ = som_counts.entry(base.clone()).or_insert(0);
+            let key = format!("{base}#{occ}");
+            *occ += 1;
+            mark.id = Self::alloc_id(&mut self.som_ids, &mut self.next_id, key);
+        }
+
+        let mut uia_counts: HashMap<String, usize> = HashMap::new();
+        for el in &mut full_ctx.elements {
+            let base = format!("{}|{}|{}", el.control_type, el.automation_id, el.name);
+            let occ = uia_counts.entry(base.clone()).or_insert(0);
+            let key = format!("{base}#{occ}");
+            *occ += 1;
+            el.id = Some(Self::alloc_id(&mut self.uia_ids, &mut self.next_id, key));
+        }
+
+        if let Some(br) = full_ctx.browser.as_mut() {
+            let mut dom_counts: HashMap<String, usize> = HashMap::new();
+            for dom in &mut br.elements {
+                let occ = dom_counts.entry(dom.selector.clone()).or_insert(0);
+                let key = if *occ == 0 {
+                    dom.selector.clone()
+                } else {
+                    format!("{}#{occ}", dom.selector)
+                };
+                *occ += 1;
+                dom.id = Some(Self::alloc_id(&mut self.dom_ids, &mut self.next_id, key));
+            }
+        }
+
+        let mut cur_som = HashMap::with_capacity(full_ctx.som_marks.len());
+        let mut changed_som = Vec::new();
+        for mark in &full_ctx.som_marks {
+            if self
+                .prev_som
+                .get(&mark.id)
+                .is_none_or(|prev| Self::som_changed(prev, mark))
+            {
+                changed_som.push(mark.clone());
+            }
+            cur_som.insert(mark.id, mark.clone());
+        }
+
+        let mut cur_uia = HashMap::with_capacity(full_ctx.elements.len());
+        let mut changed_uia = Vec::new();
+        for el in &full_ctx.elements {
+            let Some(id) = el.id else { continue };
+            if self
+                .prev_uia
+                .get(&id)
+                .is_none_or(|prev| Self::uia_changed(prev, el))
+            {
+                changed_uia.push(el.clone());
+            }
+            cur_uia.insert(id, el.clone());
+        }
+
+        let mut cur_dom = HashMap::new();
+        let mut changed_dom = Vec::new();
+        if let Some(br) = &full_ctx.browser {
+            cur_dom.reserve(br.elements.len());
+            for dom in &br.elements {
+                let Some(id) = dom.id else { continue };
+                if self
+                    .prev_dom
+                    .get(&id)
+                    .is_none_or(|prev| Self::dom_changed(prev, dom))
+                {
+                    changed_dom.push(dom.clone());
+                }
+                cur_dom.insert(id, dom.clone());
+            }
+        }
+
+        let mut removed_ids = Vec::new();
+        for &id in self.prev_som.keys() {
+            if !cur_som.contains_key(&id) {
+                removed_ids.push(id);
+            }
+        }
+        for &id in self.prev_uia.keys() {
+            if !cur_uia.contains_key(&id) {
+                removed_ids.push(id);
+            }
+        }
+        for &id in self.prev_dom.keys() {
+            if !cur_dom.contains_key(&id) {
+                removed_ids.push(id);
+            }
+        }
+        removed_ids.sort_unstable();
+
+        let prev_total = self.prev_som.len() + self.prev_uia.len() + self.prev_dom.len();
+        let cur_total = cur_som.len() + cur_uia.len() + cur_dom.len();
+        let denom = prev_total.max(cur_total).max(1);
+        let delta_count =
+            changed_som.len() + changed_uia.len() + changed_dom.len() + removed_ids.len();
+        let change_ratio = delta_count as f64 / denom as f64;
+
+        let can_diff = self.has_anchor
+            && scope_same
+            && prev_turn_ok
+            && self.turns_since_full < FULL_SNAPSHOT_INTERVAL
+            && change_ratio < DIFF_CHANGE_RATIO_LIMIT;
+
+        self.prev_som = cur_som;
+        self.prev_uia = cur_uia;
+        self.prev_dom = cur_dom;
+        self.has_anchor = true;
+
+        // Move screenshot pixels out before cloning metadata so no image buffer is duplicated.
+        let screenshot = full_ctx.screenshot.take();
+        let mut wire = full_ctx.clone();
+        wire.screenshot = screenshot;
+
+        if can_diff {
+            self.turns_since_full += 1;
+            wire.is_diff = true;
+            wire.som_marks = changed_som;
+            wire.elements = changed_uia;
+            if let Some(br) = wire.browser.as_mut() {
+                br.elements = changed_dom;
+            }
+            wire.removed_element_ids = removed_ids;
+        } else {
+            self.turns_since_full = 0;
+            wire.is_diff = false;
+            wire.removed_element_ids.clear();
+        }
+        wire
     }
 }
 

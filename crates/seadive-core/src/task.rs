@@ -682,6 +682,10 @@ pub enum ActionKind {
         #[serde(default)]
         capture: bool,
     },
+    /// Requests a high-resolution cropped vision frame for `rect` on the next planning turn.
+    LookAtRegion {
+        rect: Rect,
+    },
     Wait {
         duration_ms: u64,
     },
@@ -751,6 +755,7 @@ impl ActionKind {
     pub fn permission_class(&self) -> PermissionClass {
         match self {
             Self::Observe { .. }
+            | Self::LookAtRegion { .. }
             | Self::Wait { .. }
             | Self::FsList { .. }
             | Self::FsRead { .. }
@@ -787,6 +792,7 @@ impl ActionKind {
         matches!(
             self,
             Self::Observe { .. }
+                | Self::LookAtRegion { .. }
                 | Self::Wait { .. }
                 | Self::FocusWindow { .. }
                 | Self::MoveMouse { .. }
@@ -911,6 +917,16 @@ impl ActionKind {
                 Ok(())
             }
             Self::Observe { .. } => Ok(()),
+            Self::LookAtRegion { rect } => {
+                if !rect.is_valid() || rect.width() < 16 || rect.height() < 16 {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.rect",
+                        reason: "look_at_region rect must be valid and at least 16x16 pixels"
+                            .to_string(),
+                    });
+                }
+                Ok(())
+            }
             Self::Wait { duration_ms } => {
                 if *duration_ms == 0 || *duration_ms > MAX_WAIT_MS {
                     return Err(CoreError::InvalidArgument {
@@ -1132,6 +1148,10 @@ impl ActionKind {
                 "observe(window={}, capture={capture})",
                 window.map_or_else(|| "active".to_string(), |w| w.to_string())
             ),
+            Self::LookAtRegion { rect } => format!(
+                "look_at_region([{},{}..{},{}])",
+                rect.left, rect.top, rect.right, rect.bottom
+            ),
             Self::Wait { duration_ms } => format!("wait({duration_ms}ms)"),
             Self::LaunchApp { executable, .. } => format!("launch({executable})"),
             Self::FsList { path } => format!("fs_list({})", path.display()),
@@ -1184,6 +1204,11 @@ impl ActionKind {
     pub fn friendly_description(&self) -> String {
         match self {
             Self::Observe { .. } => "Inspect active window & controls".to_string(),
+            Self::LookAtRegion { rect } => format!(
+                "Zoom in on screen region ({}x{})",
+                rect.width(),
+                rect.height()
+            ),
             Self::Wait { duration_ms } => format!("Wait {duration_ms} ms"),
             Self::FocusWindow { window } => format!("Bring window {window} to front"),
             Self::MoveMouse { target } => format!("Move cursor to {}", target.summary()),
@@ -1314,6 +1339,69 @@ pub enum VerificationSpec {
     FileExists {
         path: PathBuf,
     },
+    /// Passes once the active page DOM changes (via `MutationObserver` or semantic signature).
+    AssertDomChange {
+        endpoint_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+    },
+    /// Passes once pixels change in `rect` (or primary monitor) by at least `min_change_ratio_bps` (1/100%).
+    AssertScreenChange {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<Rect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_change_ratio_bps: Option<u16>,
+    },
+    /// Passes once either the active window or focused UIA element changes.
+    AssertFocusChanged,
+}
+
+impl VerificationSpec {
+    /// Returns `true` when verifying this assertion requires capturing pre-action state.
+    #[must_use]
+    pub const fn needs_baseline(&self) -> bool {
+        matches!(
+            self,
+            Self::AssertDomChange { .. }
+                | Self::AssertScreenChange { .. }
+                | Self::AssertFocusChanged
+        )
+    }
+
+    /// Validates assertion arguments before orchestration.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        match self {
+            Self::AssertDomChange { endpoint_port, .. } if *endpoint_port == 0 => {
+                Err(CoreError::InvalidArgument {
+                    field: "verification.endpoint_port",
+                    reason: "CDP port must be non-zero".to_string(),
+                })
+            }
+            Self::AssertScreenChange {
+                rect,
+                min_change_ratio_bps,
+            } => {
+                if let Some(r) = rect
+                    && !r.is_valid()
+                {
+                    return Err(CoreError::InvalidArgument {
+                        field: "verification.rect",
+                        reason: "rect must satisfy left < right and top < bottom".to_string(),
+                    });
+                }
+                if let Some(bps) = min_change_ratio_bps
+                    && !(1..=10_000).contains(bps)
+                {
+                    return Err(CoreError::InvalidArgument {
+                        field: "verification.min_change_ratio_bps",
+                        reason: "min_change_ratio_bps must be within 1..=10000".to_string(),
+                    });
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Single executable step in a task plan.

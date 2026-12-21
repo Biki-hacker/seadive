@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use seadive_core::FailureClass;
 use thiserror::Error;
-use tokio::sync::{Notify, Semaphore, SemaphorePermit, TryAcquireError, watch};
+use tokio::sync::{Notify, Semaphore, SemaphorePermit, TryAcquireError, broadcast, watch};
 
 /// Errors produced by runtime scheduling, timeouts, and cancellation.
 #[derive(Debug, Error)]
@@ -344,5 +344,77 @@ where
                 timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             }),
         }
+    }
+}
+
+/// Top-level native window transition kind emitted by task-scoped watchers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowEventKind {
+    Foreground,
+    Shown,
+    Destroyed,
+}
+
+/// Lightweight in-process event published while a task executes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeEvent {
+    WindowChanged {
+        reason: WindowEventKind,
+    },
+    BrowserDomChanged {
+        port: u16,
+        target_id: String,
+        revision: u64,
+    },
+    BrowserNetworkIdle {
+        port: u16,
+        target_id: String,
+    },
+}
+
+/// In-process task-scoped event bus pairing `broadcast` fan-out with a lossless `watch` revision.
+#[derive(Debug, Clone)]
+pub struct EventBus {
+    tx: broadcast::Sender<RuntimeEvent>,
+    rev_tx: watch::Sender<u64>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl EventBus {
+    /// Creates an in-process bus holding up to `capacity` recent broadcast events.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _rx) = broadcast::channel(capacity.max(1));
+        let (rev_tx, _rev_rx) = watch::channel(0u64);
+        Self { tx, rev_tx }
+    }
+
+    /// Publishes `event` to active subscribers and monotonically advances the watch revision.
+    pub fn publish(&self, event: RuntimeEvent) {
+        self.rev_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+        let _ = self.tx.send(event);
+    }
+
+    /// Subscribes to the broadcast stream of recent events.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
+        self.tx.subscribe()
+    }
+
+    /// Subscribes to the lossless monotonic revision counter.
+    #[must_use]
+    pub fn watch_revision(&self) -> watch::Receiver<u64> {
+        self.rev_tx.subscribe()
+    }
+
+    /// Returns the latest published revision counter.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        *self.rev_tx.borrow()
     }
 }

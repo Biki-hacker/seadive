@@ -18,14 +18,17 @@ use seadive_browser::{
     BrowserError, PooledBrowserCommand, PooledCommandOutput, discover_targets,
     execute_pooled_target_command,
 };
+use seadive_capture::capture_primary_monitor_shared;
 use seadive_core::{
-    ActionKind, ActionTarget, CoreError, DesktopError, FailureClass, MouseButtonKind, ScreenPoint,
-    UiElementInfo, VerificationSpec,
+    ActionKind, ActionTarget, CapturedFrame, CoreError, DesktopError, FailureClass,
+    MouseButtonKind, Rect, ScreenPoint, UiElementInfo, VerificationSpec, WindowId,
 };
-use seadive_intelligence::{compile_canvas_strokes_to_screen, describe_compiled_strokes};
-use seadive_perception::{DesktopObservation, observe_desktop};
+use seadive_intelligence::{
+    compile_canvas_strokes_to_screen, describe_compiled_strokes, downscale_frame_for_vlm,
+};
+use seadive_perception::{DesktopObservation, compute_frame_diff, observe_desktop};
 use seadive_runtime::{CancelToken, RuntimeError};
-use seadive_windows::{UiaClient, focus_window};
+use seadive_windows::{UiaClient, WinEventWatcher, active_window_id, focus_window};
 
 /// Output produced by executing an [`ActionKind`].
 #[derive(Debug, Clone)]
@@ -37,6 +40,15 @@ pub enum ActionOutput {
     Entries(Vec<FsEntry>),
     Process(ProcessResult),
     Launched(LaunchedApp),
+}
+
+/// Pre-action state snapshot captured for diff-based local assertions.
+#[derive(Debug, Clone, Default)]
+pub struct AssertionBaseline {
+    pub focused_window: Option<WindowId>,
+    pub focused_runtime_id: Vec<i32>,
+    pub dom_marker: Option<(u16, Option<String>, u64, String)>,
+    pub frame: Option<CapturedFrame>,
 }
 
 /// Execution and verification boundary implemented by local Windows or test runners.
@@ -54,6 +66,25 @@ pub trait ActionExecutor: Send + Sync {
         spec: &'a VerificationSpec,
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>>;
+
+    /// Captures minimal pre-action baseline state for assertions needing a before/after delta.
+    fn capture_baseline<'a>(
+        &'a self,
+        _spec: &'a VerificationSpec,
+        _cancel: &'a CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<AssertionBaseline, AgentError>> + Send + 'a>> {
+        Box::pin(async { Ok(AssertionBaseline::default()) })
+    }
+
+    /// Verifies `spec` using an optional pre-action `baseline` captured before execution.
+    fn verify_with_baseline<'a>(
+        &'a self,
+        spec: &'a VerificationSpec,
+        _baseline: &'a AssertionBaseline,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        self.verify(spec, timeout)
+    }
 }
 
 /// Live Windows executor bridging [`seadive_windows`], [`seadive_perception`], [`seadive_actuation`],
@@ -186,6 +217,241 @@ impl ActionExecutor for DesktopExecutor {
             })?
         })
     }
+
+    fn capture_baseline<'a>(
+        &'a self,
+        spec: &'a VerificationSpec,
+        cancel: &'a CancelToken,
+    ) -> Pin<Box<dyn Future<Output = Result<AssertionBaseline, AgentError>> + Send + 'a>> {
+        let uia = self.uia.clone();
+        let spec_owned = spec.clone();
+        let cancel_owned = cancel.clone();
+        Box::pin(async move {
+            match spec_owned {
+                VerificationSpec::AssertDomChange {
+                    endpoint_port,
+                    target_id,
+                } => {
+                    let (_, output) = execute_pooled_target_command(
+                        endpoint_port,
+                        target_id.as_deref(),
+                        PooledBrowserCommand::ReadDomMarker,
+                        Duration::from_millis(800),
+                        &cancel_owned,
+                    )
+                    .await?;
+                    let PooledCommandOutput::DomMarker { rev, sig } = output else {
+                        return Ok(AssertionBaseline::default());
+                    };
+                    Ok(AssertionBaseline {
+                        dom_marker: Some((endpoint_port, target_id, rev, sig)),
+                        ..AssertionBaseline::default()
+                    })
+                }
+                VerificationSpec::AssertScreenChange { rect, .. } => {
+                    let frame = tokio::task::spawn_blocking(move || {
+                        capture_assertion_frame(rect, Duration::from_secs(2))
+                    })
+                    .await
+                    .map_err(|e| AgentError::Failure {
+                        class: FailureClass::Fatal,
+                        detail: format!("screen baseline task panicked: {e}"),
+                    })?;
+                    Ok(AssertionBaseline {
+                        frame,
+                        ..AssertionBaseline::default()
+                    })
+                }
+                VerificationSpec::AssertFocusChanged => {
+                    let (focused_window, focused_runtime_id) =
+                        tokio::task::spawn_blocking(move || {
+                            let win = active_window_id();
+                            let rt = uia
+                                .focused_element()
+                                .ok()
+                                .map(|el| el.runtime_id)
+                                .unwrap_or_default();
+                            (win, rt)
+                        })
+                        .await
+                        .map_err(|e| AgentError::Failure {
+                            class: FailureClass::Fatal,
+                            detail: format!("focus baseline task panicked: {e}"),
+                        })?;
+                    Ok(AssertionBaseline {
+                        focused_window,
+                        focused_runtime_id,
+                        ..AssertionBaseline::default()
+                    })
+                }
+                _ => Ok(AssertionBaseline::default()),
+            }
+        })
+    }
+
+    fn verify_with_baseline<'a>(
+        &'a self,
+        spec: &'a VerificationSpec,
+        baseline: &'a AssertionBaseline,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+        let uia = self.uia.clone();
+        let spec_owned = spec.clone();
+        let baseline_owned = baseline.clone();
+        Box::pin(async move {
+            match &spec_owned {
+                VerificationSpec::AssertDomChange {
+                    endpoint_port,
+                    target_id,
+                } => {
+                    let Some((_, _, since_rev, ref since_sig)) = baseline_owned.dom_marker else {
+                        return Err(AgentError::Failure {
+                            class: FailureClass::ValidationFailed,
+                            detail: "assert_dom_change missing pre-action DOM baseline".to_string(),
+                        });
+                    };
+                    let cancel = CancelToken::new();
+                    execute_pooled_target_command(
+                        *endpoint_port,
+                        target_id.as_deref(),
+                        PooledBrowserCommand::WaitForDomChange {
+                            since_rev,
+                            since_sig,
+                        },
+                        timeout,
+                        &cancel,
+                    )
+                    .await?;
+                    Ok(())
+                }
+                VerificationSpec::AssertScreenChange {
+                    rect,
+                    min_change_ratio_bps,
+                } => {
+                    let Some(prev) = baseline_owned.frame else {
+                        return Err(AgentError::Failure {
+                            class: FailureClass::ValidationFailed,
+                            detail: "assert_screen_change missing pre-action screen baseline"
+                                .to_string(),
+                        });
+                    };
+                    let rect_copy = *rect;
+                    let min_ratio = f64::from(min_change_ratio_bps.unwrap_or(5)) / 10_000.0;
+                    tokio::task::spawn_blocking(move || {
+                        let deadline = std::time::Instant::now() + timeout;
+                        loop {
+                            if let Some(next) =
+                                capture_assertion_frame(rect_copy, Duration::from_millis(500))
+                            {
+                                let diff = compute_frame_diff(&prev, &next);
+                                if diff.dimension_changed || diff.change_ratio >= min_ratio {
+                                    return Ok(());
+                                }
+                            }
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                return Err(AgentError::Failure {
+                                    class: FailureClass::Timeout,
+                                    detail: format!(
+                                        "screen did not change within {} ms",
+                                        timeout.as_millis()
+                                    ),
+                                });
+                            }
+                            std::thread::sleep(rem.min(Duration::from_millis(35)));
+                        }
+                    })
+                    .await
+                    .map_err(|e| AgentError::Failure {
+                        class: FailureClass::Fatal,
+                        detail: format!("screen assertion task panicked: {e}"),
+                    })?
+                }
+                VerificationSpec::AssertFocusChanged => {
+                    let base_win = baseline_owned.focused_window;
+                    let base_rt = baseline_owned.focused_runtime_id;
+                    tokio::task::spawn_blocking(move || {
+                        // Task-scoped WinEvent hook wakes promptly on OS foreground transitions.
+                        let notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let flag = Arc::clone(&notified);
+                        let _watcher = WinEventWatcher::start(move |_| {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        })
+                        .ok();
+                        let deadline = std::time::Instant::now() + timeout;
+                        loop {
+                            let cur_win = active_window_id();
+                            if cur_win != base_win {
+                                return Ok(());
+                            }
+                            let cur_rt = uia
+                                .focused_element()
+                                .ok()
+                                .map(|el| el.runtime_id)
+                                .unwrap_or_default();
+                            if cur_rt != base_rt {
+                                return Ok(());
+                            }
+                            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                            if rem.is_zero() {
+                                return Err(AgentError::Failure {
+                                    class: FailureClass::Timeout,
+                                    detail: format!(
+                                        "focus did not change within {} ms",
+                                        timeout.as_millis()
+                                    ),
+                                });
+                            }
+                            if notified.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                                continue;
+                            }
+                            std::thread::sleep(rem.min(Duration::from_millis(20)));
+                        }
+                    })
+                    .await
+                    .map_err(|e| AgentError::Failure {
+                        class: FailureClass::Fatal,
+                        detail: format!("focus assertion task panicked: {e}"),
+                    })?
+                }
+                _ => self.verify(&spec_owned, timeout).await,
+            }
+        })
+    }
+}
+
+fn capture_assertion_frame(rect: Option<Rect>, timeout: Duration) -> Option<CapturedFrame> {
+    let primary = capture_primary_monitor_shared(timeout).ok()?;
+    let Some(r) = rect.filter(|r| r.is_valid()) else {
+        let (thumb, _, _) = downscale_frame_for_vlm(&primary, 480);
+        return Some(thumb);
+    };
+    let fw = primary.width as i32;
+    let fh = primary.height as i32;
+    let x0 = r.left.clamp(0, fw);
+    let y0 = r.top.clamp(0, fh);
+    let x1 = r.right.clamp(0, fw);
+    let y1 = r.bottom.clamp(0, fh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let cw = (x1 - x0) as u32;
+    let ch = (y1 - y0) as u32;
+    let stride = primary.width as usize * 4;
+    let row_bytes = cw as usize * 4;
+    let x_off = x0 as usize * 4;
+    let mut dst = Vec::with_capacity(CapturedFrame::expected_len(cw, ch));
+    for y in (y0 as usize)..(y1 as usize) {
+        let start = y * stride + x_off;
+        dst.extend_from_slice(&primary.bgra_pixels[start..start + row_bytes]);
+    }
+    let crop = CapturedFrame {
+        width: cw,
+        height: ch,
+        bgra_pixels: dst,
+    };
+    let (thumb, _, _) = downscale_frame_for_vlm(&crop, 480);
+    Some(thumb)
 }
 
 async fn verify_browser_tab_closed(
@@ -464,6 +730,7 @@ fn execute_blocking(
             Ok(ActionOutput::None)
         }
         ActionKind::Wait { .. }
+        | ActionKind::LookAtRegion { .. }
         | ActionKind::RunProcess { .. }
         | ActionKind::BrowserNavigate { .. }
         | ActionKind::BrowserExtract { .. }
@@ -621,10 +888,13 @@ fn verify_blocking(
 
     let cond = match spec {
         VerificationSpec::None | VerificationSpec::FileExists { .. } => return Ok(()),
-        VerificationSpec::BrowserTabClosed { .. } => {
+        VerificationSpec::BrowserTabClosed { .. }
+        | VerificationSpec::AssertDomChange { .. }
+        | VerificationSpec::AssertScreenChange { .. }
+        | VerificationSpec::AssertFocusChanged => {
             return Err(AgentError::Failure {
                 class: FailureClass::Fatal,
-                detail: "browser tab verification must run asynchronously".to_string(),
+                detail: "async/baseline verification must run via verify_with_baseline".to_string(),
             });
         }
         VerificationSpec::WindowActive { window } => VerificationCondition::WindowActive(*window),

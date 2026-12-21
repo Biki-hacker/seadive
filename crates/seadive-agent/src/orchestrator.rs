@@ -175,6 +175,22 @@ impl Orchestrator {
                 }
 
                 step_state!(TaskState::Execution);
+                let mut baselines = Vec::with_capacity(approved_steps.len());
+                for step in &approved_steps {
+                    let b = if step.verification.needs_baseline() {
+                        let b_timeout = Duration::from_millis(step.timeout_ms.max(50));
+                        run_with_cancel_deadline(
+                            cancel,
+                            b_timeout,
+                            executor.capture_baseline(&step.verification, cancel),
+                        )
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        crate::executor::AssertionBaseline::default()
+                    };
+                    baselines.push(b);
+                }
                 let exec_futs = approved_steps.iter().map(|step| {
                     let timeout = Duration::from_millis(step.timeout_ms.max(50));
                     run_with_cancel_deadline(
@@ -188,25 +204,29 @@ impl Orchestrator {
                 step_state!(TaskState::Observation);
                 step_state!(TaskState::Verification);
 
-                let verify_futs =
-                    approved_steps
-                        .iter()
-                        .zip(exec_results.iter())
-                        .map(|(step, res)| {
-                            let timeout = Duration::from_millis(step.timeout_ms.max(50));
-                            async move {
-                                if res.is_ok() {
-                                    run_with_cancel_deadline(
-                                        cancel,
+                let verify_futs = approved_steps
+                    .iter()
+                    .zip(exec_results.iter())
+                    .zip(baselines.iter())
+                    .map(|((step, res), baseline)| {
+                        let timeout = Duration::from_millis(step.timeout_ms.max(50));
+                        async move {
+                            if res.is_ok() {
+                                run_with_cancel_deadline(
+                                    cancel,
+                                    timeout,
+                                    executor.verify_with_baseline(
+                                        &step.verification,
+                                        baseline,
                                         timeout,
-                                        executor.verify(&step.verification, timeout),
-                                    )
-                                    .await
-                                } else {
-                                    Ok(())
-                                }
+                                    ),
+                                )
+                                .await
+                            } else {
+                                Ok(())
                             }
-                        });
+                        }
+                    });
                 let verify_results = join_all(verify_futs).await;
 
                 let mut first_err: Option<(TaskState, String)> = None;
@@ -297,6 +317,23 @@ impl Orchestrator {
 
                 step_state!(TaskState::Execution);
                 let timeout = Duration::from_millis(step.timeout_ms.max(50));
+                let baseline = if step.verification.needs_baseline() {
+                    match run_with_cancel_deadline(
+                        cancel,
+                        timeout,
+                        executor.capture_baseline(&step.verification, cancel),
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(err) if err.failure_class() == FailureClass::Cancelled => {
+                            finish_err!(TaskState::Cancelled, err.to_string());
+                        }
+                        Err(_) => crate::executor::AssertionBaseline::default(),
+                    }
+                } else {
+                    crate::executor::AssertionBaseline::default()
+                };
 
                 let timed_exec = if let ActionKind::Wait { duration_ms } = step.action {
                     let mut remaining = Duration::from_millis(duration_ms);
@@ -356,7 +393,7 @@ impl Orchestrator {
                         let verify_res = run_with_cancel_deadline(
                             cancel,
                             timeout,
-                            executor.verify(&step.verification, timeout),
+                            executor.verify_with_baseline(&step.verification, &baseline, timeout),
                         )
                         .await;
 
@@ -430,6 +467,7 @@ impl Orchestrator {
 
                         // SPEC.md §10.4 step 3: check whether goal already achieved before retrying.
                         if !matches!(step.verification, VerificationSpec::None)
+                            && !step.verification.needs_baseline()
                             && !cancel.is_cancelled()
                             && run_with_cancel_deadline(
                                 cancel,
@@ -574,6 +612,7 @@ fn classify_lane(action: &ActionKind) -> StepLane<'_> {
     match action {
         ActionKind::Wait { .. }
         | ActionKind::Observe { .. }
+        | ActionKind::LookAtRegion { .. }
         | ActionKind::FocusWindow { .. }
         | ActionKind::AnnotateScreen { .. } => StepLane::Barrier,
         ActionKind::LaunchApp { .. } => StepLane::Launch,

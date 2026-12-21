@@ -59,8 +59,8 @@ pub use overlay::{
 };
 pub use uia::UiaClient;
 pub use window::{
-    DesktopIconInfo, active_window, active_window_id, close_window, cursor_position,
-    enumerate_desktop_icons, enumerate_windows, find_taskbar_window, focus_window, inspect_window,
-    primary_monitor_rect, validate_window, wait_for_window_event, window_bounds_state,
-    window_capture_origin,
+    DesktopIconInfo, WinEventKind, WinEventWatcher, active_window, active_window_id, close_window,
+    cursor_position, enumerate_desktop_icons, enumerate_windows, find_taskbar_window, focus_window,
+    inspect_window, primary_monitor_rect, validate_window, wait_for_window_event,
+    window_bounds_state, window_capture_origin,
 };

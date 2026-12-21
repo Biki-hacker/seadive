@@ -546,3 +546,90 @@ async fn navigate_with_loader_id_completes_on_page_load_event_without_eval_polli
     );
     session.close().await;
 }
+
+#[tokio::test]
+async fn dom_observer_detects_revision_change_and_network_idle_waits_for_inflight_requests() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let rev_counter = Arc::new(AtomicUsize::new(1));
+    let rev_srv = Arc::clone(&rev_counter);
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                match method {
+                    "Runtime.evaluate" => {
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        assert!(
+                            expr.contains("MutationObserver"),
+                            "expected MutationObserver hook install in expr: {expr}"
+                        );
+                        let rev = rev_srv.fetch_add(1, Ordering::SeqCst);
+                        let reply = serde_json::json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "value": { "rev": rev, "sig": if rev >= 2 { "b" } else { "a" } }
+                                }
+                            }
+                        });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                    "Network.enable" => {
+                        let reply = serde_json::json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        // Simulate one in-flight XHR completing after 40ms.
+                        let started = serde_json::json!({
+                            "method": "Network.requestWillBeSent",
+                            "params": { "requestId": "req-1", "type": "Fetch" }
+                        });
+                        let _ = ws.send(Message::Text(started.to_string().into())).await;
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let finished = serde_json::json!({
+                            "method": "Network.loadingFinished",
+                            "params": { "requestId": "req-1" }
+                        });
+                        let _ = ws.send(Message::Text(finished.to_string().into())).await;
+                    }
+                    _ => {
+                        let reply = serde_json::json!({ "id": id, "result": {} });
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                }
+            }
+        }
+    });
+
+    let cancel = CancelToken::new();
+    let mut session = CdpSession::connect(
+        &format!("ws://127.0.0.1:{ws_port}/devtools/page/1"),
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    let (rev1, sig1) = session
+        .read_dom_change_marker(Duration::from_secs(2), &cancel)
+        .await
+        .expect("initial DOM marker");
+    assert_eq!(rev1, 1);
+
+    let (rev2, sig2) = session
+        .wait_for_dom_change(rev1, &sig1, Duration::from_secs(2), &cancel)
+        .await
+        .expect("detects DOM mutation");
+    assert!(rev2 > rev1 || sig2 != sig1);
+
+    let t0 = std::time::Instant::now();
+    session
+        .wait_for_network_idle(Duration::from_millis(50), Duration::from_secs(2), &cancel)
+        .await
+        .expect("waits until req-1 finishes plus quiet window");
+    assert!(t0.elapsed() >= Duration::from_millis(75));
+    session.close().await;
+}

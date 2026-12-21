@@ -4239,3 +4239,362 @@ async fn close_guard_blocks_stray_alt_f4_on_unrelated_window_after_target_closes
         "stray alt+f4 onto chrome.exe after notepad.exe closed must be blocked before execution"
     );
 }
+
+#[tokio::test]
+async fn sequential_batch_captures_baseline_and_stops_immediately_on_assertion_mismatch() {
+    use seadive_agent::AssertionBaseline;
+
+    struct BaselineExec {
+        executed: AtomicU32,
+        baselines: AtomicU32,
+        verify_called_with_baseline: AtomicU32,
+        should_pass_assertion: bool,
+    }
+    impl ActionExecutor for BaselineExec {
+        fn execute<'a>(
+            &'a self,
+            _action: &'a ActionKind,
+            _cancel: &'a CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<ActionOutput, AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.executed.fetch_add(1, Ordering::SeqCst);
+                Ok(ActionOutput::None)
+            })
+        }
+        fn verify<'a>(
+            &'a self,
+            _spec: &'a VerificationSpec,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn capture_baseline<'a>(
+            &'a self,
+            _spec: &'a VerificationSpec,
+            _cancel: &'a CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<AssertionBaseline, AgentError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.baselines.fetch_add(1, Ordering::SeqCst);
+                Ok(AssertionBaseline {
+                    focused_window: Some(WindowId(100)),
+                    ..AssertionBaseline::default()
+                })
+            })
+        }
+        fn verify_with_baseline<'a>(
+            &'a self,
+            spec: &'a VerificationSpec,
+            baseline: &'a AssertionBaseline,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>> {
+            Box::pin(async move {
+                if matches!(spec, VerificationSpec::AssertFocusChanged) {
+                    assert_eq!(baseline.focused_window, Some(WindowId(100)));
+                    self.verify_called_with_baseline
+                        .fetch_add(1, Ordering::SeqCst);
+                    if !self.should_pass_assertion {
+                        return Err(AgentError::Failure {
+                            class: FailureClass::Timeout,
+                            detail: "focus did not change".to_string(),
+                        });
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let steps = vec![
+        ActionStep {
+            id: ActionId(1),
+            action: ActionKind::Click {
+                target: seadive_core::ActionTarget::ScreenPoint(ScreenPoint { x: 10, y: 20 }),
+                button: seadive_core::MouseButtonKind::Left,
+            },
+            timeout_ms: 500,
+            verification: VerificationSpec::AssertFocusChanged,
+        },
+        ActionStep {
+            id: ActionId(2),
+            action: ActionKind::TypeText {
+                target: None,
+                text: "must not run".to_string(),
+            },
+            timeout_ms: 500,
+            verification: VerificationSpec::None,
+        },
+    ];
+
+    let fail_exec = BaselineExec {
+        executed: AtomicU32::new(0),
+        baselines: AtomicU32::new(0),
+        verify_called_with_baseline: AtomicU32::new(0),
+        should_pass_assertion: false,
+    };
+    let report = Orchestrator::default()
+        .execute_plan(
+            TaskId(1101),
+            steps.clone(),
+            &fail_exec,
+            Some(&ApproveAll),
+            &CancelToken::new(),
+        )
+        .await;
+    assert_eq!(report.final_state, TaskState::Failed);
+    assert_eq!(fail_exec.baselines.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fail_exec.verify_called_with_baseline.load(Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        fail_exec.executed.load(Ordering::SeqCst),
+        1,
+        "step 2 must not execute after assertion mismatch"
+    );
+
+    let ok_exec = BaselineExec {
+        executed: AtomicU32::new(0),
+        baselines: AtomicU32::new(0),
+        verify_called_with_baseline: AtomicU32::new(0),
+        should_pass_assertion: true,
+    };
+    let report = Orchestrator::default()
+        .execute_plan(
+            TaskId(1102),
+            steps,
+            &ok_exec,
+            Some(&ApproveAll),
+            &CancelToken::new(),
+        )
+        .await;
+    assert_eq!(report.final_state, TaskState::Completed);
+    assert_eq!(ok_exec.executed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn skips_unchanged_screenshot_on_repeat_turn_and_crops_for_look_at_region() {
+    use std::sync::Mutex;
+
+    struct StaticVisionObserver {
+        frame: seadive_core::CapturedFrame,
+    }
+    impl LoopObserver for StaticVisionObserver {
+        fn observe<'a>(
+            &'a self,
+            _turn: usize,
+            _cancel: &'a CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnSnapshot, AgentError>> + Send + 'a>> {
+            let frame = self.frame.clone();
+            Box::pin(async move {
+                let win = WindowInfo {
+                    id: WindowId(555),
+                    title: "Test Canvas".to_string(),
+                    class_name: "TestClass".to_string(),
+                    pid: 42,
+                    process_name: Some("canvas.exe".to_string()),
+                    rect: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 200,
+                        bottom: 200,
+                    },
+                    client_rect: Rect {
+                        left: 0,
+                        top: 0,
+                        right: 200,
+                        bottom: 200,
+                    },
+                    dpi: 96,
+                    is_visible: true,
+                    is_minimized: false,
+                    is_foreground: true,
+                };
+                Ok(TurnSnapshot {
+                    observation: DesktopObservation {
+                        active_window: Some(win.clone()),
+                        target_window: Some(win.clone()),
+                        windows: vec![win],
+                        focused_element: None,
+                        tree: Vec::new(),
+                        uia_error: None,
+                        capture: Some(seadive_perception::CaptureSummary {
+                            width: 200,
+                            height: 200,
+                            byte_len: frame.bgra_pixels.len(),
+                        }),
+                        timestamp_ms: 1,
+                    },
+                    browser: None,
+                    screenshot: Some(frame),
+                    frame_origin: ScreenPoint { x: 0, y: 0 },
+                })
+            })
+        }
+    }
+
+    type SeenFrameDims = Arc<Mutex<Vec<Option<(u32, u32)>>>>;
+    struct CaptureSpyProvider {
+        seen: SeenFrameDims,
+    }
+    impl IntelligenceProvider for CaptureSpyProvider {
+        fn plan<'a>(
+            &'a self,
+            _ctx: &'a CompactContext,
+            _cancel: &'a CancelToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<seadive_intelligence::AgentPlan, IntelligenceError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!()
+        }
+        fn plan_turn<'a>(
+            &'a self,
+            ctx: &'a CompactContext,
+            _cancel: &'a CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<TurnPlan, IntelligenceError>> + Send + 'a>>
+        {
+            let dims = ctx.screenshot.as_ref().map(|f| (f.width, f.height));
+            let mut seen = self.seen.lock().unwrap();
+            let turn_idx = seen.len();
+            seen.push(dims);
+            drop(seen);
+            Box::pin(async move {
+                match turn_idx {
+                    0 => Ok(TurnPlan {
+                        done: false,
+                        summary: "Wait without changing screen".to_string(),
+                        display_text: None,
+                        question: None,
+                        needs_vision: false,
+                        blocked: false,
+                        steps: vec![ActionStep {
+                            id: ActionId(1),
+                            action: ActionKind::Wait { duration_ms: 10 },
+                            timeout_ms: 500,
+                            verification: VerificationSpec::None,
+                        }],
+                    }),
+                    1 => Ok(TurnPlan {
+                        done: false,
+                        summary: "Inspect bottom-right quadrant".to_string(),
+                        display_text: None,
+                        question: None,
+                        needs_vision: true,
+                        blocked: false,
+                        steps: vec![ActionStep {
+                            id: ActionId(2),
+                            action: ActionKind::LookAtRegion {
+                                rect: Rect {
+                                    left: 100,
+                                    top: 80,
+                                    right: 180,
+                                    bottom: 160,
+                                },
+                            },
+                            timeout_ms: 500,
+                            verification: VerificationSpec::None,
+                        }],
+                    }),
+                    _ => Ok(TurnPlan {
+                        done: true,
+                        summary: "Done after zoomed crop".to_string(),
+                        display_text: None,
+                        question: None,
+                        needs_vision: false,
+                        blocked: false,
+                        steps: Vec::new(),
+                    }),
+                }
+            })
+        }
+        fn interpret<'a>(
+            &'a self,
+            _ctx: &'a CompactContext,
+            _cancel: &'a CancelToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<seadive_intelligence::Interpretation, IntelligenceError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!()
+        }
+        fn recover<'a>(
+            &'a self,
+            _ctx: &'a CompactContext,
+            _failure: &'a seadive_intelligence::RecoveryContext,
+            _cancel: &'a CancelToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<seadive_intelligence::RecoveryPlan, IntelligenceError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!()
+        }
+        fn transcribe_wav<'a>(
+            &'a self,
+            _wav: &'a [u8],
+            _cancel: &'a CancelToken,
+        ) -> Pin<Box<dyn Future<Output = Result<String, IntelligenceError>> + Send + 'a>> {
+            unreachable!()
+        }
+    }
+
+    let mut px = vec![40u8; 200 * 200 * 4];
+    for y in 80..160usize {
+        for x in 100..180usize {
+            let idx = (y * 200 + x) * 4;
+            px[idx] = 10;
+            px[idx + 1] = 200;
+            px[idx + 2] = 250;
+            px[idx + 3] = 255;
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider = CaptureSpyProvider {
+        seen: Arc::clone(&seen),
+    };
+    let exec = ScriptedExecutor {
+        calls: AtomicU32::new(0),
+        fail_first_attempts: 0,
+        verify_already_true: false,
+        step_delay: Duration::ZERO,
+    };
+    let report = Orchestrator::default()
+        .execute_interactive_task(
+            TaskId(1103),
+            "Inspect the canvas region",
+            &[],
+            &AgentLoopConfig {
+                som_enabled: false,
+                ..AgentLoopConfig::default()
+            },
+            &StaticVisionObserver {
+                frame: seadive_core::CapturedFrame {
+                    width: 200,
+                    height: 200,
+                    bgra_pixels: px,
+                },
+            },
+            &provider,
+            &exec,
+            Some(&ApproveAll),
+            &CancelToken::new(),
+        )
+        .await;
+
+    assert_eq!(report.final_state, TaskState::Completed);
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![Some((200, 200)), None, Some((80, 80))],
+        "turn 1 sends full frame, turn 2 skips unchanged frame, turn 3 sends exact 80x80 ROI crop"
+    );
+}

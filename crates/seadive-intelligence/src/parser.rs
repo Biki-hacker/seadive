@@ -366,6 +366,11 @@ fn validate_steps(steps: &[ActionStep], allow_empty: bool) -> Result<(), Intelli
             .map_err(|e| IntelligenceError::InvalidModelResponse {
                 reason: format!("step {} failed action validation: {e}", step.id),
             })?;
+        step.verification
+            .validate()
+            .map_err(|e| IntelligenceError::InvalidModelResponse {
+                reason: format!("step {} failed verification validation: {e}", step.id),
+            })?;
     }
     Ok(())
 }

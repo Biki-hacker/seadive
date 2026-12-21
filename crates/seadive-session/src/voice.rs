@@ -15,6 +15,27 @@ use seadive_windows::{MicRecorder, NotchHandle, NotchStatus, microphone_device_c
 use crate::controller::{SessionEvent, SessionState};
 
 const MAX_CONSECUTIVE_VAD_ERRORS: u32 = 5;
+const LOCAL_PREWARM_COOLDOWN_MS: u64 = 15_000;
+
+fn try_claim_prewarm_slot(last_ms: &AtomicU64, now_ms: u64, cooldown_ms: u64) -> bool {
+    let mut prev = last_ms.load(Ordering::Acquire);
+    loop {
+        if prev != 0 && now_ms >= prev && now_ms.saturating_sub(prev) < cooldown_ms {
+            return false;
+        }
+        match last_ms.compare_exchange_weak(prev, now_ms, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+}
 
 fn new_hands_free_tracker() -> VoiceActivityTracker {
     VoiceActivityTracker::new(0.5, 3, 20, 10).with_exit_threshold(0.35)
@@ -467,6 +488,7 @@ pub fn toggle_hands_free_mode(
                 .name("seadive-handsfree".to_string())
                 .spawn(move || {
                     let mut tracker = new_hands_free_tracker();
+                    let last_local_prewarm_ms = AtomicU64::new(0);
                     let mut active_epoch = 0u64;
                     let mut was_blocked = false;
                     let mut consecutive_vad_errors = 0u32;
@@ -524,6 +546,18 @@ pub fn toggle_hands_free_mode(
                                         if let Some(provider) = maybe_provider {
                                             rt_handle.spawn(async move {
                                                 provider.warm_connection().await;
+                                            });
+                                        }
+                                        // Local-only speculative pre-warm: refresh Start Menu / browser / window
+                                        // caches during speech onset (zero LLM calls, zero actuation).
+                                        if try_claim_prewarm_slot(
+                                            &last_local_prewarm_ms,
+                                            current_epoch_ms(),
+                                            LOCAL_PREWARM_COOLDOWN_MS,
+                                        ) {
+                                            rt_handle.spawn_blocking(|| {
+                                                seadive_windows::warm_shell_caches();
+                                                let _ = seadive_windows::enumerate_windows();
                                             });
                                         }
                                         // Do NOT bump the cancellation epoch on normal utterance onset:
@@ -968,5 +1002,16 @@ mod tests {
         assert!(!stt_epoch_is_current(utterance1, &epoch));
         assert!(!stt_epoch_is_current(utterance2, &epoch));
         assert!(stt_epoch_is_current(cancelled, &epoch));
+    }
+
+    #[test]
+    fn speculative_prewarm_slot_enforces_cooldown_and_prevents_duplicates() {
+        let last = AtomicU64::new(0);
+        assert!(try_claim_prewarm_slot(&last, 1_000, 15_000));
+        assert!(!try_claim_prewarm_slot(&last, 10_000, 15_000));
+        assert!(!try_claim_prewarm_slot(&last, 15_999, 15_000));
+        assert!(try_claim_prewarm_slot(&last, 16_000, 15_000));
+        // Clock jump backward should also permit re-warming rather than stalling forever.
+        assert!(try_claim_prewarm_slot(&last, 500, 15_000));
     }
 }
