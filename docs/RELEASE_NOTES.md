@@ -1,70 +1,40 @@
-# Seadive v0.1.8
+# Seadive v0.1.9
 
-Release **v0.1.8** adds native Gemini API support with SSE streaming step
-execution, tool-gated JSON schemas, dirty-rect screen capture, pooled CDP
-browser automation, new zero-pixel file/clipboard/window actions, major
-on-device Moonshine STT & Silero VAD v6.3 upgrades (causal AGC, keyterm Trie
-biasing, speculative tail decoding, zero-copy mmap model loading, LLC CPU
-pinning, and Turbo CPU hardware profiling), and the new `seadive-bench`
-benchmark workspace crate.
+Release **v0.1.9** adds local component status and on-demand downloads to the
+CLI/TUI (`seadive ui`) Setup Wizard and Settings modal, adds matching
+descriptive subtexts to the Desktop GUI Setup Wizard, and adds an uninstall
+confirmation dialog letting users keep or permanently remove their local data.
 
-## What's new in v0.1.8
+## What's new in v0.1.9
 
-- **Native Gemini provider & streaming step execution (`seadive-intelligence`):**
-  - Adds native Gemini `generateContent` / `streamGenerateContent` request
-    building and SSE line handling (`build_gemini_native_request_body`,
-    `apply_gemini_sse_data_line`) with status-based cooldown fallback to the
-    OpenAI-compatible endpoint (`gemini_native_cooldown_for_status`), explicit
-    `thinkingConfig` resolution (`resolve_effective_thinking_mode`), and
-    `prior_turn_messages` KV prefix-cache reuse.
-  - Adds `StreamingStepsScanner` to extract completed step JSON snippets
-    incrementally from streamed responses, plus `ToolGateFlags` and
-    `turn_plan_response_format_gated` to prune unused action schemas per turn.
-  - Defaults vision uploads to low detail unless `high_detail_vision` is set.
-- **New deterministic desktop actions (`seadive-core`, `seadive-agent`, `seadive-windows`, `seadive-actuation`, `seadive-safety`):**
-  - Adds `FsMove`, `FsCopy`, `EditFile` (scoped UTF-8 search-and-replace),
-    `ClipboardRead`, `ClipboardWrite`, and `WindowArrange`
-    (`move_resize_window` / `arrange_window`), wired into `ApprovalMode` and
-    TUI/GUI action labels.
-  - Adds safe Win32 clipboard helpers with `ClipboardSwapGuard` history/cloud
-    exclusion flags so keyboard typing can swap text via `Ctrl+V` for inputs
-    of 25+ characters while restoring the previous clipboard.
-  - Adds hardware scancode population (`MapVirtualKeyW`) and `KeyReleaseGuard`
-    reverse key-up cleanup in `keyboard.rs`.
-- **Faster perception & capture (`seadive-capture`, `seadive-perception`, `seadive-windows`, `seadive-intelligence`):**
-  - Adds `PrimaryMonitorFrame` with `capture_primary_monitor_with_dirty_rects`
-    and `capture_primary_monitor_shared` to skip CPU readback when pixels are
-    unchanged and copy only dirty regions; adds `compute_frame_diff_dirty_rects`,
-    `recognize_frame_region_shared`, UIA cache epoch invalidation
-    (`bump_uia_cache_epoch`), and richer UIA element metadata (`value`,
-    `toggle_state`, `is_selected`, `expand_collapse_state`, `help_text`,
-    `accelerator_key`).
-  - Updates SoM badge rendering to translucent fills with outside placement
-    and collision avoidance on small icons, and hides dense UIA overlays when
-    `marks.len() > 20`.
-- **Pooled CDP browser automation (`seadive-browser`):**
-  - Reuses WebSocket CDP connections with reconnect-on-drop, completes
-    navigation via `Page.loadEventFired` / loader ID instead of eval polling,
-    tracks shadow DOM and form-value change markers, adds network-idle waiting,
-    and rejects Playwright pseudo-selectors while supporting AX extract/select.
-- **On-device Voice / STT upgrades (`seadive-intelligence`, `seadive-session`, `seadive-windows`):**
-  - Adds `stt_dsp.rs` (80 Hz Butterworth HPF, pre-roll-seeded causal `SpeechAgc`
-    with soft-knee `tanh` limiter, `SpeakerRmsEma`, speech-only token budgets,
-    and O(1) n-gram repetition detection) and `stt_bias.rs` (active-window
-    prefix `KeytermTrie` shallow fusion).
-  - Adds speculative tail finalization with rollback/commit on resumed speech,
-    zero-copy read-only memory-mapped model loading (`seadive-windows::MappedFile`),
-    LLC/P-core hybrid CPU topology detection (`ort_llc_thread_config`),
-    SHA-256 verified downloads (`seadive_core::sha256_hex`, Silero VAD v6.3
-    verification), and persistent `hw_profile.json` (`HardwareProfile`) for
-    adaptive `Medium` vs `Small` (Turbo CPU Mode) recommendations.
-  - Adds `cache_hit_ratio`, `ms_per_turn`, and `estimated_cost_usd` helpers on
-    persisted v3 task telemetry (`seadive-memory`).
-- **Benchmark suite (`crates/seadive-bench`):**
-  - Adds the `seadive-bench` workspace crate with a 60-task catalog across 6
-    workforce domains (`finance`, `dev`, `web`, `windows`, `admin`, `visual`),
-    sandboxed task runner, evaluator, scoring, telemetry, side-by-side report
-    comparison, and Markdown/HTML report generation.
+- **CLI/TUI local components (`seadive-cli`):**
+  - Adds a **Local Components** section to Step 3 of the `seadive ui` Setup
+    Wizard (`[F1]` / `--setup`) showing **Windows OCR** (built-in), **Moonshine
+    Medium STT** (`~257 MiB` download), and **Icon Detection ONNX** (`~3 MiB`
+    download), with descriptive subtexts matching the GUI and keyboard
+    navigation (`Tab`/`Up`/`Down` + `Enter`/`Space` to download without
+    modifying form fields).
+  - Adds **Windows OCR** (`Built-in (no download)`) and **Icon Detection ONNX**
+    (status + `Enter` to download) to `[F3] Settings` directly below
+    **Moonshine STT (CPU)**, with row-specific descriptions in the modal footer.
+  - Handles asynchronous `OmniParser-icon_detect` download completion via
+    `TuiUpdateEvent::IconDetectFinished`, refreshing installed status when
+    opening Setup Wizard or Settings.
+- **Desktop GUI Setup Wizard (`seadive-gui`):**
+  - Updates all three local component rows (`Windows OCR`, `Moonshine Medium
+    STT`, and `Icon Detection ONNX`) in the Setup Wizard to use the consistent
+    `settings_row` layout with short subtexts explaining each component's role.
+- **Uninstaller user-data choice (`scripts/installer/seadive.iss`):**
+  - Adds a `SuppressibleTaskDialogMsgBox` confirmation on uninstall when
+    `%APPDATA%\Seadive` or `%LOCALAPPDATA%\Seadive` exists, letting users either
+    **Keep user data (recommended, safe default for silent uninstalls)** or
+    **Delete everything** (removing `config.toml`, `gui-prefs.json`,
+    `keys.dpapi`, `seadive.db*`, downloaded models, `hw_profile.json`,
+    `chrome-profile`, `bench-sandbox`, and `gui-crash.log`). Reports an error if
+    any directory cannot be deleted because a file is still in use.
+- **Tests:**
+  - Adds TUI unit tests verifying `[F3] Settings` row listing/index shifts and
+    Setup Wizard Step 3 local component rendering and typing guards.
 
 ## Download assets
 
@@ -87,8 +57,10 @@ The GitHub Release publishes:
 - Desktop GUI uses `eframe/wgpu` (preferring DirectX 12 integrated GPU, then
   discrete DX12, Vulkan, GL, and WARP) and automatically falls back to `glow`
   (OpenGL) if needed (`SEADIVE_GUI_RENDERER=wgpu|glow` overrides).
-- The Moonshine speech model is downloaded separately on demand via `F3`
-  Settings (`seadive voice download`); it is not bundled with the executables.
+- Both the Moonshine speech model (`~257 MiB`) and the `OmniParser-icon_detect`
+  ONNX model (`~3.08 MiB`) are downloaded on demand via the Setup Wizard,
+  Settings, or `seadive voice download` / `seadive vision download`; neither is
+  bundled with the executables.
 - Review the repository's [safety and privacy guidance](https://github.com/Biki-hacker/seadive#safety-and-privacy)
   before enabling automated actions or sending context to a remote provider.
 

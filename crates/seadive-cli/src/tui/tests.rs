@@ -729,3 +729,146 @@ fn tui_manage_keys_supports_add_rename_reorder_toggle_guard_and_delete()
     let _ = std::fs::remove_dir_all(dir);
     Ok(())
 }
+
+fn render_modal_text(
+    state: &TuiState,
+    width: u16,
+    height: u16,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend)?;
+    terminal.draw(|f| {
+        if let Some(modal) = state.provider_modal.as_ref() {
+            super::modal::draw_provider_modal(f, f.area(), state, modal);
+        }
+    })?;
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+#[test]
+fn settings_modal_lists_local_components_and_shifts_update_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("seadive_tui_settings_local_{nanos}"));
+    std::fs::create_dir_all(&dir)?;
+    let cfg_path = dir.join("config.toml");
+
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
+    let (tx, _rx) = mpsc::channel();
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, Some("sk-test"), 9222, 0, true, ApprovalMode::Confirm)
+        .with_runtime_env(Some(cfg_path), HashMap::new());
+    let initial_auto = state.session.active_config.preferences.auto_check_updates;
+
+    handle_key_event(KeyCode::F(3), KeyModifiers::NONE, &rt, &mut state, &tx);
+    let screen = render_modal_text(&state, 120, 32)?;
+    assert!(screen.contains("Moonshine STT (CPU)"));
+    assert!(screen.contains("Windows OCR"));
+    assert!(screen.contains("Built-in (no download)"));
+    assert!(screen.contains("Icon Detection ONNX"));
+
+    // Move to row 10 (Auto-check Updates) after Moonshine (7), Windows OCR (8), Icon ONNX (9).
+    for _ in 0..10 {
+        handle_key_event(KeyCode::Down, KeyModifiers::NONE, &rt, &mut state, &tx);
+    }
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Settings { selected: 10 })
+    ));
+    handle_key_event(KeyCode::Right, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert_eq!(
+        state.session.active_config.preferences.auto_check_updates,
+        !initial_auto
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn onboarding_step3_renders_local_components_and_guards_typing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?,
+    );
+    let (tx, _rx) = mpsc::channel();
+    let cfg = AppConfig::default();
+    let mut state = TuiState::new(&cfg, None, 9222, 0, true, ApprovalMode::Confirm);
+
+    handle_key_event(KeyCode::F(1), KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Enter, KeyModifiers::NONE, &rt, &mut state, &tx);
+
+    let screen = render_modal_text(&state, 130, 34)?;
+    assert!(screen.contains("Windows OCR (built-in text grounding)"));
+    assert!(screen.contains("Reads on-screen text with no download needed."));
+    assert!(screen.contains("Moonshine Medium STT (offline CPU voice)"));
+    assert!(screen.contains("Required for voice commands."));
+    assert!(screen.contains("Icon Detection ONNX (Set-of-Marks)"));
+    assert!(screen.contains("Recommended for smoother operations."));
+
+    let before_model = match &state.provider_modal {
+        Some(ProviderModalView::Onboarding { model_id, .. }) => model_id.clone(),
+        _ => return Err("expected onboarding step 2".into()),
+    };
+
+    // Built-in provider has 2 input fields (0=API Key, 1=Model ID); 2=Moonshine, 3=Icon ONNX.
+    handle_key_event(KeyCode::Tab, KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Tab, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Onboarding {
+            step: 2,
+            active_field: 2,
+            ..
+        })
+    ));
+    handle_key_event(KeyCode::Char('x'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Backspace, KeyModifiers::NONE, &rt, &mut state, &tx);
+
+    handle_key_event(KeyCode::Tab, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Onboarding {
+            step: 2,
+            active_field: 3,
+            ..
+        })
+    ));
+    handle_key_event(KeyCode::Char('y'), KeyModifiers::NONE, &rt, &mut state, &tx);
+    handle_key_event(KeyCode::Backspace, KeyModifiers::NONE, &rt, &mut state, &tx);
+
+    let after_model = match &state.provider_modal {
+        Some(ProviderModalView::Onboarding { model_id, .. }) => model_id.clone(),
+        _ => return Err("expected onboarding step 2".into()),
+    };
+    assert_eq!(after_model, before_model);
+
+    // Tab wraps back to field 0 (API Key).
+    handle_key_event(KeyCode::Tab, KeyModifiers::NONE, &rt, &mut state, &tx);
+    assert!(matches!(
+        state.provider_modal,
+        Some(ProviderModalView::Onboarding {
+            step: 2,
+            active_field: 0,
+            ..
+        })
+    ));
+    Ok(())
+}

@@ -11,7 +11,8 @@ use seadive_session::{
 };
 
 use crate::components::{
-    BtnVariant, badge, button, hairline, recessed_well, segmented_control, surface_card,
+    BtnVariant, badge, button, hairline, recessed_well, segmented_control, settings_row,
+    surface_card,
 };
 use crate::icons::{Icon, paint_icon};
 use crate::prefs::ThemeMode;
@@ -663,25 +664,25 @@ fn render_ready(
     ui.add_space(6.0);
 
     surface_card(ui, p, Margin::same(12), |ui| {
-        ui.horizontal(|ui| {
-            ui.label(text_body(
-                "Windows OCR (built-in text grounding)",
-                p.text_primary,
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        settings_row(
+            ui,
+            p,
+            "Windows OCR (built-in text grounding)",
+            "Reads on-screen text with no download needed.",
+            |ui| {
                 badge(ui, p, "Ready", p.success);
-            });
-        });
+            },
+        );
         ui.add_space(SPACE_2);
         hairline(ui, p);
         ui.add_space(SPACE_2);
 
-        ui.horizontal(|ui| {
-            ui.label(text_body(
-                "Moonshine Medium STT (offline CPU voice)",
-                p.text_primary,
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        settings_row(
+            ui,
+            p,
+            "Moonshine Medium STT (offline CPU voice)",
+            "Required for voice commands.",
+            |ui| {
                 if voice.installed {
                     badge(ui, p, "Installed", p.success);
                 } else {
@@ -704,18 +705,18 @@ fn render_ready(
                         }
                     });
                 }
-            });
-        });
+            },
+        );
         ui.add_space(SPACE_2);
         hairline(ui, p);
         ui.add_space(SPACE_2);
 
-        ui.horizontal(|ui| {
-            ui.label(text_body(
-                "Icon Detection ONNX (Set-of-Marks)",
-                p.text_primary,
-            ));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        settings_row(
+            ui,
+            p,
+            "Icon Detection ONNX (Set-of-Marks)",
+            "Recommended for smoother operations.",
+            |ui| {
                 if vision.icon_detect_installed {
                     badge(ui, p, "Installed", p.success);
                 } else {
@@ -738,8 +739,8 @@ fn render_ready(
                         }
                     });
                 }
-            });
-        });
+            },
+        );
     });
 
     ui.add_space(SPACE_3);

@@ -19,8 +19,9 @@ pub use seadive_session::{
     HandsFreeRuntime, PendingApproval, SessionEvent as UiEvent, SessionState,
 };
 use seadive_session::{
-    ReleaseCheckResult, UpdateInstallReport, check_latest_release, recall_history_next,
-    recall_history_prev, record_command_history, toggle_hands_free_mode, toggle_voice_capture,
+    ReleaseCheckResult, UpdateInstallReport, build_vision_status_report, check_latest_release,
+    recall_history_next, recall_history_prev, record_command_history, toggle_hands_free_mode,
+    toggle_voice_capture,
 };
 
 use modal::{
@@ -38,6 +39,7 @@ mod tests;
 pub enum TuiUpdateEvent {
     Checked(Result<ReleaseCheckResult, String>),
     Installed(Result<UpdateInstallReport, String>),
+    IconDetectFinished(Result<PathBuf, String>),
 }
 
 /// Sub-state inside the TUI multi-key manager modal (matches GUI key management).
@@ -134,6 +136,9 @@ pub struct TuiState {
     pub update_available: Option<ReleaseCheckResult>,
     pub update_ready_version: Option<String>,
     pub update_status_msg: Option<String>,
+    pub icon_downloading: bool,
+    pub icon_detect_installed: bool,
+    pub icon_status_msg: Option<String>,
 }
 
 impl std::ops::Deref for TuiState {
@@ -180,6 +185,9 @@ impl TuiState {
             update_available: None,
             update_ready_version: None,
             update_status_msg: None,
+            icon_downloading: false,
+            icon_detect_installed: build_vision_status_report(config).icon_detect_installed,
+            icon_status_msg: None,
         }
     }
 
@@ -210,7 +218,16 @@ impl TuiState {
             update_available: None,
             update_ready_version: None,
             update_status_msg: None,
+            icon_downloading: false,
+            icon_detect_installed: build_vision_status_report(config).icon_detect_installed,
+            icon_status_msg: None,
         }
+    }
+
+    /// Refreshes whether `OmniParser-icon_detect` is installed on disk.
+    pub fn refresh_icon_status(&mut self) {
+        self.icon_detect_installed =
+            build_vision_status_report(&self.session.active_config).icon_detect_installed;
     }
 
     /// Attaches resolved config save path and provider API-key environment overrides.
@@ -376,6 +393,23 @@ pub fn run_interactive_ui(
                     state.update_installing = false;
                     state.update_status_msg = Some(format!("Update failed: {err}"));
                     state.session.push_log(format!("Update failed: {err}"));
+                }
+                TuiUpdateEvent::IconDetectFinished(Ok(path)) => {
+                    state.icon_downloading = false;
+                    state.icon_detect_installed = true;
+                    state.icon_status_msg =
+                        Some(format!("Installed icon_detect ONNX at {}", path.display()));
+                    state.session.push_log(format!(
+                        "Icon Detection ONNX installed at {}.",
+                        path.display()
+                    ));
+                }
+                TuiUpdateEvent::IconDetectFinished(Err(err)) => {
+                    state.icon_downloading = false;
+                    state.icon_status_msg = Some(format!("Download failed: {err}"));
+                    state
+                        .session
+                        .push_log(format!("Icon Detection ONNX download failed: {err}"));
                 }
             }
         }

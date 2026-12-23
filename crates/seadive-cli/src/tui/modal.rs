@@ -6,7 +6,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
-use seadive_intelligence::{find_provider_preset, supported_thinking_modes};
+use seadive_intelligence::{
+    download_icon_detect_model, find_provider_preset, resolve_icon_detect_model_path,
+    supported_thinking_modes,
+};
 use seadive_session::{
     KeyStoreError, ProviderKeyMeta, ProviderTarget, build_provider_summaries_at,
     check_latest_release, filter_listed_models, install_release_update, list_provider_keys,
@@ -16,7 +19,34 @@ use seadive_session::{
 use super::render::centered_rect;
 use super::{KeyManagerSubMode, ProviderModalView, TuiState, TuiUpdateEvent, UiEvent};
 
-const SETTINGS_ROW_COUNT: usize = 12;
+const SETTINGS_ROW_COUNT: usize = 14;
+
+fn spawn_icon_detect_download(rt: &Arc<tokio::runtime::Runtime>, state: &mut TuiState) {
+    if state.icon_detect_installed {
+        state.icon_status_msg = Some("Icon Detection ONNX is already installed.".to_string());
+        return;
+    }
+    if state.icon_downloading {
+        state.icon_status_msg =
+            Some("Icon Detection ONNX download already in progress.".to_string());
+        return;
+    }
+    let Some(tx) = state.update_tx.clone() else {
+        state.icon_status_msg =
+            Some("Download unavailable (update channel not ready).".to_string());
+        return;
+    };
+    state.icon_downloading = true;
+    state.icon_status_msg = Some("Downloading Icon Detection ONNX (~3.08 MiB)...".to_string());
+    let dest =
+        resolve_icon_detect_model_path(state.session.active_config.paths.data_dir.as_deref());
+    rt.spawn(async move {
+        let res = download_icon_detect_model(&dest, &seadive_runtime::CancelToken::new())
+            .await
+            .map_err(|e| e.to_string());
+        let _ = tx.send(TuiUpdateEvent::IconDetectFinished(res));
+    });
+}
 
 fn load_provider_keys_for_state(state: &TuiState, credential_target: &str) -> Vec<ProviderKeyMeta> {
     resolve_keys_path(state.session.config_path.as_deref())
@@ -56,6 +86,7 @@ fn open_manage_keys_modal(
 }
 
 pub(crate) fn open_settings_modal(state: &mut TuiState) {
+    state.refresh_icon_status();
     state.provider_modal = Some(ProviderModalView::Settings { selected: 0 });
 }
 
@@ -110,6 +141,7 @@ pub(crate) fn open_onboarding_modal(state: &mut TuiState) {
             .push_log("Finish or stop the current task/recording before opening setup.");
         return;
     }
+    state.refresh_icon_status();
     let summaries = build_provider_summaries_at(
         &state.session.active_config,
         &state.session.env_keys,
@@ -286,11 +318,14 @@ pub(crate) fn handle_provider_modal_key(
                         7 if is_activate => {
                             prepare_moonshine_model(rt, &mut state.session, ev_tx.clone());
                         }
-                        8 => {
+                        9 if is_activate => {
+                            spawn_icon_detect_download(rt, state);
+                        }
+                        10 => {
                             let next = !state.session.active_config.preferences.auto_check_updates;
                             state.session.set_auto_check_updates(next);
                         }
-                        9 if is_activate => {
+                        11 if is_activate => {
                             if !state.update_checking
                                 && !state.update_installing
                                 && let Some(tx) = state.update_tx.clone()
@@ -331,11 +366,11 @@ pub(crate) fn handle_provider_modal_key(
                                 }
                             }
                         }
-                        10 if is_activate => {
+                        12 if is_activate => {
                             open_provider_modal(state);
                             return;
                         }
-                        11 if is_activate => {
+                        13 if is_activate => {
                             let target = ProviderTarget {
                                 id: state
                                     .session
@@ -1466,7 +1501,8 @@ pub(crate) fn handle_provider_modal_key(
                 },
                 _ => {
                     let field_count = if is_custom { 4 } else { 2 };
-                    active_field %= field_count;
+                    let nav_count = field_count + 2;
+                    active_field %= nav_count;
                     match code {
                         KeyCode::Esc => {
                             step = 1;
@@ -1483,7 +1519,7 @@ pub(crate) fn handle_provider_modal_key(
                             });
                         }
                         KeyCode::Tab | KeyCode::Down => {
-                            active_field = (active_field + 1) % field_count;
+                            active_field = (active_field + 1) % nav_count;
                             state.provider_modal = Some(ProviderModalView::Onboarding {
                                 step,
                                 selected_provider,
@@ -1497,7 +1533,7 @@ pub(crate) fn handle_provider_modal_key(
                             });
                         }
                         KeyCode::Up => {
-                            active_field = (active_field + field_count - 1) % field_count;
+                            active_field = (active_field + nav_count - 1) % nav_count;
                             state.provider_modal = Some(ProviderModalView::Onboarding {
                                 step,
                                 selected_provider,
@@ -1510,7 +1546,7 @@ pub(crate) fn handle_provider_modal_key(
                                 error,
                             });
                         }
-                        KeyCode::Backspace => {
+                        KeyCode::Backspace if active_field < field_count => {
                             let target_buf = match (is_custom, active_field) {
                                 (true, 0) => &mut custom_name,
                                 (true, 1) => &mut custom_base_url,
@@ -1530,7 +1566,27 @@ pub(crate) fn handle_provider_modal_key(
                                 error: None,
                             });
                         }
-                        KeyCode::Char(c) if is_text_char(modifiers) => {
+                        KeyCode::Char(' ') if active_field >= field_count => {
+                            if active_field == field_count {
+                                prepare_moonshine_model(rt, &mut state.session, ev_tx.clone());
+                            } else {
+                                spawn_icon_detect_download(rt, state);
+                            }
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error,
+                            });
+                        }
+                        KeyCode::Char(c)
+                            if is_text_char(modifiers) && active_field < field_count =>
+                        {
                             let target_buf = match (is_custom, active_field) {
                                 (true, 0) => &mut custom_name,
                                 (true, 1) => &mut custom_base_url,
@@ -1548,6 +1604,24 @@ pub(crate) fn handle_provider_modal_key(
                                 model_id,
                                 active_field,
                                 error: None,
+                            });
+                        }
+                        KeyCode::Enter if active_field >= field_count => {
+                            if active_field == field_count {
+                                prepare_moonshine_model(rt, &mut state.session, ev_tx.clone());
+                            } else {
+                                spawn_icon_detect_download(rt, state);
+                            }
+                            state.provider_modal = Some(ProviderModalView::Onboarding {
+                                step,
+                                selected_provider,
+                                summaries,
+                                custom_name,
+                                custom_base_url,
+                                api_key,
+                                model_id,
+                                active_field,
+                                error,
                             });
                         }
                         KeyCode::Enter => {
@@ -1763,6 +1837,18 @@ pub(crate) fn draw_provider_modal(
                         .to_string(),
                 ),
                 ("Moonshine STT (CPU)", stt_val.to_string()),
+                ("Windows OCR", "Built-in (no download)".to_string()),
+                (
+                    "Icon Detection ONNX",
+                    if state.icon_downloading {
+                        "Downloading..."
+                    } else if state.icon_detect_installed {
+                        "Installed"
+                    } else {
+                        "Missing (Enter to download ~3 MiB)"
+                    }
+                    .to_string(),
+                ),
                 (
                     "Auto-check Updates",
                     if state.session.active_config.preferences.auto_check_updates {
@@ -1828,10 +1914,18 @@ pub(crate) fn draw_provider_modal(
                 })
                 .collect();
             f.render_widget(List::new(items), inner[0]);
-            let status_line = state
-                .update_status_msg
-                .as_deref()
-                .unwrap_or("Saved automatically to config.toml.");
+            let status_line = match *selected {
+                7 => "Required for voice commands.",
+                8 => "Reads on-screen text with no download needed.",
+                9 => state
+                    .icon_status_msg
+                    .as_deref()
+                    .unwrap_or("Recommended for smoother operations."),
+                _ => state
+                    .update_status_msg
+                    .as_deref()
+                    .unwrap_or("Saved automatically to config.toml."),
+            };
             let footer = Paragraph::new(vec![
                 Line::from(status_line),
                 Line::from(Span::styled(
@@ -2539,6 +2633,52 @@ pub(crate) fn draw_provider_modal(
                             f_style(1),
                         )));
                     }
+                    let field_count = if is_custom { 4 } else { 2 };
+                    let stt_status = if state.session.downloading_stt {
+                        "Downloading..."
+                    } else if state.session.stt_ready {
+                        "Installed"
+                    } else {
+                        "Enter to download ~257 MiB"
+                    };
+                    let icon_status = if state.icon_downloading {
+                        "Downloading..."
+                    } else if state.icon_detect_installed {
+                        "Installed"
+                    } else {
+                        "Enter to download ~3 MiB"
+                    };
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "Local Components:",
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        "  Windows OCR (built-in text grounding) [Built-in] — Reads on-screen text with no download needed.",
+                        Style::default().fg(Color::Green),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "{} Moonshine Medium STT (offline CPU voice) [{stt_status}] — Required for voice commands.",
+                            if *active_field == field_count { ">" } else { " " }
+                        ),
+                        f_style(field_count),
+                    )));
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "{} Icon Detection ONNX (Set-of-Marks) [{icon_status}] — Recommended for smoother operations.",
+                            if *active_field == field_count + 1 { ">" } else { " " }
+                        ),
+                        f_style(field_count + 1),
+                    )));
+                    if let Some(msg) = &state.icon_status_msg {
+                        lines.push(Line::from(Span::styled(
+                            msg.as_str(),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
                     if let Some(err) = error {
                         lines.push(Line::from(""));
                         lines.push(Line::from(Span::styled(
@@ -2548,12 +2688,8 @@ pub(crate) fn draw_provider_modal(
                     }
                     lines.push(Line::from(""));
                     lines.push(Line::from(Span::styled(
-                        "[Tab/Up/Down] Switch Field   [Enter] Save & Start   [Esc] Back",
+                        "[Tab/Up/Down] Navigate   [Enter] Save / Download   [Esc] Back",
                         Style::default().fg(Color::Green),
-                    )));
-                    lines.push(Line::from(Span::styled(
-                        "Optional later: [F3] Settings -> Moonshine CPU voice STT (~257 MiB).",
-                        Style::default().fg(Color::DarkGray),
                     )));
                     f.render_widget(
                         Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),

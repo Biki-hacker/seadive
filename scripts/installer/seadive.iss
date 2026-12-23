@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.8"
+  #define MyAppVersion "0.1.9"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\seadive-v" + MyAppVersion + "-windows-x86_64"
@@ -113,8 +113,60 @@ begin
     AddDirToUserPath(ExpandConstant('{app}'));
 end;
 
+procedure RemoveSeadiveUserDataIfRequested;
+var
+  RoamingDir: string;
+  LocalDir: string;
+  Labels: TArrayOfString;
+  Choice: Integer;
+  FailedDirs: string;
+begin
+  RoamingDir := ExpandConstant('{userappdata}\Seadive');
+  LocalDir := ExpandConstant('{localappdata}\Seadive');
+  if (not DirExists(RoamingDir)) and (not DirExists(LocalDir)) then
+    Exit;
+
+  SetArrayLength(Labels, 2);
+  Labels[0] :=
+    '&Keep user data (recommended)' + #13#10 +
+    'Preserves API keys, settings, history, workflows, and downloaded models for a smoother reinstall.';
+  Labels[1] :=
+    '&Delete everything' + #13#10 +
+    'Permanently deletes all Seadive files, API keys (keys.dpapi), history, profiles, and downloaded models.';
+
+  Choice := SuppressibleTaskDialogMsgBox(
+    'Remove Seadive user data?',
+    'Seadive has been uninstalled. Choose whether to keep your user data or permanently delete everything from:' + #13#10 +
+    RoamingDir + #13#10 + LocalDir,
+    mbInformation,
+    MB_YESNO,
+    Labels,
+    0,
+    IDYES
+  );
+
+  if Choice = IDNO then
+  begin
+    FailedDirs := '';
+    if DirExists(RoamingDir) and (not DelTree(RoamingDir, True, True, True)) then
+      FailedDirs := FailedDirs + #13#10 + RoamingDir;
+    if DirExists(LocalDir) and (not DelTree(LocalDir, True, True, True)) then
+      FailedDirs := FailedDirs + #13#10 + LocalDir;
+    if FailedDirs <> '' then
+      SuppressibleMsgBox(
+        'Some Seadive data could not be deleted (a file may still be in use):' + #13#10 + FailedDirs,
+        mbError,
+        MB_OK,
+        IDOK
+      );
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
+  begin
     RemoveDirFromUserPath(ExpandConstant('{app}'));
+    RemoveSeadiveUserDataIfRequested;
+  end;
 end;
