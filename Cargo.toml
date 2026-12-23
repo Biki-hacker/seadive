@@ -16,10 +16,11 @@ members = [
     "crates/seadive-session",
     "crates/seadive-cli",
     "crates/seadive-gui",
+    "crates/seadive-bench",
 ]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.85"
 publish = false

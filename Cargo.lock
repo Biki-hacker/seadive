@@ -4338,7 +4338,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "seadive-actuation"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "seadive-core",
  "seadive-windows",
@@ -4347,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-agent"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "futures-util",
  "seadive-actuation",
@@ -4369,8 +4369,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "seadive-bench"
+version = "0.1.8"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "blake3",
+ "clap",
+ "png",
+ "reqwest",
+ "rusqlite",
+ "seadive-agent",
+ "seadive-capture",
+ "seadive-core",
+ "seadive-intelligence",
+ "seadive-runtime",
+ "seadive-safety",
+ "seadive-session",
+ "seadive-windows",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+]
+
+[[package]]
 name = "seadive-browser"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -4386,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-capture"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "seadive-core",
  "seadive-windows",
@@ -4395,7 +4420,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-cli"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -4421,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4430,7 +4455,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-gui"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4454,7 +4479,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-intelligence"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.23.1",
  "ndarray",
@@ -4474,7 +4499,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-memory"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "rusqlite",
  "seadive-core",
@@ -4486,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-perception"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "seadive-capture",
  "seadive-core",
@@ -4497,7 +4522,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "seadive-core",
  "thiserror 2.0.21",
@@ -4506,7 +4531,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-safety"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "blake3",
  "seadive-core",
@@ -4518,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-session"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -4539,7 +4564,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-telemetry"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "seadive-core",
  "thiserror 2.0.21",
@@ -4549,7 +4574,7 @@ dependencies = [
 
 [[package]]
 name = "seadive-windows"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "png",
  "seadive-core",

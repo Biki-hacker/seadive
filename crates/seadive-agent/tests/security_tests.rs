@@ -139,6 +139,7 @@ async fn prompt_injection_in_ui_and_malicious_model_plan_are_neutralized() {
                 is_offscreen: false,
                 has_keyboard_focus: false,
                 pid: 9001,
+                ..Default::default()
             },
         }],
         uia_error: None,

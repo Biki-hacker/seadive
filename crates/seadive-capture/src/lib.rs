@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use seadive_core::{CapturedFrame, DesktopError, WindowId};
+use seadive_core::{CapturedFrame, DesktopError, Rect, WindowId};
 use seadive_windows::{pin_current_thread_to_p_cores, validate_window};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -13,12 +13,12 @@ use windows::Graphics::Capture::{
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{POINT, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{POINT, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource,
     ID3D11Texture2D,
@@ -29,7 +29,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_OUTDUPL_MOVE_RECT, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -38,6 +39,18 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{IInspectable, Interface};
+
+/// Primary monitor frame paired with DXGI dirty-region metadata when available.
+#[derive(Debug, Clone)]
+pub struct PrimaryMonitorFrame {
+    pub frame: Arc<CapturedFrame>,
+    /// Dirty screen rectangles relative to `(0, 0)` of the primary monitor.
+    pub dirty_rects: Vec<Rect>,
+    /// `false` when no desktop pixel content changed since the previous capture.
+    pub changed: bool,
+    /// `true` when pixels were read back from the GPU on this call.
+    pub is_fresh: bool,
+}
 
 enum WgcCommand {
     IsSupported {
@@ -50,7 +63,7 @@ enum WgcCommand {
     },
     CapturePrimaryMonitor {
         timeout: Duration,
-        reply: mpsc::SyncSender<Result<Arc<CapturedFrame>, DesktopError>>,
+        reply: mpsc::SyncSender<Result<PrimaryMonitorFrame, DesktopError>>,
     },
 }
 
@@ -172,10 +185,10 @@ pub fn is_capture_supported() -> bool {
         .unwrap_or(false)
 }
 
-fn await_capture_reply(
-    reply_rx: &mpsc::Receiver<Result<Arc<CapturedFrame>, DesktopError>>,
+fn await_capture_reply<T>(
+    reply_rx: &mpsc::Receiver<Result<T, DesktopError>>,
     timeout: Duration,
-) -> Result<Arc<CapturedFrame>, DesktopError> {
+) -> Result<T, DesktopError> {
     let guard = timeout.saturating_add(Duration::from_secs(1));
     match reply_rx.recv_timeout(guard) {
         Ok(result) => result,
@@ -224,17 +237,26 @@ pub fn capture_window(id: WindowId, timeout: Duration) -> Result<CapturedFrame, 
     capture_window_shared(id, timeout).map(unwrap_or_clone_frame)
 }
 
-/// Captures a single BGRA8 frame from the primary display monitor as a shared frame buffer,
-/// using persistent DXGI Desktop Duplication when available and persistent WGC fallback.
-pub fn capture_primary_monitor_shared(
+/// Captures a single BGRA8 frame from the primary display monitor together with DXGI dirty
+/// rectangles. When zero dirty/move rectangles changed, returns the cached frame immediately
+/// without performing a GPU->CPU staging readback.
+pub fn capture_primary_monitor_with_dirty_rects(
     timeout: Duration,
-) -> Result<Arc<CapturedFrame>, DesktopError> {
+) -> Result<PrimaryMonitorFrame, DesktopError> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     send_wgc_command(WgcCommand::CapturePrimaryMonitor {
         timeout,
         reply: reply_tx,
     })?;
     await_capture_reply(&reply_rx, timeout)
+}
+
+/// Captures a single BGRA8 frame from the primary display monitor as a shared frame buffer,
+/// using persistent DXGI Desktop Duplication when available and persistent WGC fallback.
+pub fn capture_primary_monitor_shared(
+    timeout: Duration,
+) -> Result<Arc<CapturedFrame>, DesktopError> {
+    capture_primary_monitor_with_dirty_rects(timeout).map(|res| res.frame)
 }
 
 /// Captures a single BGRA8 frame from the primary display monitor.
@@ -297,6 +319,8 @@ struct DxgiPrimarySession {
     dupl: IDXGIOutputDuplication,
     staging: Option<CachedStagingTexture>,
     last_frame: Option<Arc<CapturedFrame>>,
+    dirty_buf: Vec<RECT>,
+    move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
 }
 
 impl DxgiPrimarySession {
@@ -395,6 +419,8 @@ impl DxgiPrimarySession {
                     dupl,
                     staging: None,
                     last_frame: None,
+                    dirty_buf: Vec::new(),
+                    move_buf: Vec::new(),
                 });
             }
         }
@@ -405,12 +431,12 @@ impl DxgiPrimarySession {
     }
 
     /// Acquires the latest desktop surface without blocking after initial warm-up.
-    /// Returns `Ok(None)` if `last_frame` is empty and no desktop present arrived within `initial_wait`
-    /// so the caller can grab a guaranteed frame via persistent WGC without invalidating DXGI tracking.
+    /// Uses `GetFrameMoveRects` and `GetFrameDirtyRects` to skip CPU readback completely when
+    /// zero desktop pixels changed and to copy only dirty regions via `CopySubresourceRegion`.
     fn acquire_latest(
         &mut self,
         initial_wait: Duration,
-    ) -> Result<Option<Arc<CapturedFrame>>, DesktopError> {
+    ) -> Result<Option<PrimaryMonitorFrame>, DesktopError> {
         let max_attempts = if self.last_frame.is_some() { 1 } else { 3 };
         let deadline = std::time::Instant::now() + initial_wait;
 
@@ -439,10 +465,38 @@ impl DxgiPrimarySession {
                     let has_surface_image = info.LastPresentTime != 0 || info.AccumulatedFrames > 0;
                     if !has_surface_image {
                         if let Some(cached) = &self.last_frame {
-                            return Ok(Some(Arc::clone(cached)));
+                            return Ok(Some(PrimaryMonitorFrame {
+                                frame: Arc::clone(cached),
+                                dirty_rects: Vec::new(),
+                                changed: false,
+                                is_fresh: false,
+                            }));
                         }
                         continue;
                     }
+
+                    // Query DXGI metadata before touching staging VRAM / CPU RAM.
+                    let (metadata_ok, move_count, dirty_rects) = read_dxgi_frame_metadata(
+                        &self.dupl,
+                        self.width,
+                        self.height,
+                        &mut self.move_buf,
+                        &mut self.dirty_buf,
+                        &info,
+                    );
+                    if let Some(cached) = &self.last_frame
+                        && metadata_ok
+                        && move_count == 0
+                        && dirty_rects.is_empty()
+                    {
+                        return Ok(Some(PrimaryMonitorFrame {
+                            frame: Arc::clone(cached),
+                            dirty_rects: Vec::new(),
+                            changed: false,
+                            is_fresh: false,
+                        }));
+                    }
+
                     let res = resource.ok_or_else(|| DesktopError::CaptureUnavailable {
                         reason: "DXGI AcquireNextFrame succeeded with null resource".to_string(),
                     })?;
@@ -450,6 +504,44 @@ impl DxgiPrimarySession {
                         res.cast().map_err(|e| DesktopError::CaptureUnavailable {
                             reason: format!("DXGI ID3D11Texture2D cast failed: {e}"),
                         })?;
+
+                    let full_area = (self.width as u64).saturating_mul(self.height as u64);
+                    let dirty_area: u64 = dirty_rects
+                        .iter()
+                        .map(|r| (r.width().max(0) as u64).saturating_mul(r.height().max(0) as u64))
+                        .sum();
+                    let can_partial_copy = self.last_frame.is_some()
+                        && self.staging.as_ref().is_some_and(|c| {
+                            c.width == self.width
+                                && c.height == self.height
+                                && c.format == DXGI_FORMAT_B8G8R8A8_UNORM
+                        })
+                        && metadata_ok
+                        && move_count == 0
+                        && !dirty_rects.is_empty()
+                        && dirty_rects.len() <= 64
+                        && dirty_area.saturating_mul(10) < full_area.saturating_mul(6);
+
+                    if can_partial_copy && let Some(prev) = self.last_frame.take() {
+                        let updated = copy_dirty_regions_to_frame(
+                            &self.context,
+                            &self.staging,
+                            &src_tex,
+                            self.width,
+                            self.height,
+                            &dirty_rects,
+                            prev,
+                        )?;
+                        let shared = updated;
+                        self.last_frame = Some(Arc::clone(&shared));
+                        return Ok(Some(PrimaryMonitorFrame {
+                            frame: shared,
+                            dirty_rects,
+                            changed: true,
+                            is_fresh: true,
+                        }));
+                    }
+
                     let frame = copy_texture_to_cpu(
                         &self.device,
                         &self.context,
@@ -460,10 +552,30 @@ impl DxgiPrimarySession {
                     )?;
                     let shared = Arc::new(frame);
                     self.last_frame = Some(Arc::clone(&shared));
-                    return Ok(Some(shared));
+                    let out_dirty = if metadata_ok && move_count == 0 && !dirty_rects.is_empty() {
+                        dirty_rects
+                    } else {
+                        vec![Rect {
+                            left: 0,
+                            top: 0,
+                            right: self.width as i32,
+                            bottom: self.height as i32,
+                        }]
+                    };
+                    return Ok(Some(PrimaryMonitorFrame {
+                        frame: shared,
+                        dirty_rects: out_dirty,
+                        changed: true,
+                        is_fresh: true,
+                    }));
                 }
                 Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return Ok(self.last_frame.as_ref().map(Arc::clone));
+                    return Ok(self.last_frame.as_ref().map(|cached| PrimaryMonitorFrame {
+                        frame: Arc::clone(cached),
+                        dirty_rects: Vec::new(),
+                        changed: false,
+                        is_fresh: false,
+                    }));
                 }
                 Err(err) => {
                     let code = err.code();
@@ -480,6 +592,77 @@ impl DxgiPrimarySession {
 
         Ok(None)
     }
+}
+
+fn read_dxgi_frame_metadata(
+    dupl: &IDXGIOutputDuplication,
+    width: u32,
+    height: u32,
+    move_buf: &mut Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty_buf: &mut Vec<RECT>,
+    info: &DXGI_OUTDUPL_FRAME_INFO,
+) -> (bool, usize, Vec<Rect>) {
+    let total_bytes = info.TotalMetadataBufferSize as usize;
+    if total_bytes == 0 {
+        return (true, 0, Vec::new());
+    }
+
+    let move_size = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+    let move_cap = (total_bytes / move_size).max(1);
+    if move_buf.len() < move_cap {
+        move_buf.resize(move_cap, DXGI_OUTDUPL_MOVE_RECT::default());
+    }
+    let mut move_bytes_required = 0u32;
+    // SAFETY: `move_buf` has capacity for `move_buf.len() * move_size` bytes.
+    let move_ok = unsafe {
+        dupl.GetFrameMoveRects(
+            (move_buf.len() * move_size) as u32,
+            move_buf.as_mut_ptr(),
+            &mut move_bytes_required,
+        )
+    }
+    .is_ok();
+    let move_count = if move_ok {
+        (move_bytes_required as usize) / move_size
+    } else {
+        return (false, 0, Vec::new());
+    };
+
+    let rect_size = std::mem::size_of::<RECT>();
+    let dirty_cap = (total_bytes / rect_size).max(1);
+    if dirty_buf.len() < dirty_cap {
+        dirty_buf.resize(dirty_cap, RECT::default());
+    }
+    let mut dirty_bytes_required = 0u32;
+    // SAFETY: `dirty_buf` has capacity for `dirty_buf.len() * rect_size` bytes.
+    let dirty_ok = unsafe {
+        dupl.GetFrameDirtyRects(
+            (dirty_buf.len() * rect_size) as u32,
+            dirty_buf.as_mut_ptr(),
+            &mut dirty_bytes_required,
+        )
+    }
+    .is_ok();
+    if !dirty_ok {
+        return (false, move_count, Vec::new());
+    }
+
+    let dirty_count = (dirty_bytes_required as usize) / rect_size;
+    let max_w = width as i32;
+    let max_h = height as i32;
+    let mut rects = Vec::with_capacity(dirty_count);
+    for raw in &dirty_buf[..dirty_count.min(dirty_buf.len())] {
+        let r = Rect {
+            left: raw.left.clamp(0, max_w),
+            top: raw.top.clamp(0, max_h),
+            right: raw.right.clamp(0, max_w),
+            bottom: raw.bottom.clamp(0, max_h),
+        };
+        if r.is_valid() {
+            rects.push(r);
+        }
+    }
+    (true, move_count, rects)
 }
 
 struct PersistentWgcPrimary {
@@ -602,7 +785,7 @@ impl PersistentWgcPrimary {
         &mut self,
         device: &mut D3dCaptureDevice,
         timeout: Duration,
-    ) -> Result<Arc<CapturedFrame>, DesktopError> {
+    ) -> Result<PrimaryMonitorFrame, DesktopError> {
         while let Ok(sig) = self.rx.try_recv() {
             if matches!(sig, CaptureSignal::ItemClosed) {
                 return Err(DesktopError::CaptureUnavailable {
@@ -644,12 +827,28 @@ impl PersistentWgcPrimary {
                 copy_frame_to_cpu(&device.device, &device.context, &mut device.staging, &frame);
             let _ = frame.Close();
             let copied = Arc::new(copied_res?);
+            let full = Rect {
+                left: 0,
+                top: 0,
+                right: copied.width as i32,
+                bottom: copied.height as i32,
+            };
             self.last_frame = Some(Arc::clone(&copied));
-            return Ok(copied);
+            return Ok(PrimaryMonitorFrame {
+                frame: copied,
+                dirty_rects: vec![full],
+                changed: true,
+                is_fresh: true,
+            });
         }
 
         if let Some(cached) = &self.last_frame {
-            return Ok(Arc::clone(cached));
+            return Ok(PrimaryMonitorFrame {
+                frame: Arc::clone(cached),
+                dirty_rects: Vec::new(),
+                changed: false,
+                is_fresh: false,
+            });
         }
 
         let frame = wait_for_frame(pool, &self.rx, timeout)?;
@@ -657,8 +856,19 @@ impl PersistentWgcPrimary {
             copy_frame_to_cpu(&device.device, &device.context, &mut device.staging, &frame);
         let _ = frame.Close();
         let copied = Arc::new(copied_res?);
+        let full = Rect {
+            left: 0,
+            top: 0,
+            right: copied.width as i32,
+            bottom: copied.height as i32,
+        };
         self.last_frame = Some(Arc::clone(&copied));
-        Ok(copied)
+        Ok(PrimaryMonitorFrame {
+            frame: copied,
+            dirty_rects: vec![full],
+            changed: true,
+            is_fresh: true,
+        })
     }
 
     fn cached_last_frame(&self) -> Option<Arc<CapturedFrame>> {
@@ -672,7 +882,7 @@ fn capture_primary_monitor_on_worker(
     cached_wgc_primary: &mut Option<PersistentWgcPrimary>,
     cached_device: &mut Option<D3dCaptureDevice>,
     cached_interop: &mut Option<IGraphicsCaptureItemInterop>,
-) -> Result<Arc<CapturedFrame>, DesktopError> {
+) -> Result<PrimaryMonitorFrame, DesktopError> {
     // SAFETY: `MonitorFromPoint` with `MONITOR_DEFAULTTOPRIMARY` returns the primary HMONITOR.
     let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     if hmonitor.is_invalid() {
@@ -741,12 +951,21 @@ fn capture_primary_monitor_on_worker(
                     .as_ref()
                     .and_then(PersistentWgcPrimary::cached_last_frame)
                 {
-                    return Ok(cached);
+                    return Ok(PrimaryMonitorFrame {
+                        frame: cached,
+                        dirty_rects: Vec::new(),
+                        changed: false,
+                        is_fresh: false,
+                    });
                 }
             }
             Err(_) => {
-                // Display mode change / secure desktop / access lost: reset DXGI session & fall back cleanly.
+                // Display mode change / secure desktop / access lost: reset DXGI session,
+                // back off briefly to avoid recreate thrashing, and fall back cleanly to WGC.
                 *cached_dxgi = None;
+                if let Ok(mut g) = DXGI_BACKOFF.lock() {
+                    *g = Some((hmon_key, Instant::now() + Duration::from_secs(3)));
+                }
             }
         }
     }
@@ -1111,6 +1330,108 @@ fn copy_frame_to_cpu(
         content_size.Width.max(0) as u32,
         content_size.Height.max(0) as u32,
     )
+}
+
+fn copy_dirty_regions_to_frame(
+    context: &ID3D11DeviceContext,
+    cached_staging: &Option<CachedStagingTexture>,
+    src_texture: &ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    dirty_rects: &[Rect],
+    mut prev: Arc<CapturedFrame>,
+) -> Result<Arc<CapturedFrame>, DesktopError> {
+    let staging = &cached_staging
+        .as_ref()
+        .ok_or_else(|| DesktopError::CaptureUnavailable {
+            reason: "staging texture cache unexpectedly empty".to_string(),
+        })?
+        .texture;
+    let dst_res: ID3D11Resource = staging
+        .cast()
+        .map_err(|e| DesktopError::CaptureUnavailable {
+            reason: format!("staging ID3D11Resource cast failed: {e}"),
+        })?;
+    let src_res: ID3D11Resource =
+        src_texture
+            .cast()
+            .map_err(|e| DesktopError::CaptureUnavailable {
+                reason: format!("source ID3D11Resource cast failed: {e}"),
+            })?;
+
+    for r in dirty_rects {
+        let bx = D3D11_BOX {
+            left: r.left.max(0) as u32,
+            top: r.top.max(0) as u32,
+            front: 0,
+            right: (r.right.max(0) as u32).min(width),
+            bottom: (r.bottom.max(0) as u32).min(height),
+            back: 1,
+        };
+        if bx.right > bx.left && bx.bottom > bx.top {
+            // SAFETY: Clamped sub-box lies inside both `src_res` and matching `dst_res`.
+            unsafe {
+                context.CopySubresourceRegion(
+                    &dst_res,
+                    0,
+                    bx.left,
+                    bx.top,
+                    0,
+                    &src_res,
+                    0,
+                    Some(&bx),
+                );
+            }
+        }
+    }
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: Maps subresource 0 for CPU reading; unmapped cleanly right after copying dirty rows.
+    unsafe { context.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.map_err(|e| {
+        DesktopError::CaptureUnavailable {
+            reason: format!("Map(staging dirty) failed: {e}"),
+        }
+    })?;
+
+    let row_bytes = (width as usize) * 4;
+    let pitch = mapped.RowPitch as usize;
+    if mapped.pData.is_null() || pitch < row_bytes {
+        // SAFETY: Matches the `Map` call above.
+        unsafe { context.Unmap(&dst_res, 0) };
+        return Err(DesktopError::CaptureUnavailable {
+            reason: "ID3D11DeviceContext::Map returned invalid dirty staging mapping".to_string(),
+        });
+    }
+
+    let frame = Arc::make_mut(&mut prev);
+    let expected = frame.bgra_pixels.len();
+    // SAFETY: `mapped.pData` covers `height * pitch` bytes and dirty rects are clamped to `(width, height)`.
+    unsafe {
+        let src_base = mapped.pData.cast::<u8>();
+        for r in dirty_rects {
+            let x0 = (r.left.max(0) as usize).min(width as usize);
+            let x1 = (r.right.max(0) as usize).min(width as usize);
+            let y0 = (r.top.max(0) as usize).min(height as usize);
+            let y1 = (r.bottom.max(0) as usize).min(height as usize);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let span_bytes = (x1 - x0) * 4;
+            let x_byte_off = x0 * 4;
+            for y in y0..y1 {
+                let dst_off = y * row_bytes + x_byte_off;
+                if dst_off + span_bytes <= expected {
+                    let src_row = std::slice::from_raw_parts(
+                        src_base.add(y * pitch + x_byte_off),
+                        span_bytes,
+                    );
+                    frame.bgra_pixels[dst_off..dst_off + span_bytes].copy_from_slice(src_row);
+                }
+            }
+        }
+        context.Unmap(&dst_res, 0);
+    }
+    Ok(prev)
 }
 
 fn copy_texture_to_cpu(

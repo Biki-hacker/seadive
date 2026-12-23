@@ -88,6 +88,9 @@ pub struct TaskRecord {
     pub created_at_ms: u64,
     pub completed_at_ms: Option<u64>,
     pub error: Option<String>,
+    /// Persisted v3 runtime telemetry (tokens, cache hits, stage timings, payload sizes).
+    #[serde(default)]
+    pub telemetry: TaskTelemetryRecord,
 }
 
 /// Stored executed action record (`SPEC.md` §12, §11.3).
@@ -122,6 +125,38 @@ pub struct TaskTelemetryRecord {
     pub total_encode_ms: u64,
     pub total_wire_bytes: u64,
     pub total_image_bytes: u64,
+}
+
+impl TaskTelemetryRecord {
+    /// Returns fraction of prompt tokens served from provider prefix cache (`0.0..=1.0`).
+    #[must_use]
+    pub fn cache_hit_ratio(&self) -> f64 {
+        if self.prompt_tokens == 0 {
+            0.0
+        } else {
+            (self.cached_tokens.min(self.prompt_tokens) as f64) / (self.prompt_tokens as f64)
+        }
+    }
+
+    /// Returns average LLM latency per executed turn in milliseconds.
+    #[must_use]
+    pub fn ms_per_turn(&self) -> f64 {
+        if self.turns_executed == 0 {
+            0.0
+        } else {
+            (self.total_llm_ms as f64) / (self.turns_executed as f64)
+        }
+    }
+
+    /// Returns an estimated task cost in USD using conservative flash-tier pricing
+    /// (`$0.30/1M` uncached input, `$0.03/1M` cached input, `$2.50/1M` output+reasoning).
+    #[must_use]
+    pub fn estimated_cost_usd(&self) -> f64 {
+        let uncached = self.prompt_tokens.saturating_sub(self.cached_tokens) as f64;
+        let cached = self.cached_tokens as f64;
+        let out = self.completion_tokens.saturating_add(self.reasoning_tokens) as f64;
+        (uncached * 0.30 + cached * 0.03 + out * 2.50) / 1_000_000.0
+    }
 }
 
 /// Complete persisted record of a task together with its actions and approvals.
@@ -744,7 +779,10 @@ impl MemoryStore {
     pub fn list_recent_tasks(&self, limit: usize) -> Result<Vec<TaskRecord>, MemoryError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare_cached(
-            "SELECT id, session_id, instruction, summary, final_state, created_at_ms, completed_at_ms, error
+            "SELECT id, session_id, instruction, summary, final_state, created_at_ms, completed_at_ms, error,
+                    turns_executed, model_name, prompt_tokens, cached_tokens, completion_tokens,
+                    reasoning_tokens, total_llm_ms, total_observe_ms, total_som_ms, total_encode_ms,
+                    total_wire_bytes, total_image_bytes
              FROM tasks
              ORDER BY created_at_ms DESC, id DESC
              LIMIT ?1",
@@ -761,7 +799,10 @@ impl MemoryStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let task = tx
             .prepare_cached(
-                "SELECT id, session_id, instruction, summary, final_state, created_at_ms, completed_at_ms, error
+                "SELECT id, session_id, instruction, summary, final_state, created_at_ms, completed_at_ms, error,
+                        turns_executed, model_name, prompt_tokens, cached_tokens, completion_tokens,
+                        reasoning_tokens, total_llm_ms, total_observe_ms, total_som_ms, total_encode_ms,
+                        total_wire_bytes, total_image_bytes
                  FROM tasks WHERE id = ?1",
             )?
             .query_row(params![task_id], map_task_row)
@@ -1318,6 +1359,24 @@ fn map_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
 fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
     let created: i64 = row.get(5)?;
     let completed: Option<i64> = row.get(6)?;
+    let opt_u64 = |idx: usize| -> rusqlite::Result<u64> {
+        Ok(row.get::<_, Option<i64>>(idx)?.map_or(0, from_sql_u64))
+    };
+    let telemetry = TaskTelemetryRecord {
+        started_at_ms: Some(from_sql_u64(created)),
+        turns_executed: opt_u64(8)? as usize,
+        model_name: row.get(9)?,
+        prompt_tokens: opt_u64(10)?,
+        cached_tokens: opt_u64(11)?,
+        completion_tokens: opt_u64(12)?,
+        reasoning_tokens: opt_u64(13)?,
+        total_llm_ms: opt_u64(14)?,
+        total_observe_ms: opt_u64(15)?,
+        total_som_ms: opt_u64(16)?,
+        total_encode_ms: opt_u64(17)?,
+        total_wire_bytes: opt_u64(18)?,
+        total_image_bytes: opt_u64(19)?,
+    };
     Ok(TaskRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -1327,6 +1386,7 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         created_at_ms: from_sql_u64(created),
         completed_at_ms: completed.map(from_sql_u64),
         error: row.get(7)?,
+        telemetry,
     })
 }
 
@@ -1435,7 +1495,10 @@ pub fn validate_workflow(
             let target_path = match &spec.step.action {
                 ActionKind::FsList { path }
                 | ActionKind::FsRead { path }
-                | ActionKind::FsDelete { path } => Some(path),
+                | ActionKind::FsDelete { path }
+                | ActionKind::FsMove { from: path, .. }
+                | ActionKind::FsCopy { from: path, .. }
+                | ActionKind::EditFile { path, .. } => Some(path),
                 _ => None,
             };
             if let Some(path) = target_path

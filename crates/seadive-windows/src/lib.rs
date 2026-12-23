@@ -3,6 +3,7 @@
 pub mod abort;
 pub mod apps;
 pub mod audio;
+pub mod clipboard;
 pub mod cpu;
 pub mod credentials;
 pub mod cursor;
@@ -12,6 +13,7 @@ pub mod drives;
 pub mod dwm;
 pub mod image;
 pub mod metrics;
+pub mod mmap;
 pub mod net;
 pub mod notch;
 pub mod ocr;
@@ -30,9 +32,12 @@ pub use apps::{
     sync_installed_app_version, warm_shell_caches,
 };
 pub use audio::{MicRecorder, encode_pcm16_wav, microphone_device_count};
+pub use clipboard::{ClipboardSwapGuard, read_clipboard_text, write_clipboard_text};
 pub use cpu::{
-    CpuTopology, HighResTimer, MmcssAudioGuard, cpu_topology, ort_p_core_thread_config,
-    pin_current_thread_to_p_cores, sleep_precise,
+    CpuTopology, HighResTimer, MmcssAudioGuard, OrtThreadConfig, cpu_brand_string, cpu_topology,
+    detect_cpu_isa_features, ort_affinity_id, ort_llc_thread_config, ort_p_core_thread_config,
+    physical_memory_bytes, pin_current_thread_to_p_cores, pin_current_thread_to_primary_p_core,
+    pin_current_thread_to_single_cpu_set, sleep_precise,
 };
 pub use cursor::{
     AgentCursorHandle, hide_agent_cursor, last_agent_cursor_pos, move_agent_cursor,
@@ -47,23 +52,27 @@ pub use dwm::{
 };
 pub use image::encode_frame_jpeg_bytes;
 pub use metrics::{ProcessResourceSnapshot, current_process_resources};
+pub use mmap::MappedFile;
 pub use net::is_tcp_port_listening_local;
 pub use notch::{
     NotchAction, NotchButton, NotchHandle, NotchHit, NotchLayout, NotchSnapshot, NotchStatus,
     apply_resize_drag, clamp_notch_window_pos, compute_notch_layout, default_notch_window_rect,
     hit_test_notch,
 };
-pub use ocr::{OcrLineResult, recognize_frame_text, recognize_frame_text_shared};
+pub use ocr::{
+    OcrLineResult, recognize_frame_region_shared, recognize_frame_text, recognize_frame_text_shared,
+};
 pub use overlay::{
     HighlightShape, OverlayAction, OverlayActions, OverlayArrow, OverlayCue, OverlayHandle,
     OverlayIntent, OverlayTarget, TypewriterReveal, choose_highlight_shape,
     compute_arrow_endpoints, compute_centered_callout_rect, compute_compact_callout_rect,
     poll_left_click_inside_rect,
 };
-pub use uia::UiaClient;
+pub use uia::{UiaClient, bump_uia_cache_epoch};
 pub use window::{
-    DesktopIconInfo, WinEventKind, WinEventWatcher, active_window, active_window_id, close_window,
-    cursor_position, enumerate_desktop_icons, enumerate_windows, find_taskbar_window, focus_window,
-    inspect_window, primary_monitor_rect, validate_window, wait_for_window_event,
-    window_bounds_state, window_capture_origin,
+    DesktopIconInfo, WinEventKind, WinEventWatcher, WindowArrangeMode, active_window,
+    active_window_id, arrange_window, close_window, cursor_position, enumerate_desktop_icons,
+    enumerate_windows, find_taskbar_window, focus_window, inspect_window, move_resize_window,
+    primary_monitor_rect, validate_window, wait_for_window_event, window_bounds_state,
+    window_capture_origin,
 };

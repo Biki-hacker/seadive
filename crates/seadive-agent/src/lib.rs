@@ -23,7 +23,8 @@ pub use observer::{
 };
 pub use orchestrator::{Orchestrator, TaskReport};
 pub use overlay::{
-    AgentEvent, AgentEventSink, LazyWindowsUiOverlaySink, UiOverlaySink, WindowsUiOverlaySink,
+    AgentEvent, AgentEventSink, LazyWindowsUiOverlaySink, ObserveStageTimings, StepExecTelemetry,
+    UiOverlaySink, WindowsUiOverlaySink,
 };
 pub use system::{
     FilesystemScope, FsEntry, LaunchedApp, ProcessResult, is_protected_system_path,

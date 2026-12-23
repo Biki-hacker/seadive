@@ -5,6 +5,7 @@
 
 pub mod controller;
 pub mod diagnostics;
+pub mod hw_profile;
 pub mod key_store;
 pub mod providers;
 pub mod updater;
@@ -21,6 +22,7 @@ pub use diagnostics::{
     build_vision_status_report, build_voice_status_report, format_user_error,
     persist_task_execution, run_native_benchmarks, transcribe_wav_file,
 };
+pub use hw_profile::{HardwareProfile, default_hw_profile_path, load_hw_profile, save_hw_profile};
 pub use key_store::{
     KeyStoreError, ProviderKeyMeta, add_provider_key, clear_provider_keys, delete_provider_key,
     list_enabled_api_keys, list_provider_keys, mask_api_key, move_provider_key,

@@ -401,6 +401,53 @@ fn list_workflows_batches_steps_for_multiple_workflows_in_order() {
 }
 
 #[test]
+fn task_telemetry_round_trips_through_list_and_detail_with_summary_metrics() {
+    let store = MemoryStore::open_in_memory().expect("in-memory sqlite opens");
+    let s = store.begin_session("ask", "{}").unwrap();
+    let tel = seadive_memory::TaskTelemetryRecord {
+        started_at_ms: Some(1_000),
+        turns_executed: 4,
+        model_name: Some("gemini-3.5-flash-lite".to_string()),
+        prompt_tokens: 1_000,
+        cached_tokens: 800,
+        completion_tokens: 100,
+        reasoning_tokens: 0,
+        total_llm_ms: 1_200,
+        total_observe_ms: 80,
+        total_som_ms: 40,
+        total_encode_ms: 20,
+        total_wire_bytes: 12_345,
+        total_image_bytes: 4_567,
+    };
+    let task_id = store
+        .record_task_execution_with_telemetry(
+            &s.id,
+            "check telemetry",
+            Some("ok"),
+            TaskState::Completed,
+            &[],
+            &[],
+            None,
+            Some(&tel),
+        )
+        .unwrap();
+
+    let listed = store.list_recent_tasks(5).unwrap();
+    assert_eq!(listed[0].telemetry.turns_executed, 4);
+    assert!((listed[0].telemetry.cache_hit_ratio() - 0.8).abs() < 1e-6);
+    assert!((listed[0].telemetry.ms_per_turn() - 300.0).abs() < 1e-6);
+    assert!(listed[0].telemetry.estimated_cost_usd() > 0.0);
+
+    let detail = store.get_task_detail(task_id).unwrap();
+    assert_eq!(
+        detail.task.telemetry.model_name.as_deref(),
+        Some("gemini-3.5-flash-lite")
+    );
+    assert_eq!(detail.task.telemetry.cached_tokens, 800);
+    assert_eq!(detail.task.telemetry.total_wire_bytes, 12_345);
+}
+
+#[test]
 fn recent_context_summaries_filters_completed_before_limit_and_end_session_is_idempotent() {
     let store = MemoryStore::open_in_memory().expect("in-memory sqlite opens");
     let s = store

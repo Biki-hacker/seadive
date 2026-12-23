@@ -9,22 +9,27 @@ use seadive_runtime::CancelToken;
 
 use crate::error::IntelligenceError;
 use crate::som::{
-    default_model_asset_path, download_binary_asset, is_valid_model_file, resolve_model_asset_path,
+    default_model_asset_path, download_binary_asset_verified, is_valid_model_file,
+    resolve_model_asset_path,
 };
-use crate::stt::{load_cpu_session_file, ort_cpu_environment, ort_err};
+use crate::stt::{load_cpu_session_file_mode, ort_cpu_environment, ort_err};
 
-/// Official Silero VAD ONNX release URL (`2,204,103` bytes / `2.10 MiB`, 16 kHz 512-sample chunks).
-pub const SILERO_VAD_DOWNLOAD_URL: &str =
-    "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx";
+/// Pinned Silero VAD v6.3 16 kHz opset-15 ONNX release URL (`1,250,932` bytes / `1.19 MiB`).
+/// Contains zero `If` control-flow nodes and cuts median end-of-speech delay near zero.
+pub const SILERO_VAD_DOWNLOAD_URL: &str = "https://raw.githubusercontent.com/snakers4/silero-vad/v6.3/src/silero_vad/data/silero_vad_16k_op15.onnx";
 
-/// Subdirectory under `<data_dir>/models/` storing `silero_vad.onnx`.
+/// Pinned SHA-256 hex digest for Silero VAD v6.3 `silero_vad_16k_op15.onnx`.
+pub const SILERO_VAD_SHA256: &str =
+    "59892301a48e373121ff29ef512598b4e5ff7ebba1a461e05d490fb3c21b354b";
+
+/// Subdirectory under `<data_dir>/models/` storing `silero_vad_16k_op15.onnx`.
 pub const SILERO_VAD_MODEL_DIR_NAME: &str = "silero-vad";
 
-/// Canonical ONNX filename for Silero VAD.
-pub const SILERO_VAD_MODEL_FILENAME: &str = "silero_vad.onnx";
+/// Canonical ONNX filename for pinned Silero VAD v6.3 16 kHz opset-15.
+pub const SILERO_VAD_MODEL_FILENAME: &str = "silero_vad_16k_op15.onnx";
 
-/// Minimum plausible byte size for a valid `silero_vad.onnx` download (`2.10 MiB` real).
-pub const SILERO_VAD_MIN_BYTES: u64 = 500_000;
+/// Minimum plausible byte size for a valid `silero_vad_16k_op15.onnx` download (`1.19 MiB` real).
+pub const SILERO_VAD_MIN_BYTES: u64 = 1_000_000;
 
 /// Audio chunk length expected by 16 kHz Silero VAD (`32 ms` = `512` samples).
 pub const VAD_CHUNK_SAMPLES: usize = 512;
@@ -58,6 +63,8 @@ pub struct VoiceActivityTracker {
     in_speech: bool,
     consecutive_speech: usize,
     consecutive_silence: usize,
+    active_frames: usize,
+    max_speech_frames: usize,
 }
 
 impl VoiceActivityTracker {
@@ -86,6 +93,9 @@ impl VoiceActivityTracker {
             in_speech: false,
             consecutive_speech: 0,
             consecutive_silence: 0,
+            active_frames: 0,
+            // Safety cap (~30.7 s @ 32 ms/frame) so sustained noise cannot grow memory unboundedly.
+            max_speech_frames: 960,
         }
     }
 
@@ -123,6 +133,7 @@ impl VoiceActivityTracker {
                 if self.consecutive_speech >= self.onset_frames {
                     self.in_speech = true;
                     self.consecutive_silence = 0;
+                    self.active_frames = self.onset_frames;
                     self.active_samples.clear();
                     self.drain_pre_roll_into_active();
                     self.active_samples.extend_from_slice(&self.onset_buf);
@@ -153,6 +164,13 @@ impl VoiceActivityTracker {
         }
 
         self.active_samples.extend_from_slice(samples);
+        self.active_frames = self.active_frames.saturating_add(1);
+        if self.active_frames >= self.max_speech_frames {
+            let completed = std::mem::take(&mut self.active_samples);
+            self.active_frames = 0;
+            self.reset();
+            return Some(VadEvent::UtteranceComplete(completed));
+        }
         if is_speech {
             self.consecutive_silence = 0;
             None
@@ -160,11 +178,18 @@ impl VoiceActivityTracker {
             self.consecutive_silence += 1;
             if self.consecutive_silence >= self.silence_frames {
                 let completed = std::mem::take(&mut self.active_samples);
+                self.active_frames = 0;
                 self.reset();
                 return Some(VadEvent::UtteranceComplete(completed));
             }
             None
         }
+    }
+
+    /// Returns the number of consecutive trailing silent frames observed during active speech.
+    #[must_use]
+    pub const fn consecutive_silence_frames(&self) -> usize {
+        self.consecutive_silence
     }
 
     fn drain_pre_roll_into_active(&mut self) {
@@ -261,7 +286,8 @@ impl SileroVadSession {
             });
         }
         let env = ort_cpu_environment()?;
-        let session = load_cpu_session_file(&env, model_path, 1)?;
+        // Fixed-shape 576-sample graph keeps `memory_pattern(true)` enabled.
+        let session = load_cpu_session_file_mode(&env, model_path, 1, true)?;
         Ok(Self {
             session,
             state: vec![0.0; VAD_STATE_LEN],
@@ -290,11 +316,11 @@ impl SileroVadSession {
         window[..VAD_CONTEXT_SAMPLES].copy_from_slice(&self.context);
         window[VAD_CONTEXT_SAMPLES..].copy_from_slice(samples_512);
 
-        let sr = [VAD_SAMPLE_RATE_HZ];
+        let sr = VAD_SAMPLE_RATE_HZ;
         let run_inputs = inputs![
             "input" => TensorRef::from_array_view(([1usize, VAD_CONTEXT_SAMPLES + VAD_CHUNK_SAMPLES], &window[..])).map_err(ort_err("silero input"))?,
             "state" => TensorRef::from_array_view(([2usize, 1, 128], self.state.as_slice())).map_err(ort_err("silero state"))?,
-            "sr" => TensorRef::from_array_view(([1usize], &sr[..])).map_err(ort_err("silero sr"))?,
+            "sr" => TensorRef::from_array_view(([] as [usize; 0], std::slice::from_ref(&sr))).map_err(ort_err("silero sr"))?,
         ];
         let outputs = self
             .session
@@ -367,16 +393,17 @@ pub fn resolve_silero_vad_model_path(data_dir: Option<&Path>) -> PathBuf {
     )
 }
 
-/// Downloads `silero_vad.onnx` (`2.10 MiB`) atomically to `dest_path` if missing.
+/// Downloads pinned Silero VAD v6.3 `silero_vad_16k_op15.onnx` (`1.19 MiB`) atomically with SHA-256 verification.
 pub async fn download_silero_vad_model(
     dest_path: &Path,
     cancel: &CancelToken,
 ) -> Result<PathBuf, IntelligenceError> {
-    download_binary_asset(
+    download_binary_asset_verified(
         SILERO_VAD_DOWNLOAD_URL,
         dest_path,
         SILERO_VAD_MIN_BYTES,
-        "silero_vad",
+        Some(SILERO_VAD_SHA256),
+        "silero_vad_16k_op15",
         cancel,
     )
     .await

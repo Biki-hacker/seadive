@@ -1060,6 +1060,7 @@ fn run_notch_thread(
             }
         };
 
+        crate::window::exclude_window_from_capture(hwnd);
         let _ = init_tx.send(Ok(hwnd.0 as isize));
 
         let mut msg = Default::default();

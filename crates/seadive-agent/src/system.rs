@@ -169,9 +169,10 @@ impl FilesystemScope {
                 // Verify ancestor/lexical containment first so out-of-scope paths
                 // always yield PermissionDenied rather than leaking existence.
                 let _ = self.validate_for_create(path)?;
+                let hint = self.sibling_entries_hint(path);
                 return Err(AgentError::Failure {
                     class: FailureClass::Fatal,
-                    detail: format!("cannot stat `{}`: {e}", path.display()),
+                    detail: format!("cannot stat `{}`: {e}{hint}", path.display()),
                 });
             }
             Err(e) => {
@@ -394,14 +395,142 @@ impl FilesystemScope {
         Ok(target)
     }
 
+    /// Replaces `old_text` with `new_text` inside an existing UTF-8 file strictly within scope.
+    /// When `replace_all` is `false`, requires exactly one match to prevent unintended edits.
+    pub fn edit_file(
+        &self,
+        path: &Path,
+        old_text: &str,
+        new_text: &str,
+        replace_all: bool,
+    ) -> Result<usize, AgentError> {
+        let target = self.validate_existing(path)?;
+        ensure_not_protected(&target)?;
+        let content = self.read_file(&target, 1024 * 1024)?;
+        let count = content.matches(old_text).count();
+        if count == 0 {
+            return Err(AgentError::Failure {
+                class: FailureClass::ValidationFailed,
+                detail: format!("old_text not found in `{}`", target.display()),
+            });
+        }
+        if !replace_all && count > 1 {
+            return Err(AgentError::Failure {
+                class: FailureClass::ValidationFailed,
+                detail: format!(
+                    "old_text matched {count} times in `{}`; provide more context or set replace_all=true",
+                    target.display()
+                ),
+            });
+        }
+        let updated = if replace_all {
+            content.replace(old_text, new_text)
+        } else {
+            content.replacen(old_text, new_text, 1)
+        };
+        std::fs::write(&target, updated)
+            .map_err(|e| friendly_io_error("editing file", &target, &e))?;
+        Ok(if replace_all { count } else { 1 })
+    }
+
     /// Moves/renames a file strictly within scope.
     pub fn move_file(&self, from: &Path, to: &Path) -> Result<PathBuf, AgentError> {
+        self.move_file_with_dirs(from, to, false)
+    }
+
+    /// Moves/renames a file strictly within scope, optionally creating missing destination dirs.
+    pub fn move_file_with_dirs(
+        &self,
+        from: &Path,
+        to: &Path,
+        create_dirs: bool,
+    ) -> Result<PathBuf, AgentError> {
         let src = self.validate_existing(from)?;
         ensure_not_protected(&src)?;
         let dst = self.validate_for_create(to)?;
         ensure_not_protected(&dst)?;
+        if path_starts_with_ci(&src, &dst) && path_starts_with_ci(&dst, &src) {
+            return Err(AgentError::Failure {
+                class: FailureClass::ValidationFailed,
+                detail: format!("source and destination are identical: `{}`", src.display()),
+            });
+        }
+        if create_dirs && let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| friendly_io_error("creating folder", parent, &e))?;
+        }
         std::fs::rename(&src, &dst).map_err(|e| friendly_io_error("moving file", &src, &e))?;
         Ok(dst)
+    }
+
+    /// Copies a file strictly within scope, optionally creating missing destination dirs.
+    pub fn copy_file(
+        &self,
+        from: &Path,
+        to: &Path,
+        create_dirs: bool,
+    ) -> Result<PathBuf, AgentError> {
+        let src = self.validate_existing(from)?;
+        ensure_not_protected(&src)?;
+        let dst = self.validate_for_create(to)?;
+        ensure_not_protected(&dst)?;
+        if path_starts_with_ci(&src, &dst) && path_starts_with_ci(&dst, &src) {
+            return Err(AgentError::Failure {
+                class: FailureClass::ValidationFailed,
+                detail: format!(
+                    "refusing to copy `{}` onto itself; choose a different destination path",
+                    src.display()
+                ),
+            });
+        }
+        if create_dirs && let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| friendly_io_error("creating folder", parent, &e))?;
+        }
+        let _ =
+            std::fs::copy(&src, &dst).map_err(|e| friendly_io_error("copying file", &src, &e))?;
+        Ok(dst)
+    }
+
+    fn sibling_entries_hint(&self, missing_path: &Path) -> String {
+        let Some(parent) = missing_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return String::new();
+        };
+        let Ok(canonical_parent) = std::fs::canonicalize(parent) else {
+            return String::new();
+        };
+        if !self.contains_canonical(&canonical_parent)
+            || is_protected_system_path(&canonical_parent)
+        {
+            return String::new();
+        }
+        let Ok(iter) = std::fs::read_dir(&canonical_parent) else {
+            return String::new();
+        };
+        let mut names: Vec<String> = iter
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                if is_protected_system_path(&p) {
+                    return None;
+                }
+                let mut name = entry.file_name().to_string_lossy().into_owned();
+                if p.is_dir() {
+                    name.push('/');
+                }
+                Some(name)
+            })
+            .collect();
+        if names.is_empty() {
+            return String::new();
+        }
+        names.sort_by_key(|a| a.to_ascii_lowercase());
+        names.truncate(8);
+        format!(
+            " (available in `{}`: {})",
+            display_clean_path(&canonical_parent),
+            names.join(", ")
+        )
     }
 
     /// Deletes a file strictly within scope.

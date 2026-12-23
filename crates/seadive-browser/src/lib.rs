@@ -89,7 +89,7 @@ pub struct BrowserTarget {
 }
 
 /// Compact interactive DOM control metadata extracted via CDP (`Runtime.evaluate`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DomElementInfo {
     pub selector: String,
     pub tag: String,
@@ -103,6 +103,9 @@ pub struct DomElementInfo {
     pub input_type: String,
     #[serde(default)]
     pub visible: bool,
+    /// Native CDP backend node identifier for Shadow DOM / cross-origin iframe actuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_dom_node_id: Option<i64>,
 }
 
 /// Active browser tab metadata, compact page/media summary, and visible interactive DOM controls.
@@ -243,6 +246,9 @@ pub struct CdpSession {
     saw_page_loaded: bool,
     network_events_enabled: bool,
     inflight_requests: HashSet<String>,
+    /// 0 = untried, 1 = `Runtime.addBinding("__seadiveDomPush")` active, 2 = unsupported (poll fallback).
+    dom_binding_state: u8,
+    dom_rev: u64,
 }
 
 impl CdpSession {
@@ -276,6 +282,8 @@ impl CdpSession {
             saw_page_loaded: false,
             network_events_enabled: false,
             inflight_requests: HashSet::new(),
+            dom_binding_state: 0,
+            dom_rev: 0,
         })
     }
 
@@ -283,6 +291,18 @@ impl CdpSession {
         match method {
             "Page.loadEventFired" | "Page.domContentEventFired" => {
                 self.saw_page_loaded = true;
+            }
+            "Runtime.bindingCalled" => {
+                let is_dom_push = params.and_then(|p| p.get("name")).and_then(Value::as_str)
+                    == Some("__seadiveDomPush");
+                if is_dom_push {
+                    let parsed = params
+                        .and_then(|p| p.get("payload"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    self.dom_rev = parsed.max(self.dom_rev.saturating_add(1));
+                }
             }
             "Network.requestWillBeSent" => {
                 let is_stream = params
@@ -447,6 +467,7 @@ impl CdpSession {
     ) -> Result<(), BrowserError> {
         validate_navigation_url(url)?;
         self.saw_page_loaded = false;
+        self.inflight_requests.clear();
         let nav = self
             .send_command(
                 "Page.navigate",
@@ -534,30 +555,36 @@ impl CdpSession {
                     match msg_res {
                         Ok(Some(Ok(Message::Text(text)))) => {
                             #[derive(Deserialize)]
-                            struct CdpNavParams<'a> {
-                                #[serde(default, rename = "frameId")]
-                                frame_id: Option<&'a str>,
-                            }
-                            #[derive(Deserialize)]
                             struct CdpNavEvent<'a> {
                                 #[serde(default)]
                                 method: Option<&'a str>,
                                 #[serde(default)]
-                                params: Option<CdpNavParams<'a>>,
+                                params: Option<Value>,
                             }
                             if let Ok(ev) = serde_json::from_str::<CdpNavEvent<'_>>(&text)
                                 && let Some(method) = ev.method
                             {
+                                let frame_id = ev
+                                    .params
+                                    .as_ref()
+                                    .and_then(|p| p.get("frameId"))
+                                    .and_then(Value::as_str);
                                 let matched = match method {
-                                    "Page.loadEventFired" | "Page.domContentEventFired" => true,
-                                    "Page.frameStoppedLoading" => {
-                                        nav_frame_id.as_deref().is_some_and(|fid| {
-                                            ev.params.as_ref().and_then(|p| p.frame_id) == Some(fid)
-                                        })
+                                    "Page.loadEventFired" | "Page.domContentEventFired" => {
+                                        frame_id.is_none()
+                                            || nav_frame_id.as_deref().is_none()
+                                            || frame_id == nav_frame_id.as_deref()
                                     }
-                                    _ => false,
+                                    "Page.frameStoppedLoading" => nav_frame_id
+                                        .as_deref()
+                                        .is_some_and(|fid| frame_id == Some(fid)),
+                                    _ => {
+                                        self.record_cdp_event(method, ev.params.as_ref());
+                                        false
+                                    }
                                 };
                                 if matched {
+                                    self.saw_page_loaded = true;
                                     break true;
                                 }
                             }
@@ -606,11 +633,20 @@ impl CdpSession {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let (state, marker) = raw.split_once('\n').unwrap_or((raw, ""));
-                    if !saw_change
-                        && (initial_marker.as_deref() != Some(marker)
-                            || marker.starts_with(url.trim_end_matches('/')))
-                    {
-                        saw_change = true;
+                    if !saw_change {
+                        let marker_url = marker.split_once('|').map_or(marker, |(u, _)| u);
+                        let norm_marker = marker_url.trim_end_matches('/');
+                        let norm_target = url.trim_end_matches('/');
+                        let initial_url = initial_marker.as_deref().map(|m| {
+                            m.split_once('|')
+                                .map_or(m, |(u, _)| u)
+                                .trim_end_matches('/')
+                        });
+                        if initial_marker.as_deref() != Some(marker)
+                            || (norm_marker == norm_target && initial_url != Some(norm_target))
+                        {
+                            saw_change = true;
+                        }
                     }
                     if (state == "complete" || state == "interactive") && saw_change {
                         return Ok(());
@@ -635,24 +671,56 @@ impl CdpSession {
         }
     }
 
-    /// Extracts trimmed text from the first DOM element matching `selector`.
+    /// Extracts trimmed text from the first DOM element matching `selector` (or `ax:<id>`).
     pub async fn extract_text(
         &mut self,
         selector: &str,
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<String, BrowserError> {
-        if selector.trim().is_empty() {
-            return Err(BrowserError::InvalidArgument {
-                reason: "selector must not be empty".to_string(),
-            });
+        if let Some(backend_id) = parse_ax_backend_node_id(selector) {
+            let resolved = self
+                .send_command(
+                    "DOM.resolveNode",
+                    serde_json::json!({ "backendNodeId": backend_id }),
+                    timeout,
+                    cancel,
+                )
+                .await?;
+            let object_id = resolved
+                .pointer("/object/objectId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| BrowserError::TargetNotFound {
+                    detail: format!("AX node `{selector}` could not be resolved"),
+                })?;
+            let res = self
+                .send_command(
+                    "Runtime.callFunctionOn",
+                    serde_json::json!({
+                        "objectId": object_id,
+                        "functionDeclaration": "function() { return (this.innerText ?? this.textContent ?? this.value ?? '').trim(); }",
+                        "returnByValue": true,
+                    }),
+                    timeout,
+                    cancel,
+                )
+                .await?;
+            check_eval_exception(&res, "extract_text")?;
+            return res
+                .pointer("/result/value")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .ok_or_else(|| BrowserError::TargetNotFound {
+                    detail: format!("AX node `{selector}` has no text"),
+                });
         }
+        validate_css_selector(selector)?;
         let quoted =
             serde_json::to_string(selector).map_err(|e| BrowserError::InvalidArgument {
                 reason: e.to_string(),
             })?;
         let expr = format!(
-            "(() => {{ const el = document.querySelector({quoted}); return el ? (el.innerText ?? el.textContent ?? '') : null; }})()"
+            "(() => {{ {QUERY_DEEP_NODE_JS} const el = queryDeepNode({quoted}); return el ? (el.innerText ?? el.textContent ?? '') : null; }})()"
         );
         let res = self
             .send_command(
@@ -672,16 +740,20 @@ impl CdpSession {
             })
     }
 
-    /// Clicks the center of the first DOM element matching `selector` via CDP Input events.
+    /// Clicks the center of the first DOM element matching `selector` via CDP Input events,
+    /// or selects `<option>` directly on its parent `<select>` when targeting a native option.
     pub async fn click_selector(
         &mut self,
         selector: &str,
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<(), BrowserError> {
-        let (x, y) = self
-            .locate_element_center(selector, timeout, cancel)
-            .await?;
+        let Some((x, y)) = self
+            .locate_or_select_element(selector, timeout, cancel)
+            .await?
+        else {
+            return Ok(());
+        };
         let batch = [
             (
                 "Input.dispatchMouseEvent",
@@ -718,7 +790,8 @@ impl CdpSession {
         Ok(())
     }
 
-    /// Focuses `selector` and inserts `text` via CDP `Input.insertText`.
+    /// Focuses `selector` and inserts `text` via CDP `Input.insertText` (or picks a matching
+    /// `<option>` and dispatches `input`/`change` when targeting a `<select>` element).
     pub async fn type_selector(
         &mut self,
         selector: &str,
@@ -726,17 +799,73 @@ impl CdpSession {
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<(), BrowserError> {
-        if selector.trim().is_empty() {
-            return Err(BrowserError::InvalidArgument {
-                reason: "selector must not be empty".to_string(),
-            });
+        if let Some(backend_id) = parse_ax_backend_node_id(selector) {
+            if self
+                .try_select_ax_option(backend_id, text, timeout, cancel)
+                .await?
+            {
+                return Ok(());
+            }
+            let _ = self
+                .send_command(
+                    "DOM.scrollIntoViewIfNeeded",
+                    serde_json::json!({ "backendNodeId": backend_id }),
+                    timeout,
+                    cancel,
+                )
+                .await;
+            self.send_command(
+                "DOM.focus",
+                serde_json::json!({ "backendNodeId": backend_id }),
+                timeout,
+                cancel,
+            )
+            .await?;
+            if text.is_empty() {
+                let batch = [
+                    (
+                        "Input.dispatchKeyEvent",
+                        serde_json::json!({ "type": "keyDown", "key": "Backspace", "windowsVirtualKeyCode": 8 }),
+                    ),
+                    (
+                        "Input.dispatchKeyEvent",
+                        serde_json::json!({ "type": "keyUp", "key": "Backspace", "windowsVirtualKeyCode": 8 }),
+                    ),
+                ];
+                self.send_command_batch(&batch, timeout, cancel).await?;
+            } else {
+                self.send_command(
+                    "Input.insertText",
+                    serde_json::json!({ "text": text }),
+                    timeout,
+                    cancel,
+                )
+                .await?;
+            }
+            return Ok(());
         }
+        validate_css_selector(selector)?;
         let quoted =
             serde_json::to_string(selector).map_err(|e| BrowserError::InvalidArgument {
                 reason: e.to_string(),
             })?;
+        let text_quoted =
+            serde_json::to_string(text).map_err(|e| BrowserError::InvalidArgument {
+                reason: e.to_string(),
+            })?;
         let expr = format!(
-            "(() => {{ const el = document.querySelector({quoted}); if (!el) return false; el.focus(); \
+            "(() => {{ {QUERY_DEEP_NODE_JS} const el = queryDeepNode({quoted}); if (!el) return false; \
+             if (el.tagName === 'SELECT') {{ \
+               const want = String({text_quoted}).trim().toLowerCase(); \
+               const opts = Array.from(el.options || []); \
+               const match = opts.find(o => o.value.toLowerCase() === want) || opts.find(o => (o.textContent || '').trim().toLowerCase() === want) || opts.find(o => (o.textContent || '').trim().toLowerCase().includes(want) || o.value.toLowerCase().includes(want)); \
+               if (!match) return false; \
+               el.value = match.value; \
+               el.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }})); \
+               el.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }})); \
+               return 'selected'; \
+             }} \
+             el.focus(); \
              if (typeof el.select === 'function') {{ try {{ el.select(); }} catch (e) {{}} }} \
              else if (el.isContentEditable) {{ const r = document.createRange(); r.selectNodeContents(el); \
              const s = window.getSelection(); if (s) {{ s.removeAllRanges(); s.addRange(r); }} }} \
@@ -751,10 +880,14 @@ impl CdpSession {
             )
             .await?;
         check_eval_exception(&res, "type_selector")?;
-        if res.pointer("/result/value").and_then(|v| v.as_bool()) != Some(true) {
-            return Err(BrowserError::TargetNotFound {
-                detail: format!("DOM input `{selector}` not found"),
-            });
+        match res.pointer("/result/value") {
+            Some(Value::String(s)) if s == "selected" => return Ok(()),
+            Some(Value::Bool(true)) => {}
+            _ => {
+                return Err(BrowserError::TargetNotFound {
+                    detail: format!("DOM input `{selector}` not found"),
+                });
+            }
         }
 
         if text.is_empty() {
@@ -781,23 +914,165 @@ impl CdpSession {
         Ok(())
     }
 
-    async fn locate_element_center(
+    async fn try_select_ax_option(
+        &mut self,
+        backend_id: i64,
+        text: &str,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<bool, BrowserError> {
+        let Ok(resolved) = self
+            .send_command(
+                "DOM.resolveNode",
+                serde_json::json!({ "backendNodeId": backend_id }),
+                timeout,
+                cancel,
+            )
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(object_id) = resolved.pointer("/object/objectId").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let res = self
+            .send_command(
+                "Runtime.callFunctionOn",
+                serde_json::json!({
+                    "objectId": object_id,
+                    "arguments": [{ "value": text }],
+                    "functionDeclaration": "function(val) { if (this.tagName !== 'SELECT') return false; const want = String(val).trim().toLowerCase(); const opts = Array.from(this.options || []); const m = opts.find(o => o.value.toLowerCase() === want) || opts.find(o => (o.textContent || '').trim().toLowerCase() === want) || opts.find(o => (o.textContent || '').trim().toLowerCase().includes(want) || o.value.toLowerCase().includes(want)); if (!m) return 'missing'; this.value = m.value; this.dispatchEvent(new Event('input', { bubbles: true, composed: true })); this.dispatchEvent(new Event('change', { bubbles: true, composed: true })); return true; }",
+                    "returnByValue": true,
+                }),
+                timeout,
+                cancel,
+            )
+            .await?;
+        check_eval_exception(&res, "try_select_ax_option")?;
+        match res.pointer("/result/value") {
+            Some(Value::Bool(true)) => Ok(true),
+            Some(Value::String(s)) if s == "missing" => Err(BrowserError::TargetNotFound {
+                detail: format!("option `{text}` not found in <select> ax:{backend_id}"),
+            }),
+            _ => Ok(false),
+        }
+    }
+
+    async fn try_click_ax_option(
+        &mut self,
+        backend_id: i64,
+        timeout: Duration,
+        cancel: &CancelToken,
+    ) -> Result<bool, BrowserError> {
+        let Ok(resolved) = self
+            .send_command(
+                "DOM.resolveNode",
+                serde_json::json!({ "backendNodeId": backend_id }),
+                timeout,
+                cancel,
+            )
+            .await
+        else {
+            return Ok(false);
+        };
+        let Some(object_id) = resolved.pointer("/object/objectId").and_then(Value::as_str) else {
+            return Ok(false);
+        };
+        let res = self
+            .send_command(
+                "Runtime.callFunctionOn",
+                serde_json::json!({
+                    "objectId": object_id,
+                    "functionDeclaration": "function() { if (this.tagName !== 'OPTION' || !this.parentElement || this.parentElement.tagName !== 'SELECT') return false; const p = this.parentElement; p.value = this.value; p.dispatchEvent(new Event('input', { bubbles: true, composed: true })); p.dispatchEvent(new Event('change', { bubbles: true, composed: true })); return true; }",
+                    "returnByValue": true,
+                }),
+                timeout,
+                cancel,
+            )
+            .await?;
+        Ok(res.pointer("/result/value").and_then(Value::as_bool) == Some(true))
+    }
+
+    async fn locate_or_select_element(
         &mut self,
         selector: &str,
         timeout: Duration,
         cancel: &CancelToken,
-    ) -> Result<(f64, f64), BrowserError> {
-        if selector.trim().is_empty() {
-            return Err(BrowserError::InvalidArgument {
-                reason: "selector must not be empty".to_string(),
-            });
+    ) -> Result<Option<(f64, f64)>, BrowserError> {
+        if let Some(backend_id) = parse_ax_backend_node_id(selector) {
+            let _ = self
+                .send_command(
+                    "DOM.scrollIntoViewIfNeeded",
+                    serde_json::json!({ "backendNodeId": backend_id }),
+                    timeout,
+                    cancel,
+                )
+                .await;
+            let model = match self
+                .send_command(
+                    "DOM.getBoxModel",
+                    serde_json::json!({ "backendNodeId": backend_id }),
+                    timeout,
+                    cancel,
+                )
+                .await
+            {
+                Ok(m) => m,
+                Err(err) => {
+                    if self
+                        .try_click_ax_option(backend_id, timeout, cancel)
+                        .await?
+                    {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
+            };
+            let quad = model
+                .pointer("/model/content")
+                .and_then(Value::as_array)
+                .filter(|q| q.len() >= 8)
+                .ok_or_else(|| BrowserError::TargetNotFound {
+                    detail: format!("AX node `{selector}` has no box model"),
+                })?;
+            let xs = [
+                quad[0].as_f64().unwrap_or(0.0),
+                quad[2].as_f64().unwrap_or(0.0),
+                quad[4].as_f64().unwrap_or(0.0),
+                quad[6].as_f64().unwrap_or(0.0),
+            ];
+            let ys = [
+                quad[1].as_f64().unwrap_or(0.0),
+                quad[3].as_f64().unwrap_or(0.0),
+                quad[5].as_f64().unwrap_or(0.0),
+                quad[7].as_f64().unwrap_or(0.0),
+            ];
+            let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if max_x <= min_x || max_y <= min_y {
+                return Err(BrowserError::TargetNotFound {
+                    detail: format!("AX node `{selector}` has empty geometry"),
+                });
+            }
+            return Ok(Some(((min_x + max_x) / 2.0, (min_y + max_y) / 2.0)));
         }
+        validate_css_selector(selector)?;
         let quoted =
             serde_json::to_string(selector).map_err(|e| BrowserError::InvalidArgument {
                 reason: e.to_string(),
             })?;
         let expr = format!(
-            "(() => {{ const el = document.querySelector({quoted}); if (!el) return null; let r = el.getBoundingClientRect(); if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); r = el.getBoundingClientRect(); }} if (r.width <= 0 || r.height <= 0) return null; return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }}; }})()"
+            "(() => {{ {QUERY_DEEP_JS} const hit = queryDeep({quoted}); if (!hit) return null; const el = hit.el; \
+             if (el.tagName === 'OPTION' && el.parentElement && el.parentElement.tagName === 'SELECT') {{ \
+               const p = el.parentElement; p.value = el.value; \
+               p.dispatchEvent(new Event('input', {{ bubbles: true, composed: true }})); \
+               p.dispatchEvent(new Event('change', {{ bubbles: true, composed: true }})); \
+               return {{ selected: true }}; \
+             }} \
+             let r = el.getBoundingClientRect(); if (r.top + hit.oy < 0 || r.left + hit.ox < 0 || r.bottom + hit.oy > window.innerHeight || r.right + hit.ox > window.innerWidth) {{ el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }}); r = el.getBoundingClientRect(); }} \
+             if (r.width <= 0 || r.height <= 0) return null; return {{ x: hit.ox + r.left + r.width / 2, y: hit.oy + r.top + r.height / 2 }}; }})()"
         );
         let res = self
             .send_command(
@@ -809,10 +1084,17 @@ impl CdpSession {
             .await?;
         check_eval_exception(&res, "locate_element_center")?;
 
+        if res
+            .pointer("/result/value/selected")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Ok(None);
+        }
         let x = res.pointer("/result/value/x").and_then(|v| v.as_f64());
         let y = res.pointer("/result/value/y").and_then(|v| v.as_f64());
         match (x, y) {
-            (Some(px), Some(py)) => Ok((px, py)),
+            (Some(px), Some(py)) => Ok(Some((px, py))),
             _ => Err(BrowserError::TargetNotFound {
                 detail: format!("DOM element `{selector}` not found or has no geometry"),
             }),
@@ -826,21 +1108,19 @@ impl CdpSession {
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<seadive_core::Rect, BrowserError> {
-        if selector.trim().is_empty() {
-            return Err(BrowserError::InvalidArgument {
-                reason: "selector must not be empty".to_string(),
-            });
-        }
+        validate_css_selector(selector)?;
         let quoted =
             serde_json::to_string(selector).map_err(|e| BrowserError::InvalidArgument {
                 reason: format!("invalid CSS selector `{selector}`: {e}"),
             })?;
         let expression = format!(
             "(() => {{\
-                const el = document.querySelector({quoted});\
-                if (!el) return null;\
+                {QUERY_DEEP_JS}\
+                const hit = queryDeep({quoted});\
+                if (!hit) return null;\
+                const el = hit.el;\
                 let r = el.getBoundingClientRect();\
-                if (r.top < 0 || r.left < 0 || r.bottom > window.innerHeight || r.right > window.innerWidth) {{\
+                if (r.top + hit.oy < 0 || r.left + hit.ox < 0 || r.bottom + hit.oy > window.innerHeight || r.right + hit.ox > window.innerWidth) {{\
                     el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});\
                     r = el.getBoundingClientRect();\
                 }}\
@@ -849,10 +1129,10 @@ impl CdpSession {
                 const border = Math.max(0, (window.outerWidth - window.innerWidth) / 2);\
                 const topChrome = Math.max(0, window.outerHeight - window.innerHeight - border);\
                 return {{\
-                    left: Math.round((window.screenX + border + r.left) * dpr),\
-                    top: Math.round((window.screenY + topChrome + r.top) * dpr),\
-                    right: Math.round((window.screenX + border + r.right) * dpr),\
-                    bottom: Math.round((window.screenY + topChrome + r.bottom) * dpr)\
+                    left: Math.round((window.screenX + border + hit.ox + r.left) * dpr),\
+                    top: Math.round((window.screenY + topChrome + hit.oy + r.top) * dpr),\
+                    right: Math.round((window.screenX + border + hit.ox + r.right) * dpr),\
+                    bottom: Math.round((window.screenY + topChrome + hit.oy + r.bottom) * dpr)\
                 }};\
             }})()"
         );
@@ -920,38 +1200,56 @@ impl CdpSession {
             r#"(() => {{
   const cap = {cap};
   const esc = (s) => CSS.escape(s);
-  const attrCounts = Object.create(null);
-  const getAttrCounts = (attr) => {{
-    let m = attrCounts[attr];
+  const roots = [];
+  const collectRoots = (root, ox, oy) => {{
+    roots.push({{ root, ox, oy }});
+    for (const n of root.querySelectorAll('*')) {{
+      if (n.shadowRoot) collectRoots(n.shadowRoot, ox, oy);
+      if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {{
+        try {{
+          if (n.contentDocument) {{
+            const fr = n.getBoundingClientRect();
+            collectRoots(n.contentDocument, ox + fr.left, oy + fr.top);
+          }}
+        }} catch {{}}
+      }}
+    }}
+  }};
+  collectRoots(document, 0, 0);
+  const countMaps = new WeakMap();
+  const getAttrCounts = (root, attr) => {{
+    let perRoot = countMaps.get(root);
+    if (!perRoot) {{ perRoot = Object.create(null); countMaps.set(root, perRoot); }}
+    let m = perRoot[attr];
     if (!m) {{
       m = new Map();
-      for (const n of document.querySelectorAll('[' + attr + ']')) {{
+      for (const n of root.querySelectorAll('[' + attr + ']')) {{
         const v = n.getAttribute(attr);
         if (v) m.set(v, (m.get(v) || 0) + 1);
       }}
-      attrCounts[attr] = m;
+      perRoot[attr] = m;
     }}
     return m;
   }};
-  const attrSel = (attr, val) => {{
+  const attrSel = (root, attr, val) => {{
     if (!val) return null;
-    if (getAttrCounts(attr).get(val) !== 1) return null;
+    if (getAttrCounts(root, attr).get(val) !== 1) return null;
     return '[' + attr + '=' + JSON.stringify(val) + ']';
   }};
-  const buildSelector = (el) => {{
+  const buildSelector = (el, root) => {{
     if (el.id) {{
       const s = '#' + esc(el.id);
-      if (getAttrCounts('id').get(el.id) === 1 && document.getElementById(el.id) === el) return s;
+      if (getAttrCounts(root, 'id').get(el.id) === 1 && (root.getElementById ? root.getElementById(el.id) : root.querySelector(s)) === el) return s;
     }}
     for (const attr of ['data-identifier', 'name', 'aria-label', 'placeholder', 'data-tooltip', 'gh']) {{
-      const s = attrSel(attr, el.getAttribute(attr));
+      const s = attrSel(root, attr, el.getAttribute(attr));
       if (s) return s;
     }}
     const role = el.getAttribute('role');
     const aria = el.getAttribute('aria-label');
     if (role && aria) {{
       const s = el.tagName.toLowerCase() + '[role=' + JSON.stringify(role) + '][aria-label=' + JSON.stringify(aria) + ']';
-      try {{ if (document.querySelector(s) === el) return s; }} catch {{}}
+      try {{ if (root.querySelector(s) === el) return s; }} catch {{}}
     }}
     const parts = [];
     let cur = el;
@@ -969,7 +1267,7 @@ impl CdpSession {
       cur = cur.parentElement;
     }}
     const full = parts.join(' > ');
-    try {{ return document.querySelector(full) === el ? full : null; }} catch {{ return null; }}
+    try {{ return root.querySelector(full) === el ? full : null; }} catch {{ return null; }}
   }};
   const isElemVisible = (el) => {{
     if (typeof el.checkVisibility === 'function') {{
@@ -978,12 +1276,12 @@ impl CdpSession {
     const style = window.getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden';
   }};
-  const toItem = (el) => {{
-    const selector = buildSelector(el);
+  const toItem = (el, root) => {{
+    const selector = buildSelector(el, root);
     if (!selector) return null;
     const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('data-tooltip') || el.getAttribute('name') || el.getAttribute('data-identifier') || '').trim().slice(0, 80);
     const isPassword = el.tagName === 'INPUT' && ((el.type || '').toLowerCase() === 'password' || /password|cc-/.test((el.getAttribute('autocomplete') || '').toLowerCase()));
-    const rawText = isPassword ? '' : (el.value || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const rawText = isPassword ? '' : (el.tagName === 'SELECT' ? (el.value + ' [' + Array.from(el.options || []).map(o => o.value || o.text).slice(0, 8).join('|') + ']') : (el.value || el.innerText || el.textContent || '')).replace(/\s+/g, ' ').trim().slice(0, 80);
     return {{
       selector,
       tag: el.tagName.toLowerCase(),
@@ -1000,27 +1298,30 @@ impl CdpSession {
   const offView = [];
   const vw = window.innerWidth || 0;
   const vh = window.innerHeight || 0;
-  for (const el of document.querySelectorAll(query)) {{
+  for (const {{ root, ox, oy }} of roots) {{
     if (inView.length >= cap) break;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 1 || r.height <= 1) continue;
-    const visibleInViewport = r.bottom > 0 && r.right > 0 && r.top < vh && r.left < vw;
-    if (!visibleInViewport && offView.length >= cap) continue;
-    const isStandard = el.matches(stdQuery);
-    if (!isStandard && (r.width > 420 || r.height > 140 || el.children.length > 4)) continue;
-    if (!isElemVisible(el)) continue;
-    if (visibleInViewport) {{
-      const item = toItem(el);
-      if (item) inView.push(item);
-    }} else {{
-      offView.push(el);
+    for (const el of root.querySelectorAll(query)) {{
+      if (inView.length >= cap) break;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 1 || r.height <= 1) continue;
+      const visibleInViewport = r.bottom + oy > 0 && r.right + ox > 0 && r.top + oy < vh && r.left + ox < vw;
+      if (!visibleInViewport && offView.length >= cap) continue;
+      const isStandard = el.matches(stdQuery);
+      if (!isStandard && (r.width > 420 || r.height > 140 || el.children.length > 4)) continue;
+      if (!isElemVisible(el)) continue;
+      if (visibleInViewport) {{
+        const item = toItem(el, root);
+        if (item) inView.push(item);
+      }} else {{
+        offView.push({{ el, root }});
+      }}
     }}
   }}
   const out = inView.length >= cap ? inView.slice(0, cap) : inView.slice();
   if (out.length < cap) {{
-    for (const el of offView) {{
+    for (const {{ el, root }} of offView) {{
       if (out.length >= cap) break;
-      const item = toItem(el);
+      const item = toItem(el, root);
       if (item) out.push(item);
     }}
   }}
@@ -1107,10 +1408,25 @@ impl CdpSession {
             #[serde(default)]
             page_state: Option<String>,
         }
-        let parsed: RawDomPayload =
+        let mut parsed: RawDomPayload =
             serde_json::from_value(raw_val).map_err(|e| BrowserError::ProtocolError {
                 detail: format!("invalid DOM inspection payload: {e}"),
             })?;
+        // Supplement JS selector extraction with CDP `Accessibility.getFullAXTree` so Shadow DOM
+        // and cross-origin iframe interactive controls are discovered via native `backendDOMNodeId`.
+        if parsed.elements.len() < cap
+            && let Ok(ax_res) = self
+                .send_command(
+                    "Accessibility.getFullAXTree",
+                    serde_json::json!({}),
+                    timeout.min(Duration::from_millis(350)),
+                    cancel,
+                )
+                .await
+            && let Some(nodes) = ax_res.get("nodes").and_then(Value::as_array)
+        {
+            append_ax_tree_elements(&mut parsed.elements, nodes, cap);
+        }
         let state = parsed
             .page_state
             .map(|s| s.trim().to_string())
@@ -1118,31 +1434,88 @@ impl CdpSession {
         Ok((parsed.elements, state))
     }
 
-    /// Installs an idempotent task-scoped `MutationObserver` and returns `(revision, signature)`.
+    /// Installs an idempotent task-scoped `MutationObserver` (plus CDP `Runtime.addBinding` push
+    /// channel when supported) and returns `(revision, signature)`.
     pub async fn read_dom_change_marker(
         &mut self,
         timeout: Duration,
         cancel: &CancelToken,
     ) -> Result<(u64, String), BrowserError> {
+        if self.dom_binding_state == 0 {
+            let bind_res = self
+                .send_command(
+                    "Runtime.addBinding",
+                    serde_json::json!({ "name": "__seadiveDomPush" }),
+                    timeout.min(Duration::from_millis(250)),
+                    cancel,
+                )
+                .await;
+            self.dom_binding_state = if bind_res.is_ok() { 1 } else { 2 };
+        }
         const EXPR: &str = r#"(() => {
-  if (!window.__seadiveDomObs && document.documentElement && typeof MutationObserver === 'function') {
-    window.__seadiveDomRev = 1;
-    const obs = new MutationObserver(() => { window.__seadiveDomRev = (window.__seadiveDomRev || 0) + 1; });
-    obs.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ['disabled', 'hidden', 'open', 'aria-expanded', 'aria-selected', 'aria-checked', 'aria-hidden', 'value', 'href', 'src', 'data-state']
-    });
-    window.__seadiveDomObs = obs;
-  } else if (typeof window.__seadiveDomRev !== 'number') {
-    window.__seadiveDomRev = 1;
+  if (typeof window.__seadiveDomRev !== 'number') window.__seadiveDomRev = 1;
+  const bump = () => {
+    window.__seadiveDomRev = (window.__seadiveDomRev || 0) + 1;
+    if (typeof window.__seadiveDomPush === 'function') {
+      try { window.__seadiveDomPush(String(window.__seadiveDomRev)); } catch {}
+    }
+  };
+  if (!window.__seadiveDomObs && typeof MutationObserver === 'function') {
+    window.__seadiveDomObs = new MutationObserver(bump);
+  }
+  if (!window.__seadiveDomObsRoots) {
+    window.__seadiveDomObsRoots = new WeakSet();
+  }
+  const roots = [];
+  const collectRoots = (root) => {
+    roots.push(root);
+    if (!window.__seadiveDomObsRoots.has(root)) {
+      window.__seadiveDomObsRoots.add(root);
+      const target = root.nodeType === 9 ? (root.documentElement || root) : root;
+      if (window.__seadiveDomObs && target) {
+        try {
+          window.__seadiveDomObs.observe(target, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ['disabled', 'hidden', 'open', 'aria-expanded', 'aria-selected', 'aria-checked', 'aria-hidden', 'value', 'checked', 'selected', 'href', 'src', 'data-state']
+          });
+        } catch {}
+      }
+      if (typeof root.addEventListener === 'function') {
+        try { root.addEventListener('input', bump, true); } catch {}
+        try { root.addEventListener('change', bump, true); } catch {}
+      }
+    }
+    for (const n of root.querySelectorAll('*')) {
+      if (n.shadowRoot) collectRoots(n.shadowRoot);
+      if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') {
+        try { if (n.contentDocument) collectRoots(n.contentDocument); } catch {}
+      }
+    }
+  };
+  collectRoots(document);
+  let n = 0;
+  let formSig = '';
+  let textLen = 0;
+  for (const r of roots) {
+    n += r.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="dialog"],dialog[open]').length;
+    if (r.nodeType === 9 && r.body && r.body.innerText) textLen += r.body.innerText.length;
+    if (formSig.length < 512) {
+      for (const f of r.querySelectorAll('select,input,textarea')) {
+        if (formSig.length >= 512) break;
+        const t = (f.type || '').toLowerCase();
+        if (t === 'password') continue;
+        const v = (t === 'checkbox' || t === 'radio') ? (f.checked ? '1' : '0') : String(f.value || '').slice(0, 24);
+        const si = f.tagName === 'SELECT' ? String(f.selectedIndex) : '';
+        formSig += (f.id || f.name || f.tagName) + '=' + v + ':' + si + ';';
+      }
+    }
   }
   const active = document.activeElement;
   const activeDesc = active ? (active.tagName + ':' + (active.id || '') + ':' + String((active.value || '').length)) : '';
-  const n = document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="dialog"],dialog[open]').length;
-  const sig = (location.href || '') + '|' + (document.title || '') + '|' + n + '|' + ((document.body && document.body.innerText ? document.body.innerText.length : 0)) + '|' + activeDesc;
+  const sig = (location.href || '') + '|' + (document.title || '') + '|' + n + '|' + textLen + '|' + activeDesc + '|' + formSig;
   return { rev: window.__seadiveDomRev, sig };
 })()"#;
         let res = self
@@ -1158,16 +1531,17 @@ impl CdpSession {
             .pointer("/result/value/rev")
             .and_then(Value::as_u64)
             .unwrap_or(0);
+        self.dom_rev = self.dom_rev.max(rev);
         let sig = res
             .pointer("/result/value/sig")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        Ok((rev, sig))
+        Ok((self.dom_rev, sig))
     }
 
-    /// Waits until the page's `MutationObserver` revision or semantic DOM signature differs from
-    /// `(since_rev, since_sig)`.
+    /// Waits until the page's `MutationObserver` pushes a revision bump via `Runtime.addBinding`
+    /// (0 ms push latency, zero polling traffic), falling back to adaptive polling if unsupported.
     pub async fn wait_for_dom_change(
         &mut self,
         since_rev: u64,
@@ -1176,6 +1550,54 @@ impl CdpSession {
         cancel: &CancelToken,
     ) -> Result<(u64, String), BrowserError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        if self.dom_binding_state == 1 {
+            if self.dom_rev != since_rev {
+                return Ok((self.dom_rev, since_sig.to_string()));
+            }
+            // Wait for push `Runtime.bindingCalled` (0 ms latency, zero polling traffic) in a bounded
+            // window so targets that silently ignore `addBinding` still fall back smoothly.
+            let push_deadline =
+                (tokio::time::Instant::now() + Duration::from_millis(120)).min(deadline);
+            while tokio::time::Instant::now() < push_deadline {
+                let remaining =
+                    push_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let msg_res = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(BrowserError::Cancelled),
+                    res = tokio::time::timeout(remaining, self.stream.next()) => res,
+                };
+                match msg_res {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        if let Ok(ev) = serde_json::from_str::<Value>(&text)
+                            && let Some(method) = ev.get("method").and_then(Value::as_str)
+                        {
+                            self.record_cdp_event(method, ev.get("params"));
+                            if self.dom_rev != since_rev {
+                                return Ok((self.dom_rev, since_sig.to_string()));
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(_))) => continue,
+                    Err(_) => break,
+                    Ok(Some(Err(e))) => {
+                        return Err(BrowserError::CdpUnavailable {
+                            detail: e.to_string(),
+                        });
+                    }
+                    Ok(None) => {
+                        return Err(BrowserError::CdpUnavailable {
+                            detail: "CDP socket closed".to_string(),
+                        });
+                    }
+                }
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(BrowserError::Timeout {
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+        }
         let mut delay_ms = 15u64;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1708,4 +2130,127 @@ pub async fn close_browser_target(
         });
     }
     Ok(())
+}
+
+const QUERY_DEEP_NODE_JS: &str = "const queryDeepNode = (sel, root = document) => { const direct = root.querySelector(sel); if (direct) return direct; for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const hit = queryDeepNode(sel, n.shadowRoot); if (hit) return hit; } if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') { try { if (n.contentDocument) { const hit = queryDeepNode(sel, n.contentDocument); if (hit) return hit; } } catch {} } } return null; };";
+const QUERY_DEEP_JS: &str = "const queryDeep = (sel, root = document, ox = 0, oy = 0) => { const direct = root.querySelector(sel); if (direct) return { el: direct, ox, oy }; for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) { const hit = queryDeep(sel, n.shadowRoot, ox, oy); if (hit) return hit; } if (n.tagName === 'IFRAME' || n.tagName === 'FRAME') { try { const doc = n.contentDocument; if (doc) { const fr = n.getBoundingClientRect(); const hit = queryDeep(sel, doc, ox + fr.left, oy + fr.top); if (hit) return hit; } } catch {} } } return null; };";
+
+fn validate_css_selector(selector: &str) -> Result<(), BrowserError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(BrowserError::InvalidArgument {
+            reason: "selector must not be empty".to_string(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_playwright = lower.contains(":has-text(")
+        || lower.contains(":text(")
+        || lower.contains(":text-is(")
+        || lower.contains(":text-matches(")
+        || lower.starts_with("text=")
+        || lower.starts_with("xpath=")
+        || lower.starts_with("css=")
+        || lower.starts_with("role=");
+    if is_playwright {
+        return Err(BrowserError::InvalidArgument {
+            reason: format!(
+                "unsupported non-CSS selector `{trimmed}`; use a standard CSS selector or `ax:<id>` from DOM"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn parse_ax_backend_node_id(selector: &str) -> Option<i64> {
+    selector.trim().strip_prefix("ax:")?.parse::<i64>().ok()
+}
+
+fn append_ax_tree_elements(out: &mut Vec<DomElementInfo>, nodes: &[Value], cap: usize) {
+    let mut seen_names: HashSet<String> = out
+        .iter()
+        .map(|e| {
+            let label = if !e.label.is_empty() {
+                &e.label
+            } else {
+                &e.text
+            };
+            format!(
+                "{}|{}",
+                e.role.to_ascii_lowercase(),
+                label.to_ascii_lowercase()
+            )
+        })
+        .collect();
+
+    for node in nodes {
+        if out.len() >= cap {
+            break;
+        }
+        if node.get("ignored").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let role = node
+            .pointer("/role/value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            role.as_str(),
+            "button"
+                | "link"
+                | "textbox"
+                | "searchbox"
+                | "combobox"
+                | "checkbox"
+                | "radio"
+                | "switch"
+                | "tab"
+                | "menuitem"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "option"
+                | "slider"
+                | "spinbutton"
+                | "treeitem"
+        ) {
+            continue;
+        }
+        let Some(backend_id) = node.get("backendDOMNodeId").and_then(Value::as_i64) else {
+            continue;
+        };
+        let name = node
+            .pointer("/name/value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let val = node
+            .pointer("/value/value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if name.is_empty() && val.is_empty() {
+            continue;
+        }
+        let key = format!("{role}|{}", name.to_ascii_lowercase());
+        if !name.is_empty() && !seen_names.insert(key) {
+            continue;
+        }
+        let tag = match role.as_str() {
+            "button" => "button",
+            "link" => "a",
+            "textbox" | "searchbox" | "checkbox" | "radio" => "input",
+            "combobox" => "select",
+            _ => "div",
+        };
+        out.push(DomElementInfo {
+            selector: format!("ax:{backend_id}"),
+            tag: tag.to_string(),
+            role,
+            label: name.chars().take(80).collect(),
+            text: val.chars().take(80).collect(),
+            input_type: String::new(),
+            visible: true,
+            backend_dom_node_id: Some(backend_id),
+        });
+    }
 }

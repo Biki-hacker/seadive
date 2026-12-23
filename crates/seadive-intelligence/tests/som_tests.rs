@@ -26,6 +26,7 @@ fn fuse_som_marks_deduplicates_overlaps_sorts_and_redacts() {
             },
             is_enabled: true,
             has_focus: false,
+            ..Default::default()
         },
         CompactElement {
             id: None,
@@ -41,6 +42,7 @@ fn fuse_som_marks_deduplicates_overlaps_sorts_and_redacts() {
             },
             is_enabled: true,
             has_focus: false,
+            ..Default::default()
         },
     ];
 
@@ -137,6 +139,7 @@ fn paint_som_marks_draws_border_and_badge_without_panicking_on_clip() {
                 },
                 is_enabled: true,
                 has_focus: false,
+                ..Default::default()
             },
             CompactElement {
                 id: None,
@@ -152,6 +155,7 @@ fn paint_som_marks_draws_border_and_badge_without_panicking_on_clip() {
                 },
                 is_enabled: true,
                 has_focus: false,
+                ..Default::default()
             },
         ],
         &[],

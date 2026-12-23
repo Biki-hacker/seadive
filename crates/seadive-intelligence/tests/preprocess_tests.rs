@@ -43,6 +43,7 @@ fn preprocess_detects_annotation_intents_and_enforces_annotate_screen() {
             },
             is_enabled: true,
             has_focus: false,
+            ..Default::default()
         },
         CompactElement {
             id: None,
@@ -58,6 +59,7 @@ fn preprocess_detects_annotation_intents_and_enforces_annotate_screen() {
             },
             is_enabled: true,
             has_focus: false,
+            ..Default::default()
         },
     ];
 
@@ -199,6 +201,7 @@ fn preprocess_suppresses_vision_when_confident_uia_target_matches_without_visual
         },
         is_enabled: true,
         has_focus: false,
+        ..Default::default()
     }];
     let som = vec![CompactSomMark {
         id: 1,
@@ -282,6 +285,7 @@ fn benchmark_preprocess_prompt_latency() {
             },
             is_enabled: true,
             has_focus: i == 97,
+            ..Default::default()
         })
         .collect();
     let som: Vec<CompactSomMark> = (0..48)
@@ -524,6 +528,7 @@ fn ground_prompt_boosts_type_region_synonyms_quotes_and_enforces_forbidden_tools
             },
             is_enabled: true,
             has_focus: false,
+            ..Default::default()
         },
         CompactElement {
             id: None,
@@ -539,6 +544,7 @@ fn ground_prompt_boosts_type_region_synonyms_quotes_and_enforces_forbidden_tools
             },
             is_enabled: true,
             has_focus: false,
+            ..Default::default()
         },
     ];
     let sections = vec![UiSection {

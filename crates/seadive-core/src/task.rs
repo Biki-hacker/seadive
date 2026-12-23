@@ -506,6 +506,20 @@ pub enum MouseButtonKind {
     Middle,
 }
 
+/// Deterministic native window arrangement mode for [`ActionKind::WindowArrange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowArrangeKind {
+    Minimize,
+    Maximize,
+    Restore,
+    SnapLeft,
+    SnapRight,
+    SnapTop,
+    SnapBottom,
+    Center,
+}
+
 /// Explicitly typed target without silent conversion between target representations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -710,6 +724,39 @@ pub enum ActionKind {
     FsDelete {
         path: PathBuf,
     },
+    /// Moves/renames a file strictly within authorized roots.
+    FsMove {
+        from: PathBuf,
+        to: PathBuf,
+        #[serde(default)]
+        create_dirs: bool,
+    },
+    /// Copies a file strictly within authorized roots.
+    FsCopy {
+        from: PathBuf,
+        to: PathBuf,
+        #[serde(default)]
+        create_dirs: bool,
+    },
+    /// Surgical search-and-replace edit inside an authorized UTF-8 file (zero-pixel Tier 1).
+    EditFile {
+        path: PathBuf,
+        old_text: String,
+        new_text: String,
+        #[serde(default)]
+        replace_all: bool,
+    },
+    /// Reads plain Unicode text from the Windows clipboard.
+    ClipboardRead,
+    /// Writes plain Unicode text to the Windows clipboard.
+    ClipboardWrite {
+        text: String,
+    },
+    /// Deterministically minimizes, maximizes, restores, centers, or snaps a window via Win32.
+    WindowArrange {
+        window: WindowId,
+        mode: WindowArrangeKind,
+    },
     RunProcess {
         executable: String,
         #[serde(default)]
@@ -759,11 +806,13 @@ impl ActionKind {
             | Self::Wait { .. }
             | Self::FsList { .. }
             | Self::FsRead { .. }
+            | Self::ClipboardRead
             | Self::BrowserExtract { .. }
             | Self::AnnotateScreen { .. } => PermissionClass::Read,
-            Self::FocusWindow { .. } | Self::BrowserNavigate { .. } | Self::MoveMouse { .. } => {
-                PermissionClass::Reversible
-            }
+            Self::FocusWindow { .. }
+            | Self::WindowArrange { .. }
+            | Self::BrowserNavigate { .. }
+            | Self::MoveMouse { .. } => PermissionClass::Reversible,
             Self::LaunchApp { args, .. } if args.is_empty() => PermissionClass::Reversible,
             Self::LaunchApp { .. }
             | Self::Click { .. }
@@ -779,6 +828,10 @@ impl ActionKind {
             | Self::SetControlValue { .. }
             | Self::SelectControlItem { .. }
             | Self::FsWrite { .. }
+            | Self::FsMove { .. }
+            | Self::FsCopy { .. }
+            | Self::EditFile { .. }
+            | Self::ClipboardWrite { .. }
             | Self::RunProcess { .. }
             | Self::BrowserClick { .. }
             | Self::BrowserType { .. } => PermissionClass::Modifying,
@@ -795,11 +848,13 @@ impl ActionKind {
                 | Self::LookAtRegion { .. }
                 | Self::Wait { .. }
                 | Self::FocusWindow { .. }
+                | Self::WindowArrange { .. }
                 | Self::MoveMouse { .. }
                 | Self::SetControlValue { .. }
                 | Self::SelectControlItem { .. }
                 | Self::FsList { .. }
                 | Self::FsRead { .. }
+                | Self::ClipboardRead
                 | Self::BrowserExtract { .. }
                 | Self::AnnotateScreen { .. }
         )
@@ -966,12 +1021,56 @@ impl ActionKind {
             Self::FsList { path } | Self::FsRead { path } | Self::FsDelete { path } => {
                 validate_path_arg("action.path", path)
             }
+            Self::FsMove { from, to, .. } | Self::FsCopy { from, to, .. } => {
+                validate_path_arg("action.from", from)?;
+                validate_path_arg("action.to", to)
+            }
             Self::FsWrite { path, content, .. } => {
                 validate_path_arg("action.path", path)?;
                 if content.len() > 1024 * 1024 {
                     return Err(CoreError::InvalidArgument {
                         field: "action.content",
                         reason: "content exceeds 1 MiB write limit".to_string(),
+                    });
+                }
+                Ok(())
+            }
+            Self::EditFile {
+                path,
+                old_text,
+                new_text,
+                ..
+            } => {
+                validate_path_arg("action.path", path)?;
+                if old_text.is_empty() {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.old_text",
+                        reason: "old_text must not be empty".to_string(),
+                    });
+                }
+                if old_text.len() > 256 * 1024 || new_text.len() > 256 * 1024 {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.edit_file",
+                        reason: "edit patch text exceeds 256 KiB limit".to_string(),
+                    });
+                }
+                Ok(())
+            }
+            Self::ClipboardRead => Ok(()),
+            Self::ClipboardWrite { text } => {
+                if text.len() > 256 * 1024 {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.text",
+                        reason: "clipboard text exceeds 256 KiB limit".to_string(),
+                    });
+                }
+                Ok(())
+            }
+            Self::WindowArrange { window, .. } => {
+                if window.0 == 0 {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.window",
+                        reason: "window handle must be non-zero".to_string(),
                     });
                 }
                 Ok(())
@@ -1160,6 +1259,18 @@ impl ActionKind {
                 format!("fs_write({}, bytes={})", path.display(), content.len())
             }
             Self::FsDelete { path } => format!("fs_delete({})", path.display()),
+            Self::FsMove { from, to, .. } => {
+                format!("fs_move({} -> {})", from.display(), to.display())
+            }
+            Self::FsCopy { from, to, .. } => {
+                format!("fs_copy({} -> {})", from.display(), to.display())
+            }
+            Self::EditFile {
+                path, replace_all, ..
+            } => format!("edit_file({}, all={replace_all})", path.display()),
+            Self::ClipboardRead => "clipboard_read".to_string(),
+            Self::ClipboardWrite { text } => format!("clipboard_write(bytes={})", text.len()),
+            Self::WindowArrange { window, mode } => format!("window_arrange({window}, {mode:?})"),
             Self::RunProcess {
                 executable, args, ..
             } => {
@@ -1278,6 +1389,16 @@ impl ActionKind {
                 )
             }
             Self::FsDelete { path } => format!("Delete file: {}", path.display()),
+            Self::FsMove { from, to, .. } => {
+                format!("Move file: {} -> {}", from.display(), to.display())
+            }
+            Self::FsCopy { from, to, .. } => {
+                format!("Copy file: {} -> {}", from.display(), to.display())
+            }
+            Self::EditFile { path, .. } => format!("Patch file: {}", path.display()),
+            Self::ClipboardRead => "Read clipboard text".to_string(),
+            Self::ClipboardWrite { text } => format!("Write clipboard ({} bytes)", text.len()),
+            Self::WindowArrange { window, mode } => format!("Arrange window {window} ({mode:?})"),
             Self::RunProcess {
                 executable, args, ..
             } => {

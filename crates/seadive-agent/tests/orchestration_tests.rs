@@ -575,6 +575,7 @@ impl LoopObserver for MultiTurnObserver {
                         text: "Compose".to_string(),
                         input_type: String::new(),
                         visible: true,
+                        ..Default::default()
                     }],
                 })
             } else {
@@ -673,6 +674,15 @@ async fn interactive_loop_reobserves_browser_dom_and_enforces_approval_denials()
                 verification: VerificationSpec::None,
             }],
         },
+        TurnPlan {
+            done: true,
+            summary: "Confirmed typed email content on updated DOM".to_string(),
+            display_text: None,
+            question: None,
+            needs_vision: false,
+            blocked: false,
+            steps: Vec::new(),
+        },
     ]);
 
     let report = orchestrator
@@ -689,8 +699,9 @@ async fn interactive_loop_reobserves_browser_dom_and_enforces_approval_denials()
         )
         .await;
     assert_eq!(report.final_state, TaskState::Completed);
-    assert_eq!(report.turns_executed, 2);
-    assert_eq!(observed_turns.load(Ordering::SeqCst), 2);
+    // Unverified BrowserType with done:true triggers one post-action confirmation re-observe turn.
+    assert_eq!(report.turns_executed, 3);
+    assert_eq!(observed_turns.load(Ordering::SeqCst), 3);
     assert_eq!(report.audit.len(), 2);
 
     // Case 2: Unapproved modifying step on Turn 1 must halt immediately without running Turn 2.
@@ -1410,6 +1421,7 @@ async fn dom_first_skips_screenshot_until_model_flags_needs_vision() {
                             text: String::new(),
                             input_type: String::new(),
                             visible: true,
+                            ..Default::default()
                         }],
                     }),
                     screenshot,

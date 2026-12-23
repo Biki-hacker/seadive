@@ -7,11 +7,12 @@ use crate::error::AgentError;
 use crate::executor::ActionExecutor;
 use crate::helpers::*;
 use crate::observer::{
-    LoopObserver, default_chrome_profile_dir, enrich_context_with_som_shared, to_compact_browser,
+    LoopObserver, default_chrome_profile_dir, enrich_context_with_som_shared_timed,
+    to_compact_browser,
 };
 use crate::overlay::{
-    AgentEvent, AgentEventSink, UiOverlaySink, apply_annotate_steps_to_overlay, guide_step_message,
-    is_guide_advance_command, resolve_guide_target_rect,
+    AgentEvent, AgentEventSink, StepExecTelemetry, UiOverlaySink, apply_annotate_steps_to_overlay,
+    guide_step_message, is_guide_advance_command, resolve_guide_target_rect,
 };
 use seadive_core::{
     ActionId, ActionKind, ActionStep, ActionTarget, FailureClass, MouseButtonKind, Rect,
@@ -37,6 +38,45 @@ use seadive_windows::{
     resolve_app_path_registry, resolve_browser_executable, resolve_direct_start_app_executable,
     validate_window,
 };
+
+fn action_verb_label(action: &ActionKind) -> &'static str {
+    match action {
+        ActionKind::MoveMouse { .. } => "move_mouse",
+        ActionKind::Click { .. } => "click",
+        ActionKind::DoubleClick { .. } => "double_click",
+        ActionKind::Drag { .. } => "drag",
+        ActionKind::DrawCanvas { .. } => "draw_canvas",
+        ActionKind::Scroll { .. } => "scroll",
+        ActionKind::MouseHold { .. } => "mouse_hold",
+        ActionKind::TypeText { .. } => "type_text",
+        ActionKind::PressKey { .. } => "press_key",
+        ActionKind::KeyHold { .. } => "key_hold",
+        ActionKind::FocusWindow { .. } => "focus_window",
+        ActionKind::InvokeControl { .. } => "invoke_control",
+        ActionKind::SetControlValue { .. } => "set_control_value",
+        ActionKind::SelectControlItem { .. } => "select_control_item",
+        ActionKind::Observe { .. } => "observe",
+        ActionKind::LookAtRegion { .. } => "look_at_region",
+        ActionKind::Wait { .. } => "wait",
+        ActionKind::LaunchApp { .. } => "launch_app",
+        ActionKind::FsList { .. } => "fs_list",
+        ActionKind::FsRead { .. } => "fs_read",
+        ActionKind::FsWrite { .. } => "fs_write",
+        ActionKind::FsDelete { .. } => "fs_delete",
+        ActionKind::FsMove { .. } => "fs_move",
+        ActionKind::FsCopy { .. } => "fs_copy",
+        ActionKind::EditFile { .. } => "edit_file",
+        ActionKind::ClipboardRead => "clipboard_read",
+        ActionKind::ClipboardWrite { .. } => "clipboard_write",
+        ActionKind::WindowArrange { .. } => "window_arrange",
+        ActionKind::RunProcess { .. } => "run_process",
+        ActionKind::BrowserNavigate { .. } => "browser_navigate",
+        ActionKind::BrowserExtract { .. } => "browser_extract",
+        ActionKind::BrowserClick { .. } => "browser_click",
+        ActionKind::BrowserType { .. } => "browser_type",
+        ActionKind::AnnotateScreen { .. } => "annotate_screen",
+    }
+}
 
 /// Configuration for iterative observe -> plan -> execute runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +279,17 @@ impl crate::orchestrator::Orchestrator {
         let mut next_look_region: Option<Rect> = None;
         let mut last_full_frame_sent = false;
         let mut element_anchor = ElementAnchorState::new();
+        let mut prior_turn_messages: Vec<String> = Vec::new();
+        struct LastActionState {
+            win: Option<seadive_core::WindowId>,
+            focus_rid: Vec<i32>,
+            focus_val: Option<String>,
+            url: Option<String>,
+            dom_count: usize,
+        }
+        let mut last_action_state: Option<LastActionState> = None;
+        let mut last_modifying_summary: Option<String> = None;
+        let mut no_change_streak = 0usize;
         let mut prefer_dom_over_vision = false;
         let mut invalid_plan_retries = 0usize;
         let mut consecutive_failed_turns = 0usize;
@@ -311,6 +362,11 @@ impl crate::orchestrator::Orchestrator {
                 next_turn_needs_vision = observer.vision_enabled();
                 next_look_region = None;
                 last_full_frame_sent = false;
+                prefer_dom_over_vision = false;
+                prior_turn_messages.clear();
+                last_action_state = None;
+                last_modifying_summary = None;
+                no_change_streak = 0;
                 element_anchor.reset();
                 launched_targets.clear();
                 last_navigated_url = None;
@@ -326,6 +382,9 @@ impl crate::orchestrator::Orchestrator {
         {
             let zero_observe_step: Option<(ActionStep, String)> = match fp {
                 FastPathIntent::ClearOverlay => {
+                    emit(AgentEvent::FastPathTriggered {
+                        kind: "clear_overlay".to_string(),
+                    });
                     if let Some(ui) = overlay {
                         ui.clear();
                     }
@@ -415,6 +474,14 @@ impl crate::orchestrator::Orchestrator {
             };
 
             if let Some((step, fast_summary)) = zero_observe_step {
+                let fp_kind = match fp {
+                    FastPathIntent::OpenSettings { page, .. } => format!("open_settings:{page}"),
+                    FastPathIntent::OpenFolder { name, .. } => format!("open_folder:{name}"),
+                    FastPathIntent::WindowControl { kind } => format!("window_control:{kind:?}"),
+                    FastPathIntent::SystemKey { label, .. } => format!("system_key:{label}"),
+                    _ => "turn0_fast_path".to_string(),
+                };
+                emit(AgentEvent::FastPathTriggered { kind: fp_kind });
                 let report = self
                     .execute_plan_with_control(
                         task_id,
@@ -728,6 +795,9 @@ impl crate::orchestrator::Orchestrator {
                                     .ok()
                                     .is_some_and(|list| list.iter().any(|t| t.id == tid));
                                     if !still_exists {
+                                        emit(AgentEvent::FastPathTriggered {
+                                            kind: "close_tab_cdp".to_string(),
+                                        });
                                         return AgentLoopReport {
                                             task_id,
                                             final_state: TaskState::Completed,
@@ -804,6 +874,9 @@ impl crate::orchestrator::Orchestrator {
                                     .find(|w| w.id == prev_id)
                                     .is_none_or(|w| w.title != prev_title);
                                 if report.final_state == TaskState::Completed && tab_changed {
+                                    emit(AgentEvent::FastPathTriggered {
+                                        kind: "close_tab_hotkey".to_string(),
+                                    });
                                     return AgentLoopReport {
                                         task_id,
                                         final_state: TaskState::Completed,
@@ -891,6 +964,9 @@ impl crate::orchestrator::Orchestrator {
                                 .await
                                 .unwrap_or(false);
                                 if closed {
+                                    emit(AgentEvent::FastPathTriggered {
+                                        kind: "close_window".to_string(),
+                                    });
                                     return AgentLoopReport {
                                         task_id,
                                         final_state: TaskState::Completed,
@@ -942,6 +1018,9 @@ impl crate::orchestrator::Orchestrator {
                             .await
                             .unwrap_or(false);
                             if closed {
+                                emit(AgentEvent::FastPathTriggered {
+                                    kind: format!("close_app:{app_query}"),
+                                });
                                 return AgentLoopReport {
                                     task_id,
                                     final_state: TaskState::Completed,
@@ -1166,6 +1245,9 @@ impl crate::orchestrator::Orchestrator {
                 }
 
                 if let Some((step, fast_summary)) = fast_step {
+                    emit(AgentEvent::FastPathTriggered {
+                        kind: format!("turn1_fast_path:{}", action_verb_label(&step.action)),
+                    });
                     let report = self
                         .execute_plan_with_control(
                             task_id,
@@ -1593,11 +1675,14 @@ impl crate::orchestrator::Orchestrator {
                     .as_ref()
                     .map(|(raw_f, _)| downscale_frame_for_vlm(raw_f, 480))
             };
+            let mut frame_change_ratio: Option<f64> = None;
+            let mut turn_dirty_bbox: Option<Rect> = None;
             if let Some((_, raw_origin)) = &raw_snapshot_for_diff
                 && let Some((thumb, dsx, dsy)) = &raw_diff_thumb
             {
                 if let Some(prev) = prev_frame_cache.as_ref() {
                     let (diff, diff_bbox) = compute_frame_diff_bbox(&prev.frame, thumb);
+                    frame_change_ratio = Some(diff.change_ratio);
                     if !diff.dimension_changed
                         && *raw_origin == prev.origin
                         && diff.change_ratio < 0.0005
@@ -1630,10 +1715,81 @@ impl crate::orchestrator::Orchestrator {
                         let abs_b = raw_origin
                             .y
                             .saturating_add((f64::from(bbox.bottom) * *dsy).ceil() as i32);
+                        turn_dirty_bbox = Some(Rect {
+                            left: abs_l,
+                            top: abs_t,
+                            right: abs_r,
+                            bottom: abs_b,
+                        });
                         recent_window.push(format!(
                             "screen_delta: changed_rect=[{abs_l},{abs_t}..{abs_r},{abs_b}] ({:.1}%)",
                             diff.change_ratio * 100.0
                         ));
+                    }
+                }
+            }
+
+            // Universal Implicit Post-Action Diff: always tell even weak models whether the last
+            // modifying action actually changed windows, focus, value, DOM, or pixels.
+            if let (Some(prev_st), Some(act_desc)) =
+                (last_action_state.take(), last_modifying_summary.take())
+            {
+                let cur_win = snapshot
+                    .observation
+                    .target_window
+                    .as_ref()
+                    .or(snapshot.observation.active_window.as_ref())
+                    .map(|w| w.id);
+                let cur_focus_rid = snapshot
+                    .observation
+                    .focused_element
+                    .as_ref()
+                    .map(|e| e.runtime_id.clone())
+                    .unwrap_or_default();
+                let cur_focus_val = snapshot
+                    .observation
+                    .focused_element
+                    .as_ref()
+                    .and_then(|e| e.value.clone());
+                let cur_url = snapshot.browser.as_ref().map(|b| b.url.clone());
+                let cur_dom_n = snapshot.browser.as_ref().map_or(0, |b| b.elements.len());
+                let px_pct = frame_change_ratio.unwrap_or(0.0) * 100.0;
+                let win_changed = cur_win != prev_st.win;
+                let focus_changed =
+                    cur_focus_rid != prev_st.focus_rid || cur_focus_val != prev_st.focus_val;
+                let dom_changed = cur_url != prev_st.url || cur_dom_n != prev_st.dom_count;
+                let px_changed = frame_change_ratio.is_some_and(|r| r >= 0.001);
+                if win_changed {
+                    no_change_streak = 0;
+                    recent_window.push(format!(
+                        "EFFECT: {act_desc} -> WINDOW_CHANGED ({px_pct:.1}% px)"
+                    ));
+                } else if dom_changed {
+                    no_change_streak = 0;
+                    recent_window.push(format!(
+                        "EFFECT: {act_desc} -> DOM_CHANGED ({px_pct:.1}% px)"
+                    ));
+                } else if focus_changed {
+                    no_change_streak = 0;
+                    recent_window.push(format!(
+                        "EFFECT: {act_desc} -> FOCUS_CHANGED ({px_pct:.1}% px)"
+                    ));
+                } else if px_changed {
+                    no_change_streak = 0;
+                    recent_window.push(format!(
+                        "EFFECT: {act_desc} -> PIXELS_CHANGED ({px_pct:.1}% px)"
+                    ));
+                } else {
+                    no_change_streak = no_change_streak.saturating_add(1);
+                    recent_window.push(format!(
+                        "EFFECT: {act_desc} -> NO_CHANGE ({px_pct:.2}% px, same focus, dom unchanged). Element may be disabled, occluded, or requires double-click."
+                    ));
+                    if observer.vision_enabled() {
+                        next_turn_needs_vision = true;
+                        if no_change_streak >= 2 {
+                            // Two-stage crop-and-zoom escalation on repeated misses (no local grounder).
+                            skip_unchanged_screenshot = false;
+                        }
                     }
                 }
             }
@@ -1671,6 +1827,8 @@ impl crate::orchestrator::Orchestrator {
             };
             let mut vlm_scale = (1.0f64, 1.0f64);
             let mut som_ms = 0u64;
+            let mut ocr_ms = 0u64;
+            let mut icon_detect_ms = 0u64;
             let mut encode_ms = 0u64;
             let mut pending_scaled_frame: Option<(
                 seadive_core::CapturedFrame,
@@ -1682,8 +1840,11 @@ impl crate::orchestrator::Orchestrator {
                 || analysis.requires_drawing
                 || analysis.requires_annotation
                 || ink_verification_blocked
-                || overlay_verification_pending;
-            let vlm_max_edge: u32 = if high_detail_vision { 1568 } else { 1280 };
+                || no_change_streak >= 1
+                || consecutive_failed_turns >= 1;
+            // Default low-res vision (`768px` / JPEG `0.68` / `detail="low"`) on routine turns;
+            // escalate to `1568px` / `0.85` / `detail="high"` on tight crops, drawing, or any miss/failure.
+            let vlm_max_edge: u32 = if high_detail_vision { 1568 } else { 768 };
             let browser_has_rich_dom = snapshot
                 .browser
                 .as_ref()
@@ -1694,11 +1855,14 @@ impl crate::orchestrator::Orchestrator {
                 .filter(|e| !e.name.trim().is_empty())
                 .count()
                 >= 10;
-            // Skip costly Windows OCR (~180ms) + icon_detect ONNX (~75ms) on standard turns where
-            // structured browser DOM or UIA already exposes labeled interactive controls.
+            // Skip costly Windows OCR (~180ms) + icon_detect ONNX (~75ms) on healthy turns where
+            // structured browser DOM or UIA already exposes labeled interactive controls; always
+            // run SoM after any no-change or failure turn.
             let run_som_this_turn = config.som_enabled
                 && (high_detail_vision
                     || force_vision_this_turn
+                    || no_change_streak >= 1
+                    || consecutive_failed_turns >= 1
                     || (!browser_has_rich_dom && !uia_has_rich_controls));
             if let Some((raw_f, raw_orig)) = raw_snapshot_for_diff.as_ref() {
                 let mut pre_scaled: Option<(seadive_core::CapturedFrame, f64, f64)> = None;
@@ -1720,21 +1884,22 @@ impl crate::orchestrator::Orchestrator {
                         let edge = vlm_max_edge;
                         // Run frame downscaling concurrently with OCR/ONNX SoM grounding.
                         let enriched = tokio::task::spawn_blocking(move || {
-                            let scale_res = std::thread::scope(|scope| {
-                                let fs = &frame_shared;
-                                let downscale_handle =
-                                    scope.spawn(move || downscale_frame_for_vlm(fs, edge));
-                                let _ = enrich_context_with_som_shared(
-                                    &mut ctx,
-                                    fs,
-                                    origin,
-                                    data_dir.as_deref(),
-                                    &mut sess_slot,
-                                    &labels_for_som,
-                                );
-                                downscale_handle.join().ok()
-                            });
-                            (ctx, sess_slot, scale_res)
+                            let (scale_res, ocr_elapsed, icon_elapsed) =
+                                std::thread::scope(|scope| {
+                                    let fs = &frame_shared;
+                                    let downscale_handle =
+                                        scope.spawn(move || downscale_frame_for_vlm(fs, edge));
+                                    let (_, ocr_t, icon_t) = enrich_context_with_som_shared_timed(
+                                        &mut ctx,
+                                        fs,
+                                        origin,
+                                        data_dir.as_deref(),
+                                        &mut sess_slot,
+                                        &labels_for_som,
+                                    );
+                                    (downscale_handle.join().ok(), ocr_t, icon_t)
+                                });
+                            (ctx, sess_slot, scale_res, ocr_elapsed, icon_elapsed)
                         })
                         .await
                         .map_err(|e| AgentError::Failure {
@@ -1743,10 +1908,18 @@ impl crate::orchestrator::Orchestrator {
                         });
                         som_ms = som_started.elapsed().as_millis() as u64;
                         match enriched {
-                            Ok((updated_ctx, updated_sess, scale_res)) => {
+                            Ok((
+                                updated_ctx,
+                                updated_sess,
+                                scale_res,
+                                ocr_elapsed,
+                                icon_elapsed,
+                            )) => {
                                 ctx = updated_ctx;
                                 icon_session = updated_sess;
                                 pre_scaled = scale_res;
+                                ocr_ms = ocr_elapsed;
+                                icon_detect_ms = icon_elapsed;
                             }
                             Err(err) => {
                                 return AgentLoopReport {
@@ -1819,11 +1992,54 @@ impl crate::orchestrator::Orchestrator {
                 suppress_next_vision = true;
             }
             ctx = ctx.with_preprocess(final_pre.clone());
-            // Keep persistent `element_id` mappings stable across turns while ALWAYS transmitting
-            // the full current element set (stateless LLM requests have no prior-turn snapshot).
-            element_anchor.assign_persistent_ids(&mut ctx);
-            let mut wire_ctx = ctx.clone();
+            // Wire anchored hybrid diffs with append-only frozen baseline prefix for 80-90% KV cache hits.
+            let mut wire_ctx =
+                element_anchor.assign_ids_and_build_wire_context(&mut ctx, no_change_streak == 0);
+            wire_ctx.high_detail_vision = high_detail_vision;
+            // Consumed only when ThinkingMode::Auto is configured; fixed modes stay untouched.
+            wire_ctx.escalate_thinking =
+                high_detail_vision || no_change_streak >= 1 || consecutive_failed_turns >= 1;
+            if !wire_ctx.is_diff {
+                prior_turn_messages.clear();
+                let baseline_txt =
+                    seadive_intelligence::format_compact_prompt_context("plan_turn", &wire_ctx);
+                prior_turn_messages.push(baseline_txt);
+            } else {
+                wire_ctx.prior_turn_messages = prior_turn_messages.clone();
+                if prior_turn_messages.len() < 5 {
+                    let diff_txt =
+                        seadive_intelligence::format_compact_prompt_context("plan_turn", &wire_ctx);
+                    prior_turn_messages.push(diff_txt);
+                }
+            }
             if let Some((mut scaled, raw_orig, sx, sy)) = pending_scaled_frame {
+                // Tier 3: Dirty-crop vision on follow-up turns when < 40% of desktop pixels changed.
+                let cropped_dirty = if !high_detail_vision
+                    && last_full_frame_sent
+                    && let Some(db) = turn_dirty_bbox
+                    && db.is_valid()
+                    && (db.width() as u64).saturating_mul(db.height() as u64) * 10
+                        < (scaled.width as u64)
+                            .saturating_mul(sx as u64)
+                            .saturating_mul(scaled.height as u64)
+                            .saturating_mul(sy as u64)
+                            .saturating_mul(4)
+                {
+                    let pad = 32;
+                    let local_l = ((db.left - raw_orig.x - pad).max(0) as f64 / sx).floor() as i32;
+                    let local_t = ((db.top - raw_orig.y - pad).max(0) as f64 / sy).floor() as i32;
+                    let local_r = ((db.right - raw_orig.x + pad) as f64 / sx).ceil() as i32;
+                    let local_b = ((db.bottom - raw_orig.y + pad) as f64 / sy).ceil() as i32;
+                    let clamped = Rect {
+                        left: local_l.clamp(0, scaled.width as i32),
+                        top: local_t.clamp(0, scaled.height as i32),
+                        right: local_r.clamp(0, scaled.width as i32),
+                        bottom: local_b.clamp(0, scaled.height as i32),
+                    };
+                    (clamped.width() >= 64 && clamped.height() >= 48).then_some(clamped)
+                } else {
+                    None
+                };
                 if !ctx.som_marks.is_empty() {
                     paint_som_marks_scaled_in_place(&mut scaled, raw_orig, &ctx.som_marks, sx, sy);
                 }
@@ -1835,12 +2051,37 @@ impl crate::orchestrator::Orchestrator {
                     sx,
                     sy,
                 );
+                let frame_to_encode = if let Some(cr) = cropped_dirty {
+                    let w = cr.width() as u32;
+                    let h = cr.height() as u32;
+                    let src_stride = (scaled.width as usize) * 4;
+                    let dst_stride = (w as usize) * 4;
+                    let mut pixels = Vec::with_capacity(dst_stride * (h as usize));
+                    for y in cr.top..cr.bottom {
+                        let off = (y as usize) * src_stride + (cr.left as usize) * 4;
+                        pixels.extend_from_slice(&scaled.bgra_pixels[off..off + dst_stride]);
+                    }
+                    wire_ctx.recent_results.push(format!(
+                        "[DIRTY_CROP {},{},{}x{}]",
+                        raw_orig.x + (f64::from(cr.left) * sx) as i32,
+                        raw_orig.y + (f64::from(cr.top) * sy) as i32,
+                        (f64::from(w) * sx) as i32,
+                        (f64::from(h) * sy) as i32
+                    ));
+                    seadive_core::CapturedFrame {
+                        width: w,
+                        height: h,
+                        bgra_pixels: pixels,
+                    }
+                } else {
+                    scaled
+                };
                 let enc_started = Instant::now();
-                let jpeg_quality = if high_detail_vision { 0.85 } else { 0.80 };
-                let scaled_arc = scaled;
+                let jpeg_quality = if high_detail_vision { 0.85 } else { 0.68 };
                 let encoded = tokio::task::spawn_blocking(move || {
-                    let jpg = seadive_windows::encode_frame_jpeg_bytes(&scaled_arc, jpeg_quality);
-                    (scaled_arc, jpg)
+                    let jpg =
+                        seadive_windows::encode_frame_jpeg_bytes(&frame_to_encode, jpeg_quality);
+                    (frame_to_encode, jpg)
                 })
                 .await
                 .ok();
@@ -2032,6 +2273,21 @@ impl crate::orchestrator::Orchestrator {
             };
             let model_latency_ms = plan_start.elapsed().as_millis() as u64;
             let turn_usage = provider.take_last_turn_usage().unwrap_or_default();
+            let mut stage_timings = observer.take_last_observe_timings().unwrap_or_default();
+            stage_timings.total_observe_ms = observe_ms;
+            stage_timings.ocr_ms = ocr_ms;
+            stage_timings.icon_detect_ms = icon_detect_ms;
+            stage_timings.som_ms = som_ms;
+            stage_timings.encode_ms = encode_ms;
+            stage_timings.dirty_crop_used = wire_ctx
+                .recent_results
+                .iter()
+                .any(|r| r.starts_with("[DIRTY_CROP "));
+            stage_timings.frame_unchanged_skipped = skip_unchanged_screenshot;
+            emit(AgentEvent::ObserveBreakdown {
+                turn,
+                timings: stage_timings,
+            });
             emit(AgentEvent::TurnTelemetry {
                 turn,
                 observe_ms,
@@ -2583,9 +2839,6 @@ impl crate::orchestrator::Orchestrator {
                 if annotate_visual {
                     visual_verification_required = true;
                     visual_verification_confirmed = false;
-                    if plan_has_overlay_annotation(&turn_plan.steps) {
-                        overlay_verification_pending = true;
-                    }
                 }
                 let guided_steps: Vec<&ActionStep> = turn_plan
                     .steps
@@ -3036,12 +3289,12 @@ impl crate::orchestrator::Orchestrator {
                 if tool_guard_rejections > 3 {
                     return AgentLoopReport {
                         task_id,
-                        final_state: TaskState::Completed,
+                        final_state: TaskState::Failed,
                         summary,
                         turns_executed: turn,
                         steps: all_steps,
                         audit: all_audit,
-                        error: None,
+                        error: Some(dup_reason),
                     };
                 }
                 turn_notes.push(format!("turn {turn} duplicate blocked: {dup_reason}"));
@@ -3103,6 +3356,56 @@ impl crate::orchestrator::Orchestrator {
                     control,
                 )
                 .await;
+
+            let batch_size = turn_plan.steps.len();
+            let batch_aborted = report.final_state != TaskState::Completed && batch_size > 1;
+            let step_telemetry: Vec<StepExecTelemetry> = turn_plan
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(idx, step)| {
+                    let (actuation_ms, verify_ms) =
+                        report.step_timings.get(idx).copied().unwrap_or((0, 0));
+                    let succeeded = report.audit.get(idx).is_some_and(|a| a.verified);
+                    let backend = match &step.action {
+                        ActionKind::InvokeControl { .. }
+                        | ActionKind::SetControlValue { .. }
+                        | ActionKind::SelectControlItem { .. }
+                        | ActionKind::FocusWindow { .. }
+                        | ActionKind::WindowArrange { .. } => "uia",
+                        ActionKind::BrowserNavigate { .. }
+                        | ActionKind::BrowserExtract { .. }
+                        | ActionKind::BrowserClick { .. }
+                        | ActionKind::BrowserType { .. } => "cdp",
+                        ActionKind::ClipboardRead | ActionKind::ClipboardWrite { .. } => {
+                            "clipboard"
+                        }
+                        ActionKind::FsList { .. }
+                        | ActionKind::FsRead { .. }
+                        | ActionKind::FsWrite { .. }
+                        | ActionKind::FsDelete { .. }
+                        | ActionKind::FsMove { .. }
+                        | ActionKind::FsCopy { .. }
+                        | ActionKind::EditFile { .. } => "fs",
+                        ActionKind::LaunchApp { .. } | ActionKind::RunProcess { .. } => "process",
+                        _ => "sendinput",
+                    };
+                    StepExecTelemetry {
+                        step_index: idx,
+                        verb: action_verb_label(&step.action).to_string(),
+                        backend: backend.to_string(),
+                        actuation_ms,
+                        verify_ms,
+                        succeeded,
+                        batch_size,
+                        batch_aborted,
+                    }
+                })
+                .collect();
+            emit(AgentEvent::StepTelemetry {
+                turn,
+                steps: step_telemetry,
+            });
 
             all_steps.extend(turn_plan.steps);
             let denied = report
@@ -3178,9 +3481,8 @@ impl crate::orchestrator::Orchestrator {
                     if executed_visual {
                         visual_verification_required = true;
                         visual_verification_confirmed = false;
-                        if plan_has_overlay_annotation(executed_slice) {
-                            overlay_verification_pending = true;
-                        }
+                        // Overlays carry `WDA_EXCLUDEFROMCAPTURE`, so DWM hides them from capture
+                        // with zero flicker and zero 150 ms settle sleep.
                     }
                     apply_annotate_steps_to_overlay(
                         executed_slice,
@@ -3188,15 +3490,40 @@ impl crate::orchestrator::Orchestrator {
                         &mut overlay_guard.clear_on_drop,
                         &emit,
                     );
-                    if overlay.is_some()
-                        && observer.vision_enabled()
-                        && plan_has_overlay_annotation(executed_slice)
-                    {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => {}
-                            () = tokio::time::sleep(Duration::from_millis(150)) => {}
-                        }
+                    if executed_slice.iter().any(|s| {
+                        matches!(
+                            s.action.permission_class(),
+                            seadive_core::PermissionClass::Modifying
+                                | seadive_core::PermissionClass::Consequential
+                        )
+                    }) {
+                        let cur_win = snapshot
+                            .observation
+                            .target_window
+                            .as_ref()
+                            .or(snapshot.observation.active_window.as_ref())
+                            .map(|w| w.id);
+                        let cur_rid = snapshot
+                            .observation
+                            .focused_element
+                            .as_ref()
+                            .map(|e| e.runtime_id.clone())
+                            .unwrap_or_default();
+                        let cur_val = snapshot
+                            .observation
+                            .focused_element
+                            .as_ref()
+                            .and_then(|e| e.value.clone());
+                        let cur_url = snapshot.browser.as_ref().map(|b| b.url.clone());
+                        let cur_dom_n = snapshot.browser.as_ref().map_or(0, |b| b.elements.len());
+                        last_action_state = Some(LastActionState {
+                            win: cur_win,
+                            focus_rid: cur_rid,
+                            focus_val: cur_val,
+                            url: cur_url,
+                            dom_count: cur_dom_n,
+                        });
+                        last_modifying_summary = Some(step_summaries.join(", "));
                     }
                     let output_preview = summarize_outputs_for_planner(&report.outputs);
                     let note = if output_preview.is_empty() {
@@ -3345,9 +3672,22 @@ impl crate::orchestrator::Orchestrator {
                                     )
                             })
                         });
+                        let has_unverified_mutation = executed_slice.iter().any(|s| {
+                            matches!(s.verification, VerificationSpec::None)
+                                && matches!(
+                                    s.action,
+                                    ActionKind::BrowserClick { .. }
+                                        | ActionKind::BrowserType { .. }
+                                        | ActionKind::FsWrite { .. }
+                                        | ActionKind::FsMove { .. }
+                                        | ActionKind::FsCopy { .. }
+                                        | ActionKind::EditFile { .. }
+                                        | ActionKind::RunProcess { .. }
+                                )
+                        });
                         let needs_submit_verify = !turn_plan.blocked
                             && submit_confirmation_requests < 1
-                            && (has_enter_or_send || has_type_and_click);
+                            && (has_enter_or_send || has_type_and_click || has_unverified_mutation);
                         if needs_submit_verify {
                             submit_confirmation_requests += 1;
                             tokio::select! {
@@ -3363,7 +3703,7 @@ impl crate::orchestrator::Orchestrator {
                                         error: Some("task cancelled".to_string()),
                                     };
                                 }
-                                () = tokio::time::sleep(Duration::from_millis(160)) => {}
+                                () = tokio::time::sleep(Duration::from_millis(25)) => {}
                             }
                             turn_notes.push(format!(
                                 "turn {turn} needs confirmation: verify the updated screen/DOM confirms the action succeeded before returning done:true — do NOT repeat already-executed typing/sending/clicking"
@@ -3418,9 +3758,6 @@ impl crate::orchestrator::Orchestrator {
                         if plan_has_visual_annotation(&verified_steps) {
                             visual_verification_required = true;
                             visual_verification_confirmed = false;
-                            if plan_has_overlay_annotation(&verified_steps) {
-                                overlay_verification_pending = true;
-                            }
                         }
                         apply_annotate_steps_to_overlay(
                             &verified_steps,
@@ -3428,16 +3765,6 @@ impl crate::orchestrator::Orchestrator {
                             &mut overlay_guard.clear_on_drop,
                             &emit,
                         );
-                        if overlay.is_some()
-                            && observer.vision_enabled()
-                            && plan_has_overlay_annotation(&verified_steps)
-                        {
-                            tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => {}
-                                () = tokio::time::sleep(Duration::from_millis(150)) => {}
-                            }
-                        }
                     }
                     let err_msg = report
                         .error
@@ -3467,8 +3794,9 @@ impl crate::orchestrator::Orchestrator {
                             )),
                         };
                     }
+                    next_turn_needs_vision = observer.vision_enabled();
                     turn_notes.push(format!(
-                        "turn {turn} failed ({}): {err_msg}; re-observing updated screen",
+                        "turn {turn} failed ({}): {err_msg}; re-observing updated screen — do NOT set done:true until the corrected action succeeds and is verified",
                         step_summaries.join(", ")
                     ));
                 }

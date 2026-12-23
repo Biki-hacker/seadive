@@ -118,12 +118,6 @@ pub(crate) fn plan_has_visual_annotation(steps: &[ActionStep]) -> bool {
     })
 }
 
-pub(crate) fn plan_has_overlay_annotation(steps: &[ActionStep]) -> bool {
-    steps
-        .iter()
-        .any(|step| matches!(step.action, ActionKind::AnnotateScreen { clear: false, .. }))
-}
-
 pub(crate) fn plan_has_canvas_draw(steps: &[ActionStep]) -> bool {
     steps.iter().any(|step| {
         matches!(
@@ -962,6 +956,27 @@ pub(crate) fn resolve_element_id_targets(
             };
             continue;
         }
+        // Rewrite literal "#<digits>" or "<digits>" emitted in browser_* selectors to the observed DOM selector.
+        if let Some(br) = ctx.browser.as_ref() {
+            let sel_slot = match &mut step.action {
+                ActionKind::BrowserClick { selector, .. }
+                | ActionKind::BrowserType { selector, .. }
+                | ActionKind::BrowserExtract { selector, .. } => Some(selector),
+                _ => None,
+            };
+            if let Some(sel) = sel_slot {
+                let trimmed = sel.trim();
+                let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+                if !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(id) = digits.parse::<usize>()
+                    && let Some(dom) = br.elements.iter().find(|e| e.id == Some(id))
+                {
+                    *sel = dom.selector.clone();
+                }
+                continue;
+            }
+        }
         let target_slot = match &mut step.action {
             ActionKind::MoveMouse { target }
             | ActionKind::Click { target, .. }
@@ -1196,6 +1211,8 @@ pub(crate) fn build_browser_launch_args(
             args.push(format!("--user-data-dir={}", profile_dir.display()));
             args.push("--no-first-run".to_string());
             args.push("--no-default-browser-check".to_string());
+            args.push("--disable-session-crashed-bubble".to_string());
+            args.push("--hide-crash-restore-bubble".to_string());
         } else if let Some(profile_dir) = resolve_chromium_profile_directory(exe_path, instruction)
         {
             args.push(format!("--profile-directory={profile_dir}"));
@@ -1908,6 +1925,7 @@ mod tests {
                     is_offscreen: false,
                     has_keyboard_focus: false,
                     pid: 1,
+                    ..Default::default()
                 },
             }],
             uia_error: None,
@@ -1989,5 +2007,43 @@ mod tests {
             ActionKind::BrowserType { endpoint_port: 9222, selector, text, .. }
                 if selector == "#search" && text == "rust"
         ));
+
+        // Literal "#<digits>" or "<digits>" emitted in browser_* selector resolves to real DOM selector.
+        let mut browser_steps = vec![
+            step(
+                4,
+                ActionKind::BrowserClick {
+                    endpoint_port: 9222,
+                    target_id: None,
+                    selector: "#3".to_string(),
+                },
+            ),
+            step(
+                5,
+                ActionKind::BrowserType {
+                    endpoint_port: 9222,
+                    target_id: None,
+                    selector: "3".to_string(),
+                    text: "hi".to_string(),
+                },
+            ),
+            step(
+                6,
+                ActionKind::BrowserExtract {
+                    endpoint_port: 9222,
+                    target_id: None,
+                    selector: "#3".to_string(),
+                },
+            ),
+        ];
+        resolve_element_id_targets(&mut browser_steps, &ctx, &obs);
+        for s in &browser_steps {
+            match &s.action {
+                ActionKind::BrowserClick { selector, .. }
+                | ActionKind::BrowserType { selector, .. }
+                | ActionKind::BrowserExtract { selector, .. } => assert_eq!(selector, "#search"),
+                other => panic!("unexpected rewritten action: {other:?}"),
+            }
+        }
     }
 }

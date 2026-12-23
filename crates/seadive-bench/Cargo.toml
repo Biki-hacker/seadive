@@ -1,0 +1,38 @@
+[package]
+name = "seadive-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "seadive_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "seadive-bench"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
+png.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+seadive-agent.workspace = true
+seadive-capture.workspace = true
+seadive-core.workspace = true
+seadive-intelligence.workspace = true
+seadive-runtime.workspace = true
+seadive-safety.workspace = true
+seadive-session.workspace = true
+seadive-windows.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net"] }
+toml.workspace = true

@@ -379,11 +379,15 @@ pub fn render(
                             p,
                             "Moonshine Medium STT (CPU ONNX)",
                             &format!(
-                                "{} threads · {}",
+                                "{} enc / {} dec threads · {}",
                                 voice.recommended_cpu_threads,
+                                voice.recommended_decoder_threads.max(1),
                                 voice.model_dir.display()
                             ),
                             |ui| {
+                                if voice.turbo_cpu_recommended {
+                                    badge(ui, p, "Turbo CPU Mode", p.warning);
+                                }
                                 if voice.installed {
                                     badge(ui, p, "Installed", p.success);
                                 } else {

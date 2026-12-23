@@ -118,6 +118,95 @@ pub fn compute_frame_diff_bbox(
     )
 }
 
+/// Computes difference statistics scanning only the provided `dirty_rects` (e.g. from DXGI
+/// `GetFrameDirtyRects`). Falls back to full scan if dimensions differ.
+#[must_use]
+pub fn compute_frame_diff_dirty_rects(
+    prev: &CapturedFrame,
+    next: &CapturedFrame,
+    dirty_rects: &[Rect],
+) -> (FrameDiff, Option<Rect>) {
+    let expected_len = CapturedFrame::checked_expected_len(next.width, next.height);
+    if prev.width != next.width
+        || prev.height != next.height
+        || prev.bgra_pixels.len() != next.bgra_pixels.len()
+        || expected_len != Some(next.bgra_pixels.len())
+    {
+        return compute_frame_diff_bbox(prev, next);
+    }
+    let total_pixels = (next.width as usize).saturating_mul(next.height as usize);
+    if total_pixels == 0 || dirty_rects.is_empty() {
+        return (
+            FrameDiff {
+                dimension_changed: false,
+                changed_pixels: 0,
+                total_pixels,
+                change_ratio: 0.0,
+            },
+            None,
+        );
+    }
+
+    let w = next.width as usize;
+    let h = next.height as usize;
+    let mut changed_pixels = 0usize;
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+
+    for r in dirty_rects {
+        let x0 = (r.left.max(0) as usize).min(w);
+        let x1 = (r.right.max(0) as usize).min(w);
+        let y0 = (r.top.max(0) as usize).min(h);
+        let y1 = (r.bottom.max(0) as usize).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let span_bytes = (x1 - x0) * 4;
+        let x_off = x0 * 4;
+        for y in y0..y1 {
+            let off = y * w * 4 + x_off;
+            let prev_span = &prev.bgra_pixels[off..off + span_bytes];
+            let next_span = &next.bgra_pixels[off..off + span_bytes];
+            if prev_span == next_span {
+                continue;
+            }
+            for (dx, (a, b)) in prev_span
+                .chunks_exact(4)
+                .zip(next_span.chunks_exact(4))
+                .enumerate()
+            {
+                if a != b {
+                    let x = x0 + dx;
+                    changed_pixels += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+    }
+
+    let bbox = (changed_pixels > 0).then_some(Rect {
+        left: min_x as i32,
+        top: min_y as i32,
+        right: (max_x + 1) as i32,
+        bottom: (max_y + 1) as i32,
+    });
+
+    (
+        FrameDiff {
+            dimension_changed: false,
+            changed_pixels,
+            total_pixels,
+            change_ratio: changed_pixels as f64 / total_pixels as f64,
+        },
+        bbox,
+    )
+}
+
 /// Summary metadata of an on-demand screen capture (without embedding raw pixels in JSON).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureSummary {

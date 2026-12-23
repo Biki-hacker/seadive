@@ -347,11 +347,31 @@ pub(crate) async fn download_binary_asset(
     label: &str,
     cancel: &CancelToken,
 ) -> Result<PathBuf, IntelligenceError> {
+    download_binary_asset_verified(url, dest_path, min_bytes, None, label, cancel).await
+}
+
+/// Streams a remote model file into `dest_path` atomically, verifying `expected_sha256` when given.
+pub(crate) async fn download_binary_asset_verified(
+    url: &str,
+    dest_path: &Path,
+    min_bytes: u64,
+    expected_sha256: Option<&str>,
+    label: &str,
+    cancel: &CancelToken,
+) -> Result<PathBuf, IntelligenceError> {
     if cancel.is_cancelled() {
         return Err(IntelligenceError::Cancelled);
     }
     if is_valid_model_file(dest_path, min_bytes) {
-        return Ok(dest_path.to_path_buf());
+        let hash_ok = match expected_sha256 {
+            Some(expected) => fs::read(dest_path).ok().is_some_and(|bytes| {
+                seadive_core::sha256_hex(&bytes).eq_ignore_ascii_case(expected)
+            }),
+            None => true,
+        };
+        if hash_ok {
+            return Ok(dest_path.to_path_buf());
+        }
     }
     if dest_path.is_file() {
         let _ = fs::remove_file(dest_path);
@@ -384,6 +404,17 @@ pub(crate) async fn download_binary_asset(
     let _cleanup = PartCleanup(part_path.clone());
 
     let _total_bytes = download_file_verified(url, &part_path, min_bytes, label, cancel).await?;
+    if let Some(expected) = expected_sha256 {
+        let bytes = fs::read(&part_path).map_err(|err| IntelligenceError::ProviderUnavailable {
+            detail: format!("failed reading downloaded {label} for SHA-256 verification: {err}"),
+        })?;
+        let actual = seadive_core::sha256_hex(&bytes);
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(IntelligenceError::ProviderUnavailable {
+                detail: format!("{label} SHA-256 mismatch (expected {expected}, got {actual})"),
+            });
+        }
+    }
 
     // Atomic backup-swap so an existing valid asset survives if rename fails.
     let backup_path = dest_path.exists().then(|| {
@@ -1578,7 +1609,13 @@ pub fn paint_som_marks_scaled_in_place(
     #[allow(clippy::cast_possible_truncation)]
     let map_y = |py: i32| ((f64::from(py.saturating_sub(origin.y))) * inv_y).round() as i32;
 
+    let mut placed_badges: Vec<Rect> = Vec::with_capacity(marks.len());
+    let skip_dense_uia = marks.len() > 20;
+
     for mark in marks {
+        if skip_dense_uia && mark.source == "uia" {
+            continue;
+        }
         let left = map_x(mark.rect.left);
         let top = map_y(mark.rect.top);
         let local = Rect {
@@ -1592,13 +1629,14 @@ pub fn paint_som_marks_scaled_in_place(
         }
 
         // BGRA palette: Cyan-blue for UIA, Amber for OCR, Magenta-orange for icons.
+        // 75% alpha badge fill (`0xBF`) avoids fully occluding small toolbar glyphs underneath.
         let (border_bgra, badge_bg) = match mark.source.as_str() {
-            "ocr" => ([0x00, 0xA8, 0xFF, 0xFF], [0x00, 0x7A, 0xCC, 0xFF]),
-            "icon" => ([0xAA, 0x55, 0xFF, 0xFF], [0x7E, 0x22, 0xCE, 0xFF]),
-            _ => ([0xF8, 0xBD, 0x38, 0xFF], [0xC7, 0x84, 0x02, 0xFF]),
+            "ocr" => ([0x00, 0xA8, 0xFF, 0xFF], [0x00, 0x7A, 0xCC, 0xBF]),
+            "icon" => ([0xAA, 0x55, 0xFF, 0xFF], [0x7E, 0x22, 0xCE, 0xBF]),
+            _ => ([0xF8, 0xBD, 0x38, 0xFF], [0xC7, 0x84, 0x02, 0xBF]),
         };
 
-        draw_rect_border(&mut out.bgra_pixels, fw, fh, local, 2, border_bgra);
+        draw_rect_border(&mut out.bgra_pixels, fw, fh, local, 1, border_bgra);
 
         let scale = if fw >= 960 { 2 } else { 1 };
         let id_str = mark.id.to_string();
@@ -1607,25 +1645,81 @@ pub fn paint_som_marks_scaled_in_place(
         let char_adv = 6 * scale;
         let badge_w = digit_count * char_adv + pad * 2 - scale;
         let badge_h = 7 * scale + pad * 2;
-        let bx = local.left.clamp(0, (fw - badge_w).max(0));
-        let by = if local.top >= badge_h {
-            local.top - badge_h
+        let is_small_icon = local.width() <= 36 || local.height() <= 36;
+        let gap = 2;
+
+        // Place badges outside small icons with collision avoidance against already-placed pills.
+        let candidates = if is_small_icon {
+            [
+                (local.left, local.top - badge_h - gap),
+                (local.right + gap, local.top),
+                (local.left, local.bottom + gap),
+                (local.left - badge_w - gap, local.top),
+                (local.right - badge_w, local.top - badge_h - gap),
+            ]
         } else {
-            local.top.clamp(0, (fh - badge_h).max(0))
+            [
+                (local.left, local.top - badge_h),
+                (local.left, local.top),
+                (local.right - badge_w, local.top - badge_h),
+                (local.left, local.bottom + gap),
+                (local.right + gap, local.top),
+            ]
         };
 
-        fill_rect(
-            &mut out.bgra_pixels,
-            fw,
-            fh,
-            Rect {
+        let mut chosen = Rect {
+            left: candidates[0].0.clamp(0, (fw - badge_w).max(0)),
+            top: candidates[0].1.clamp(0, (fh - badge_h).max(0)),
+            right: candidates[0].0.clamp(0, (fw - badge_w).max(0)) + badge_w,
+            bottom: candidates[0].1.clamp(0, (fh - badge_h).max(0)) + badge_h,
+        };
+        for (cx, cy) in candidates {
+            let bx = cx.clamp(0, (fw - badge_w).max(0));
+            let by = cy.clamp(0, (fh - badge_h).max(0));
+            let cand = Rect {
                 left: bx,
                 top: by,
                 right: bx + badge_w,
                 bottom: by + badge_h,
-            },
-            badge_bg,
-        );
+            };
+            let collides = placed_badges.iter().any(|p| {
+                cand.left < p.right
+                    && cand.right > p.left
+                    && cand.top < p.bottom
+                    && cand.bottom > p.top
+            });
+            if !collides {
+                chosen = cand;
+                break;
+            }
+        }
+        placed_badges.push(chosen);
+        let bx = chosen.left;
+        let by = chosen.top;
+
+        // Draw a 1px leader tick when placed outside a small icon.
+        if is_small_icon
+            && (by >= local.bottom
+                || chosen.bottom <= local.top
+                || bx >= local.right
+                || chosen.right <= local.left)
+        {
+            let lx = ((local.left + local.right) / 2).clamp(0, fw - 1);
+            let ly = ((local.top + local.bottom) / 2).clamp(0, fh - 1);
+            let tx = ((bx + chosen.right) / 2).clamp(0, fw - 1);
+            let ty = ((by + chosen.bottom) / 2).clamp(0, fh - 1);
+            let steps = (tx - lx).abs().max((ty - ly).abs()).clamp(1, 12);
+            for s in 0..=steps {
+                let px = lx + (tx - lx) * s / steps;
+                let py = ly + (ty - ly) * s / steps;
+                let idx = ((py as usize) * (fw as usize) + (px as usize)) * 4;
+                if idx + 4 <= out.bgra_pixels.len() {
+                    out.bgra_pixels[idx..idx + 4].copy_from_slice(&border_bgra);
+                }
+            }
+        }
+
+        fill_rect_alpha(&mut out.bgra_pixels, fw, fh, chosen, badge_bg);
 
         for (i, ch) in id_str.bytes().enumerate() {
             let glyph = digit_glyph(ch);
@@ -1639,6 +1733,30 @@ pub fn paint_som_marks_scaled_in_place(
                 scale,
                 [0xFF, 0xFF, 0xFF, 0xFF],
             );
+        }
+    }
+}
+
+fn fill_rect_alpha(buf: &mut [u8], fw: i32, fh: i32, rect: Rect, bgra: [u8; 4]) {
+    let x0 = rect.left.clamp(0, fw) as usize;
+    let x1 = rect.right.clamp(0, fw) as usize;
+    let y0 = rect.top.clamp(0, fh) as usize;
+    let y1 = rect.bottom.clamp(0, fh) as usize;
+    let a = u16::from(bgra[3]);
+    let inv = 255u16 - a;
+    let stride = (fw as usize) * 4;
+    for y in y0..y1 {
+        let row = y * stride;
+        for x in x0..x1 {
+            let i = row + x * 4;
+            if i + 3 < buf.len() {
+                buf[i] = ((u16::from(bgra[0]) * a + u16::from(buf[i]) * inv + 127) / 255) as u8;
+                buf[i + 1] =
+                    ((u16::from(bgra[1]) * a + u16::from(buf[i + 1]) * inv + 127) / 255) as u8;
+                buf[i + 2] =
+                    ((u16::from(bgra[2]) * a + u16::from(buf[i + 2]) * inv + 127) / 255) as u8;
+                buf[i + 3] = 0xFF;
+            }
         }
     }
 }

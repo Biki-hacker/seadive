@@ -102,3 +102,42 @@ fn frame_diff_bbox_returns_exact_changed_region_or_none_when_identical() {
         })
     );
 }
+
+#[test]
+fn frame_diff_dirty_rects_scans_only_requested_regions() {
+    let w = 32u32;
+    let h = 24u32;
+    let a = CapturedFrame {
+        width: w,
+        height: h,
+        bgra_pixels: vec![0x10; CapturedFrame::expected_len(w, h)],
+    };
+    let mut b = a.clone();
+    // Change pixel outside dirty rect (x=2, y=2) and inside dirty rect (x=20..22, y=10..12).
+    b.bgra_pixels[(2 * w as usize + 2) * 4] = 0xFE;
+    for y in 10..12u32 {
+        for x in 20..22u32 {
+            b.bgra_pixels[(y as usize * w as usize + x as usize) * 4] = 0xFF;
+        }
+    }
+    let dirty = [Rect {
+        left: 18,
+        top: 8,
+        right: 26,
+        bottom: 16,
+    }];
+    let (diff, bbox) = seadive_perception::compute_frame_diff_dirty_rects(&a, &b, &dirty);
+    assert_eq!(diff.changed_pixels, 4);
+    assert_eq!(
+        bbox,
+        Some(Rect {
+            left: 20,
+            top: 10,
+            right: 22,
+            bottom: 12,
+        })
+    );
+    let (empty_diff, empty_bbox) = seadive_perception::compute_frame_diff_dirty_rects(&a, &b, &[]);
+    assert_eq!(empty_diff.changed_pixels, 0);
+    assert!(empty_bbox.is_none());
+}

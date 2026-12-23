@@ -304,7 +304,11 @@ impl ExecutionTimeline {
                         TimelineMeta::default(),
                     );
                 }
-                AgentEvent::OverlayUpdated { .. } | AgentEvent::TurnTelemetry { .. } => {}
+                AgentEvent::OverlayUpdated { .. }
+                | AgentEvent::TurnTelemetry { .. }
+                | AgentEvent::FastPathTriggered { .. }
+                | AgentEvent::ObserveBreakdown { .. }
+                | AgentEvent::StepTelemetry { .. } => {}
             },
             SessionEvent::ApprovalNeeded {
                 step, fingerprint, ..

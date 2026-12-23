@@ -2,10 +2,77 @@
 //! for OpenAI and OpenAI-compatible structured outputs, cached statically for zero
 //! per-request allocation and byte-identical server-side grammar/prefix caching.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use seadive_core::{ActionKind, ActionTarget, CanvasPrimitive, VerificationSpec};
 use serde_json::{Map, Value, json};
+
+use crate::preprocess::PromptPreprocessResult;
+
+/// Bitmask controlling dynamic schema tool gating so unused heavy schemas (`draw_canvas`,
+/// `annotate_screen`, `fs_*`, `run_process`, `browser_*`) are stripped per task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ToolGateFlags(pub u8);
+
+impl ToolGateFlags {
+    pub const DRAW: u8 = 1 << 0;
+    pub const ANNOTATE: u8 = 1 << 1;
+    pub const FS: u8 = 1 << 2;
+    pub const PROCESS: u8 = 1 << 3;
+    pub const BROWSER: u8 = 1 << 4;
+    pub const ALL: Self =
+        Self(Self::DRAW | Self::ANNOTATE | Self::FS | Self::PROCESS | Self::BROWSER);
+
+    #[must_use]
+    pub fn from_preprocess(pre: Option<&PromptPreprocessResult>, has_browser: bool) -> Self {
+        let Some(p) = pre else {
+            return Self::ALL;
+        };
+        let mut bits = 0u8;
+        if p.requires_drawing {
+            bits |= Self::DRAW;
+        }
+        if p.requires_annotation {
+            bits |= Self::ANNOTATE;
+        }
+        if p.required_tools.iter().any(|t| t == "fs_tools") {
+            bits |= Self::FS;
+        }
+        if has_browser
+            || p.required_tools
+                .iter()
+                .any(|t| t == "browser" || t == "browser_cdp" || t == "launch_browser")
+        {
+            bits |= Self::BROWSER;
+        }
+        // Keep `process` enabled when ambiguous or explicitly not excluded by pure UI/annotation tasks.
+        if !p.requires_annotation && !p.requires_drawing {
+            bits |= Self::PROCESS;
+            bits |= Self::FS;
+        }
+        Self(bits)
+    }
+
+    #[must_use]
+    pub const fn allows(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
+}
+
+/// Returns a cached strict `turn_plan` `response_format` filtered by `flags`.
+#[must_use]
+pub fn turn_plan_response_format_gated(flags: ToolGateFlags) -> Value {
+    static CACHE: OnceLock<Mutex<HashMap<u8, Value>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        return guard
+            .entry(flags.0)
+            .or_insert_with(|| wrap_json_schema("turn_plan", build_turn_plan_schema_gated(flags)))
+            .clone();
+    }
+    wrap_json_schema("turn_plan", build_turn_plan_schema_gated(flags))
+}
 
 /// Cached `response_format` JSON payload for a structured schema target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +202,7 @@ fn def_ref(name: &str) -> Value {
     json!({ "$ref": format!("#/$defs/{name}") })
 }
 
-fn action_defs() -> Value {
+fn action_defs(flags: ToolGateFlags) -> Value {
     let screen_point = strict_object(vec![("x", int_type()), ("y", int_type())]);
     let window_point = strict_object(vec![
         ("window", int_type()),
@@ -256,94 +323,120 @@ fn action_defs() -> Value {
             ]),
         ]
     });
-    let action_kind = json!({
-        "anyOf": [
-            strict_object(vec![
-                ("action", string_enum(&["move_mouse"])),
-                ("target", def_ref("action_target")),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["click"])),
-                ("target", def_ref("action_target")),
-                ("button", def_ref("mouse_button")),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["double_click"])),
-                ("target", def_ref("action_target")),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["drag"])),
-                ("button", def_ref("mouse_button")),
-                ("points", array_of(def_ref("screen_point"))),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["draw_canvas"])),
-                ("canvas_rect", def_ref("rect")),
-                ("preserve_aspect", bool_type()),
-                ("strokes", array_of(def_ref("canvas_primitive"))),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["scroll"])),
-                ("target", nullable(def_ref("action_target"))),
-                ("delta_x", int_type()),
-                ("delta_y", int_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["mouse_hold"])),
-                ("target", nullable(def_ref("action_target"))),
-                ("button", def_ref("mouse_button")),
-                ("down", bool_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["type_text"])),
-                ("target", nullable(def_ref("action_target"))),
-                ("text", str_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["press_key"])),
-                ("keys", array_of(str_type())),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["key_hold"])),
-                ("keys", array_of(str_type())),
-                ("down", bool_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["focus_window"])),
-                ("window", int_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["invoke_control"])),
-                ("target", def_ref("ui_target_ref")),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["set_control_value"])),
-                ("target", def_ref("ui_target_ref")),
-                ("value", str_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["select_control_item"])),
-                ("target", def_ref("ui_target_ref")),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["observe"])),
-                ("window", nullable(int_type())),
-                ("capture", bool_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["look_at_region"])),
-                ("rect", def_ref("rect")),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["wait"])),
-                ("duration_ms", int_type()),
-            ]),
-            strict_object(vec![
-                ("action", string_enum(&["launch_app"])),
-                ("executable", str_type()),
-                ("args", array_of(str_type())),
-                ("working_dir", nullable(str_type())),
-            ]),
+    let mut action_variants = vec![
+        strict_object(vec![
+            ("action", string_enum(&["move_mouse"])),
+            ("target", def_ref("action_target")),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["click"])),
+            ("target", def_ref("action_target")),
+            ("button", def_ref("mouse_button")),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["double_click"])),
+            ("target", def_ref("action_target")),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["drag"])),
+            ("button", def_ref("mouse_button")),
+            ("points", array_of(def_ref("screen_point"))),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["scroll"])),
+            ("target", nullable(def_ref("action_target"))),
+            ("delta_x", int_type()),
+            ("delta_y", int_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["mouse_hold"])),
+            ("target", nullable(def_ref("action_target"))),
+            ("button", def_ref("mouse_button")),
+            ("down", bool_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["type_text"])),
+            ("target", nullable(def_ref("action_target"))),
+            ("text", str_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["press_key"])),
+            ("keys", array_of(str_type())),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["key_hold"])),
+            ("keys", array_of(str_type())),
+            ("down", bool_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["focus_window"])),
+            ("window", int_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["window_arrange"])),
+            ("window", int_type()),
+            (
+                "mode",
+                string_enum(&[
+                    "minimize",
+                    "maximize",
+                    "restore",
+                    "snap_left",
+                    "snap_right",
+                    "snap_top",
+                    "snap_bottom",
+                    "center",
+                ]),
+            ),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["invoke_control"])),
+            ("target", def_ref("ui_target_ref")),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["set_control_value"])),
+            ("target", def_ref("ui_target_ref")),
+            ("value", str_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["select_control_item"])),
+            ("target", def_ref("ui_target_ref")),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["observe"])),
+            ("window", nullable(int_type())),
+            ("capture", bool_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["look_at_region"])),
+            ("rect", def_ref("rect")),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["wait"])),
+            ("duration_ms", int_type()),
+        ]),
+        strict_object(vec![
+            ("action", string_enum(&["launch_app"])),
+            ("executable", str_type()),
+            ("args", array_of(str_type())),
+            ("working_dir", nullable(str_type())),
+        ]),
+        strict_object(vec![("action", string_enum(&["clipboard_read"]))]),
+        strict_object(vec![
+            ("action", string_enum(&["clipboard_write"])),
+            ("text", str_type()),
+        ]),
+    ];
+    if flags.allows(ToolGateFlags::DRAW) {
+        action_variants.push(strict_object(vec![
+            ("action", string_enum(&["draw_canvas"])),
+            ("canvas_rect", def_ref("rect")),
+            ("preserve_aspect", bool_type()),
+            ("strokes", array_of(def_ref("canvas_primitive"))),
+        ]));
+    }
+    if flags.allows(ToolGateFlags::FS) {
+        action_variants.extend([
             strict_object(vec![
                 ("action", string_enum(&["fs_list"])),
                 ("path", str_type()),
@@ -363,11 +456,36 @@ fn action_defs() -> Value {
                 ("path", str_type()),
             ]),
             strict_object(vec![
-                ("action", string_enum(&["run_process"])),
-                ("executable", str_type()),
-                ("args", array_of(str_type())),
-                ("working_dir", nullable(str_type())),
+                ("action", string_enum(&["fs_move"])),
+                ("from", str_type()),
+                ("to", str_type()),
+                ("create_dirs", bool_type()),
             ]),
+            strict_object(vec![
+                ("action", string_enum(&["fs_copy"])),
+                ("from", str_type()),
+                ("to", str_type()),
+                ("create_dirs", bool_type()),
+            ]),
+            strict_object(vec![
+                ("action", string_enum(&["edit_file"])),
+                ("path", str_type()),
+                ("old_text", str_type()),
+                ("new_text", str_type()),
+                ("replace_all", bool_type()),
+            ]),
+        ]);
+    }
+    if flags.allows(ToolGateFlags::PROCESS) {
+        action_variants.push(strict_object(vec![
+            ("action", string_enum(&["run_process"])),
+            ("executable", str_type()),
+            ("args", array_of(str_type())),
+            ("working_dir", nullable(str_type())),
+        ]));
+    }
+    if flags.allows(ToolGateFlags::BROWSER) {
+        action_variants.extend([
             strict_object(vec![
                 ("action", string_enum(&["browser_navigate"])),
                 ("endpoint_port", int_type()),
@@ -393,15 +511,18 @@ fn action_defs() -> Value {
                 ("selector", str_type()),
                 ("text", str_type()),
             ]),
-            strict_object(vec![
-                ("action", string_enum(&["annotate_screen"])),
-                ("title", nullable(str_type())),
-                ("message", nullable(str_type())),
-                ("annotations", array_of(def_ref("screen_annotation"))),
-                ("clear", bool_type()),
-            ]),
-        ]
-    });
+        ]);
+    }
+    if flags.allows(ToolGateFlags::ANNOTATE) {
+        action_variants.push(strict_object(vec![
+            ("action", string_enum(&["annotate_screen"])),
+            ("title", nullable(str_type())),
+            ("message", nullable(str_type())),
+            ("annotations", array_of(def_ref("screen_annotation"))),
+            ("clear", bool_type()),
+        ]));
+    }
+    let action_kind = json!({ "anyOf": action_variants });
     let verification = json!({
         "anyOf": [
             strict_object(vec![("type", string_enum(&["none"]))]),
@@ -452,46 +573,61 @@ fn action_defs() -> Value {
         ("verification", def_ref("verification")),
     ]);
 
-    json!({
-        "screen_point": screen_point,
-        "window_point": window_point,
-        "rect": rect,
-        "mouse_button": mouse_button,
-        "ui_query": ui_query,
-        "ui_target_ref": ui_target_ref,
-        "action_target": action_target,
-        "screen_annotation": screen_annotation,
-        "canvas_primitive": canvas_primitive,
-        "action_kind": action_kind,
-        "verification": verification,
-        "action_step": action_step,
-    })
+    let mut defs = serde_json::Map::new();
+    defs.insert("screen_point".to_string(), screen_point);
+    defs.insert("window_point".to_string(), window_point);
+    defs.insert("rect".to_string(), rect);
+    defs.insert("mouse_button".to_string(), mouse_button);
+    defs.insert("ui_query".to_string(), ui_query);
+    defs.insert("ui_target_ref".to_string(), ui_target_ref);
+    defs.insert("action_target".to_string(), action_target);
+    if flags.allows(ToolGateFlags::ANNOTATE) {
+        defs.insert("screen_annotation".to_string(), screen_annotation);
+    }
+    if flags.allows(ToolGateFlags::DRAW) {
+        defs.insert("canvas_primitive".to_string(), canvas_primitive);
+    }
+    defs.insert("action_kind".to_string(), action_kind);
+    defs.insert("verification".to_string(), verification);
+    defs.insert("action_step".to_string(), action_step);
+    Value::Object(defs)
 }
 
-fn with_action_defs(mut root: Value) -> Value {
+fn with_action_defs(mut root: Value, flags: ToolGateFlags) -> Value {
     if let Value::Object(ref mut map) = root {
-        map.insert("$defs".to_string(), action_defs());
+        map.insert("$defs".to_string(), action_defs(flags));
     }
     root
 }
 
 fn build_turn_plan_schema() -> Value {
-    with_action_defs(strict_object(vec![
-        ("done", bool_type()),
-        ("summary", str_type()),
-        ("display_text", nullable(str_type())),
-        ("question", nullable(str_type())),
-        ("needs_vision", bool_type()),
-        ("blocked", bool_type()),
-        ("steps", array_of(def_ref("action_step"))),
-    ]))
+    build_turn_plan_schema_gated(ToolGateFlags::ALL)
+}
+
+fn build_turn_plan_schema_gated(flags: ToolGateFlags) -> Value {
+    // Emit `steps` FIRST so incremental SSE scanners can dispatch `steps[0]` while `steps[1..N]` stream.
+    with_action_defs(
+        strict_object(vec![
+            ("steps", array_of(def_ref("action_step"))),
+            ("done", bool_type()),
+            ("summary", str_type()),
+            ("display_text", nullable(str_type())),
+            ("question", nullable(str_type())),
+            ("needs_vision", bool_type()),
+            ("blocked", bool_type()),
+        ]),
+        flags,
+    )
 }
 
 fn build_agent_plan_schema() -> Value {
-    with_action_defs(strict_object(vec![
-        ("summary", str_type()),
-        ("steps", array_of(def_ref("action_step"))),
-    ]))
+    with_action_defs(
+        strict_object(vec![
+            ("steps", array_of(def_ref("action_step"))),
+            ("summary", str_type()),
+        ]),
+        ToolGateFlags::ALL,
+    )
 }
 
 fn build_interpretation_schema() -> Value {
@@ -503,11 +639,14 @@ fn build_interpretation_schema() -> Value {
 }
 
 fn build_recovery_plan_schema() -> Value {
-    with_action_defs(strict_object(vec![
-        ("should_retry", bool_type()),
-        ("reason", str_type()),
-        ("replacement_steps", array_of(def_ref("action_step"))),
-    ]))
+    with_action_defs(
+        strict_object(vec![
+            ("replacement_steps", array_of(def_ref("action_step"))),
+            ("should_retry", bool_type()),
+            ("reason", str_type()),
+        ]),
+        ToolGateFlags::ALL,
+    )
 }
 
 fn build_transcript_schema() -> Value {
@@ -545,6 +684,12 @@ fn _assert_exhaustive_schema_coverage(
         | ActionKind::FsRead { .. }
         | ActionKind::FsWrite { .. }
         | ActionKind::FsDelete { .. }
+        | ActionKind::FsMove { .. }
+        | ActionKind::FsCopy { .. }
+        | ActionKind::EditFile { .. }
+        | ActionKind::ClipboardRead
+        | ActionKind::ClipboardWrite { .. }
+        | ActionKind::WindowArrange { .. }
         | ActionKind::RunProcess { .. }
         | ActionKind::BrowserNavigate { .. }
         | ActionKind::BrowserExtract { .. }

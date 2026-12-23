@@ -1,52 +1,70 @@
-# Seadive v0.1.7
+# Seadive v0.1.8
 
-Release **v0.1.7** adds dense token-lean prompt formatting, native WinRT WIC
-JPEG vision encoding, persisted SQLite v3 task telemetry (tokens, cache hits,
-stage timings, and payload sizes), a full TUI multi-key manager for
-`keys.dpapi`, startup Uninstall registry sync, hardened model downloads,
-cached ONNX icon detection, paced ink dragging, and a tighter default provider
-timeout (`30 s`).
+Release **v0.1.8** adds native Gemini API support with SSE streaming step
+execution, tool-gated JSON schemas, dirty-rect screen capture, pooled CDP
+browser automation, new zero-pixel file/clipboard/window actions, major
+on-device Moonshine STT & Silero VAD v6.3 upgrades (causal AGC, keyterm Trie
+biasing, speculative tail decoding, zero-copy mmap model loading, LLC CPU
+pinning, and Turbo CPU hardware profiling), and the new `seadive-bench`
+benchmark workspace crate.
 
-## What's new in v0.1.7
+## What's new in v0.1.8
 
-- **Dense token-lean prompt formatting (`format_compact_prompt_context`):**
-  Formats `CompactContext` into a compact line-oriented representation (~4–6×
-  fewer tokens than verbose nested JSON) while preserving exact element IDs,
-  rects, selectors, pre-resolved hints, and prefix-cache ordering. Adds
-  `ElementAnchorState::assign_persistent_ids` for stateless single-turn calls.
-- **Native WinRT WIC JPEG encoding (`seadive-windows::image`):** Encodes
-  vision screenshots via `Windows.Graphics.Imaging.BitmapEncoder` with zero
-  extra crate dependencies (`EncodedFrameImage`), significantly shrinking
-  vision upload payloads.
-- **Persisted task telemetry (SQLite schema v3):** Adds `TurnUsage` reporting
-  across `IntelligenceProvider` and migrates `tasks` to schema v3 to persist
-  `turns_executed`, `model_name`, prompt/cached/completion/reasoning tokens,
-  LLM/observe/SoM/encode timings, and wire/image byte totals.
-- **TUI multi-key manager (`keys.dpapi`):** Expands the terminal provider
-  modal with full `ManageKeys` support — list masked keys, add, rename, toggle
-  enabled/disabled, reorder priority, and confirm delete — matching the GUI
-  and CLI.
-- **Startup Uninstall registry sync:** Calls `sync_current_install_version()`
-  on startup to repair stale Control Panel / Settings version entries when the
-  running binary lives inside a matching Inno Setup install directory, skipping
-  writes when already in sync.
-- **Hardened model downloads & validation:** Validates minimum file sizes on
-  `model_int8.onnx` and Moonshine Streaming assets (`is_valid_model_file`,
-  `min_moonshine_file_bytes`), retries HTTP `503`/transient errors with
-  per-chunk idle timeouts and content-length verification, and retries
-  `fs::rename` briefly against Windows Defender/indexer locks.
-- **Runtime reliability & responsiveness:**
-  - Caches the loaded ONNX `icon_detect` session globally across runs in
-    `observer.rs`.
-  - Paces `drag_path` mouse batches (`4` points / `1 ms`, `8 ms` down/up dwell)
-    so WinUI 3 and Chromium ink pipelines do not coalesce away strokes.
-  - Rejects incompatible `assert_dom_change` specs attached to non-browser
-    actions (such as native New Tab button clicks) before timeout recovery can
-    misfire.
-  - Adds `resolve_direct_start_app_executable` for faster direct Win32 Start
-    Menu launches.
-  - Lowers the default provider timeout from `120 s` to `30 s`.
-  - Adds a `perf_xray` example under `crates/seadive-session/examples/`.
+- **Native Gemini provider & streaming step execution (`seadive-intelligence`):**
+  - Adds native Gemini `generateContent` / `streamGenerateContent` request
+    building and SSE line handling (`build_gemini_native_request_body`,
+    `apply_gemini_sse_data_line`) with status-based cooldown fallback to the
+    OpenAI-compatible endpoint (`gemini_native_cooldown_for_status`), explicit
+    `thinkingConfig` resolution (`resolve_effective_thinking_mode`), and
+    `prior_turn_messages` KV prefix-cache reuse.
+  - Adds `StreamingStepsScanner` to extract completed step JSON snippets
+    incrementally from streamed responses, plus `ToolGateFlags` and
+    `turn_plan_response_format_gated` to prune unused action schemas per turn.
+  - Defaults vision uploads to low detail unless `high_detail_vision` is set.
+- **New deterministic desktop actions (`seadive-core`, `seadive-agent`, `seadive-windows`, `seadive-actuation`, `seadive-safety`):**
+  - Adds `FsMove`, `FsCopy`, `EditFile` (scoped UTF-8 search-and-replace),
+    `ClipboardRead`, `ClipboardWrite`, and `WindowArrange`
+    (`move_resize_window` / `arrange_window`), wired into `ApprovalMode` and
+    TUI/GUI action labels.
+  - Adds safe Win32 clipboard helpers with `ClipboardSwapGuard` history/cloud
+    exclusion flags so keyboard typing can swap text via `Ctrl+V` for inputs
+    of 25+ characters while restoring the previous clipboard.
+  - Adds hardware scancode population (`MapVirtualKeyW`) and `KeyReleaseGuard`
+    reverse key-up cleanup in `keyboard.rs`.
+- **Faster perception & capture (`seadive-capture`, `seadive-perception`, `seadive-windows`, `seadive-intelligence`):**
+  - Adds `PrimaryMonitorFrame` with `capture_primary_monitor_with_dirty_rects`
+    and `capture_primary_monitor_shared` to skip CPU readback when pixels are
+    unchanged and copy only dirty regions; adds `compute_frame_diff_dirty_rects`,
+    `recognize_frame_region_shared`, UIA cache epoch invalidation
+    (`bump_uia_cache_epoch`), and richer UIA element metadata (`value`,
+    `toggle_state`, `is_selected`, `expand_collapse_state`, `help_text`,
+    `accelerator_key`).
+  - Updates SoM badge rendering to translucent fills with outside placement
+    and collision avoidance on small icons, and hides dense UIA overlays when
+    `marks.len() > 20`.
+- **Pooled CDP browser automation (`seadive-browser`):**
+  - Reuses WebSocket CDP connections with reconnect-on-drop, completes
+    navigation via `Page.loadEventFired` / loader ID instead of eval polling,
+    tracks shadow DOM and form-value change markers, adds network-idle waiting,
+    and rejects Playwright pseudo-selectors while supporting AX extract/select.
+- **On-device Voice / STT upgrades (`seadive-intelligence`, `seadive-session`, `seadive-windows`):**
+  - Adds `stt_dsp.rs` (80 Hz Butterworth HPF, pre-roll-seeded causal `SpeechAgc`
+    with soft-knee `tanh` limiter, `SpeakerRmsEma`, speech-only token budgets,
+    and O(1) n-gram repetition detection) and `stt_bias.rs` (active-window
+    prefix `KeytermTrie` shallow fusion).
+  - Adds speculative tail finalization with rollback/commit on resumed speech,
+    zero-copy read-only memory-mapped model loading (`seadive-windows::MappedFile`),
+    LLC/P-core hybrid CPU topology detection (`ort_llc_thread_config`),
+    SHA-256 verified downloads (`seadive_core::sha256_hex`, Silero VAD v6.3
+    verification), and persistent `hw_profile.json` (`HardwareProfile`) for
+    adaptive `Medium` vs `Small` (Turbo CPU Mode) recommendations.
+  - Adds `cache_hit_ratio`, `ms_per_turn`, and `estimated_cost_usd` helpers on
+    persisted v3 task telemetry (`seadive-memory`).
+- **Benchmark suite (`crates/seadive-bench`):**
+  - Adds the `seadive-bench` workspace crate with a 60-task catalog across 6
+    workforce domains (`finance`, `dev`, `web`, `windows`, `admin`, `visual`),
+    sandboxed task runner, evaluator, scoring, telemetry, side-by-side report
+    comparison, and Markdown/HTML report generation.
 
 ## Download assets
 

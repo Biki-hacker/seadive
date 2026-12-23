@@ -1350,6 +1350,7 @@ fn run_overlay_thread(
         };
 
         // Sibling non-click-through window hosting ONLY the clickable Turn Off / Yes / No buttons.
+        crate::window::exclude_window_from_capture(hwnd);
         if let Ok(mut state) = (*raw_ptr).try_borrow_mut() {
             state.parent_hwnd = hwnd;
         }
@@ -1368,6 +1369,7 @@ fn run_overlay_thread(
             Some(raw_ptr.cast::<c_void>()),
         ) && let Ok(mut state) = (*raw_ptr).try_borrow_mut()
         {
+            crate::window::exclude_window_from_capture(ctrl_hwnd);
             state.ctrl_hwnd = ctrl_hwnd;
         }
 

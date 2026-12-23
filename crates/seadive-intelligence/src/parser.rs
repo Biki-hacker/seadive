@@ -173,6 +173,12 @@ fn canonical_action_name(raw: &str) -> String {
         "read_file" => "fs_read".to_string(),
         "list_dir" | "list_files" | "list_directory" => "fs_list".to_string(),
         "delete_file" | "delete" => "fs_delete".to_string(),
+        "move_file" | "rename_file" | "mv" => "fs_move".to_string(),
+        "copy_file" | "cp" => "fs_copy".to_string(),
+        "patch_file" | "replace_in_file" => "edit_file".to_string(),
+        "arrange_window" | "snap_window" => "window_arrange".to_string(),
+        "read_clipboard" => "clipboard_read".to_string(),
+        "write_clipboard" | "copy_text" => "clipboard_write".to_string(),
         "navigate" | "browse" | "goto" | "open_url" => "browser_navigate".to_string(),
         "extract" | "extract_text" => "browser_extract".to_string(),
         "dom_click" | "web_click" => "browser_click".to_string(),
@@ -309,6 +315,291 @@ fn normalize_step_object(step: &mut serde_json::Value, index: usize) {
     }
 }
 
+fn expand_terse_tuple(tuple: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let Some(op) = tuple.first().and_then(serde_json::Value::as_str) else {
+        return Vec::new();
+    };
+    let elem_target = |v: &serde_json::Value| -> Option<serde_json::Value> {
+        let id = v.as_u64()?;
+        (id > 0).then(|| serde_json::json!({ "kind": "element_id", "value": id }))
+    };
+    match op {
+        "c" => {
+            let Some(target) = tuple.get(1).and_then(elem_target) else {
+                return Vec::new();
+            };
+            let button = match tuple.get(2).and_then(serde_json::Value::as_str) {
+                Some("r" | "right") => "right",
+                Some("m" | "middle") => "middle",
+                _ => "left",
+            };
+            vec![serde_json::json!({
+                "action": { "action": "click", "target": target, "button": button }
+            })]
+        }
+        "dc" => {
+            let Some(target) = tuple.get(1).and_then(elem_target) else {
+                return Vec::new();
+            };
+            vec![serde_json::json!({
+                "action": { "action": "double_click", "target": target }
+            })]
+        }
+        "t" => {
+            let target = tuple.get(1).and_then(elem_target);
+            let Some(text) = tuple.get(2).and_then(serde_json::Value::as_str) else {
+                return Vec::new();
+            };
+            let clear = tuple
+                .get(3)
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_u64() == Some(1));
+            let submit = tuple
+                .get(4)
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_u64() == Some(1));
+            let mut out = Vec::with_capacity(4);
+            if clear {
+                if let Some(t) = target.clone() {
+                    out.push(serde_json::json!({
+                        "action": { "action": "click", "target": t, "button": "left" }
+                    }));
+                }
+                out.push(serde_json::json!({
+                    "action": { "action": "press_key", "keys": ["ctrl", "a"] }
+                }));
+                out.push(serde_json::json!({
+                    "action": { "action": "type_text", "target": serde_json::Value::Null, "text": text }
+                }));
+            } else {
+                out.push(serde_json::json!({
+                    "action": { "action": "type_text", "target": target, "text": text }
+                }));
+            }
+            if submit {
+                out.push(serde_json::json!({
+                    "action": { "action": "press_key", "keys": ["enter"] }
+                }));
+            }
+            out
+        }
+        "k" => {
+            let keys: Vec<String> = match tuple.get(1) {
+                Some(serde_json::Value::String(s)) => s
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                Some(serde_json::Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                _ => return Vec::new(),
+            };
+            vec![serde_json::json!({ "action": { "action": "press_key", "keys": keys } })]
+        }
+        "sc" => {
+            let dy = tuple
+                .get(1)
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(-3);
+            let target = tuple.get(2).and_then(elem_target);
+            vec![serde_json::json!({
+                "action": { "action": "scroll", "target": target, "delta_x": 0, "delta_y": dy }
+            })]
+        }
+        "f" => {
+            let Some(wid) = tuple.get(1).and_then(serde_json::Value::as_i64) else {
+                return Vec::new();
+            };
+            vec![serde_json::json!({
+                "action": { "action": "focus_window", "window": wid }
+            })]
+        }
+        "w" => {
+            let ms = tuple
+                .get(1)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(200);
+            vec![serde_json::json!({
+                "action": { "action": "wait", "duration_ms": ms }
+            })]
+        }
+        "wa" => {
+            let Some(wid) = tuple.get(1).and_then(serde_json::Value::as_i64) else {
+                return Vec::new();
+            };
+            let Some(mode) = tuple.get(2).and_then(serde_json::Value::as_str) else {
+                return Vec::new();
+            };
+            vec![serde_json::json!({
+                "action": { "action": "window_arrange", "window": wid, "mode": mode }
+            })]
+        }
+        "cr" => vec![serde_json::json!({ "action": { "action": "clipboard_read" } })],
+        "cw" => {
+            let Some(text) = tuple.get(1).and_then(serde_json::Value::as_str) else {
+                return Vec::new();
+            };
+            vec![serde_json::json!({
+                "action": { "action": "clipboard_write", "text": text }
+            })]
+        }
+        "ef" => {
+            let (Some(path), Some(old_text), Some(new_text)) = (
+                tuple.get(1).and_then(serde_json::Value::as_str),
+                tuple.get(2).and_then(serde_json::Value::as_str),
+                tuple.get(3).and_then(serde_json::Value::as_str),
+            ) else {
+                return Vec::new();
+            };
+            let replace_all = tuple
+                .get(4)
+                .is_some_and(|v| v.as_bool() == Some(true) || v.as_u64() == Some(1));
+            vec![serde_json::json!({
+                "action": {
+                    "action": "edit_file",
+                    "path": path,
+                    "old_text": old_text,
+                    "new_text": new_text,
+                    "replace_all": replace_all,
+                }
+            })]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Incremental brace/bracket-depth scanner over streamed SSE JSON text that yields each complete
+/// element of a leading `"steps"` or `"s"` array as soon as it closes — letting callers validate
+/// and dispatch `steps[0]` while `steps[1..N]` are still streaming from the LLM.
+#[derive(Debug, Default)]
+pub struct StreamingStepsScanner {
+    buf: String,
+    array_start: Option<usize>,
+    emitted_count: usize,
+    scan_pos: usize,
+    finished: bool,
+}
+
+impl StreamingStepsScanner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds newly streamed JSON content and returns any newly completed raw step JSON snippets.
+    pub fn push_delta(&mut self, delta: &str) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.buf.push_str(delta);
+        if self.array_start.is_none() {
+            let bytes = self.buf.as_bytes();
+            let key_pos = find_json_key_array(&self.buf, "steps")
+                .or_else(|| find_json_key_array(&self.buf, "s"));
+            if let Some(bracket_idx) = key_pos
+                && bracket_idx < bytes.len()
+            {
+                self.array_start = Some(bracket_idx + 1);
+                self.scan_pos = bracket_idx + 1;
+            } else {
+                return Vec::new();
+            }
+        }
+
+        let mut completed = Vec::new();
+        let bytes = self.buf.as_bytes();
+        loop {
+            while self.scan_pos < bytes.len()
+                && matches!(bytes[self.scan_pos], b' ' | b'\t' | b'\r' | b'\n' | b',')
+            {
+                self.scan_pos += 1;
+            }
+            if self.scan_pos >= bytes.len() {
+                break;
+            }
+            if bytes[self.scan_pos] == b']' {
+                self.finished = true;
+                break;
+            }
+            let opener = bytes[self.scan_pos];
+            if opener != b'{' && opener != b'[' {
+                break;
+            }
+            let start = self.scan_pos;
+            let mut i = start;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escape = false;
+            let mut found_end = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                found_end = Some(i + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            let Some(end) = found_end else {
+                break;
+            };
+            completed.push(self.buf[start..end].to_string());
+            self.emitted_count += 1;
+            self.scan_pos = end;
+        }
+        completed
+    }
+
+    #[must_use]
+    pub const fn emitted_count(&self) -> usize {
+        self.emitted_count
+    }
+}
+
+fn find_json_key_array(text: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\"");
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find(&needle) {
+        let after = from + rel + needle.len();
+        let rest = &text[after..];
+        let mut idx = 0usize;
+        let rb = rest.as_bytes();
+        while idx < rb.len() && rb[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx < rb.len() && rb[idx] == b':' {
+            idx += 1;
+            while idx < rb.len() && rb[idx].is_ascii_whitespace() {
+                idx += 1;
+            }
+            if idx < rb.len() && rb[idx] == b'[' {
+                return Some(after + idx);
+            }
+        }
+        from = after;
+    }
+    None
+}
+
 fn parse_normalized_steps_json<T: serde::de::DeserializeOwned>(
     trimmed: &str,
     steps_key: &str,
@@ -324,13 +615,51 @@ fn parse_normalized_steps_json<T: serde::de::DeserializeOwned>(
         serde_json::from_str(trimmed).map_err(|e| IntelligenceError::InvalidModelResponse {
             reason: format!("malformed {err_label} JSON: {e}"),
         })?;
-    if let Some(steps) = val
-        .as_object_mut()
-        .and_then(|obj| obj.get_mut(steps_key))
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for (idx, step) in steps.iter_mut().enumerate() {
-            normalize_step_object(step, idx);
+    if let Some(obj) = val.as_object_mut() {
+        // Expand terse wire shorthand `{"s":[["c",14],["t",14,"hi",1,1]],"d":true}` transparently.
+        if steps_key == "steps"
+            && !obj.contains_key("steps")
+            && let Some(short_steps) = obj.remove("s")
+        {
+            obj.insert("steps".to_string(), short_steps);
+            obj.entry("done".to_string())
+                .or_insert_with(|| serde_json::Value::Bool(false));
+            obj.entry("summary".to_string())
+                .or_insert_with(|| serde_json::Value::String("turn".to_string()));
+        }
+        if steps_key == "steps"
+            && let Some(short_done) = obj.remove("d")
+        {
+            obj.insert("done".to_string(), short_done);
+        }
+        let mut mark_done = false;
+        if let Some(steps) = obj
+            .get_mut(steps_key)
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            let mut expanded = Vec::with_capacity(steps.len());
+            let mut saw_tuple = false;
+            for item in steps.iter() {
+                if let Some(arr) = item.as_array() {
+                    saw_tuple = true;
+                    if arr.first().and_then(serde_json::Value::as_str) == Some("d") {
+                        mark_done = true;
+                        continue;
+                    }
+                    expanded.extend(expand_terse_tuple(arr));
+                } else {
+                    expanded.push(item.clone());
+                }
+            }
+            if saw_tuple {
+                *steps = expanded;
+            }
+            for (idx, step) in steps.iter_mut().enumerate() {
+                normalize_step_object(step, idx);
+            }
+        }
+        if mark_done {
+            obj.insert("done".to_string(), serde_json::Value::Bool(true));
         }
     }
     serde_json::from_value(val).map_err(|e| IntelligenceError::InvalidModelResponse {

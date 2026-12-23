@@ -13,6 +13,8 @@ pub mod schema;
 pub mod som;
 pub mod steering;
 pub mod stt;
+pub mod stt_bias;
+pub mod stt_dsp;
 pub mod vad;
 
 pub use canvas::{
@@ -35,7 +37,7 @@ pub use context::{
 pub use error::IntelligenceError;
 pub use mock::MockProvider;
 pub use parser::{
-    AgentPlan, Interpretation, RecoveryPlan, Transcript, TurnPlan,
+    AgentPlan, Interpretation, RecoveryPlan, StreamingStepsScanner, Transcript, TurnPlan,
     parse_and_validate_interpretation, parse_and_validate_plan, parse_and_validate_recovery,
     parse_and_validate_transcript, parse_and_validate_turn_plan,
 };
@@ -47,9 +49,11 @@ pub use preprocess::{
 };
 pub use provider::{
     CredentialSource, IntelligenceProvider, OpenAiProvider, RecoveryContext, TurnUsage,
-    apply_prefix_cache_key, apply_thinking_params, supported_thinking_modes,
+    apply_gemini_sse_data_line, apply_prefix_cache_key, apply_thinking_params,
+    build_gemini_native_request_body, gemini_native_cooldown_for_status,
+    resolve_effective_thinking_mode, supported_thinking_modes,
 };
-pub use schema::StructuredSchemaKind;
+pub use schema::{StructuredSchemaKind, ToolGateFlags, turn_plan_response_format_gated};
 pub use som::{
     DEFAULT_MAX_SOM_MARKS, ICON_DETECT_MIN_BYTES, ICON_DETECT_MODEL_DIR_NAME,
     ICON_DETECT_MODEL_DOWNLOAD_URL, ICON_DETECT_MODEL_FILENAME, IconCandidate, IconDetectSession,
@@ -66,13 +70,26 @@ pub use som::{
 pub use steering::{SteeringCommand, parse_steering_command};
 pub use stt::{
     LocalMoonshineStt, LocalTranscriptionStats, MOONSHINE_MEDIUM_DOWNLOAD_URL,
-    MOONSHINE_MEDIUM_MODEL_DIR_NAME, MoonshineStreamSession, OrtHardwareHint, WavDecodeResult,
-    configure_ort_hardware_hint, decode_pcm16_wav_to_f32, default_moonshine_model_dir,
-    download_moonshine_medium_model, missing_moonshine_model_files, recommended_cpu_threads,
+    MOONSHINE_MEDIUM_MODEL_DIR_NAME, MOONSHINE_SMALL_DOWNLOAD_URL, MOONSHINE_SMALL_MODEL_DIR_NAME,
+    ModelBytes, ModelBytesLoader, MoonshineModelTier, MoonshineStreamSession, OrtHardwareHint,
+    WavDecodeResult, configure_model_bytes_loader, configure_ort_hardware_hint,
+    configure_ort_hardware_hint_ex, decode_pcm16_wav_to_f32, default_moonshine_model_dir,
+    default_moonshine_model_dir_for_tier, download_moonshine_medium_model,
+    download_moonshine_model_for_tier, evict_moonshine_engine_cache, measured_decoder_ms_per_token,
+    missing_moonshine_model_files, recommended_cpu_threads, recommended_decoder_threads,
     resolve_moonshine_model_dir, resolve_moonshine_model_dir_with_override,
+    set_measured_decoder_ms_per_token,
+};
+pub use stt_bias::{
+    DEFAULT_KEYTERM_BIAS, DEFAULT_STEERING_BIAS_TERMS, KEYTERM_MARGIN_GATE, KeytermTrie,
+    build_keyterm_trie_with_encoder, collect_bias_phrases,
+};
+pub use stt_dsp::{
+    SpeakerRmsEma, SpeechAgc, detect_ngram_repetition, slice_peak, slice_rms, speech_token_budget,
 };
 pub use vad::{
     SILERO_VAD_DOWNLOAD_URL, SILERO_VAD_MIN_BYTES, SILERO_VAD_MODEL_DIR_NAME,
-    SILERO_VAD_MODEL_FILENAME, SileroVadSession, VAD_CHUNK_SAMPLES, VadEvent, VoiceActivityTracker,
-    default_silero_vad_model_path, download_silero_vad_model, resolve_silero_vad_model_path,
+    SILERO_VAD_MODEL_FILENAME, SILERO_VAD_SHA256, SileroVadSession, VAD_CHUNK_SAMPLES, VadEvent,
+    VoiceActivityTracker, default_silero_vad_model_path, download_silero_vad_model,
+    resolve_silero_vad_model_path,
 };

@@ -11,19 +11,21 @@ use seadive_core::DesktopError;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    CALLBACK_EVENT, HWAVEIN, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEHDR, WHDR_DONE,
-    eCapture, eConsole, waveInAddBuffer, waveInClose, waveInGetNumDevs, waveInOpen,
-    waveInPrepareHeader, waveInReset, waveInStart, waveInStop, waveInUnprepareHeader,
+    AUDCLNT_STREAMOPTIONS, AUDCLNT_STREAMOPTIONS_NONE, AUDCLNT_STREAMOPTIONS_RAW,
+    AudioCategory_Speech, AudioClientProperties, CALLBACK_EVENT, HWAVEIN, IAudioCaptureClient,
+    IAudioClient, IAudioClient2, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEHDR, WHDR_DONE, eCapture, eConsole, waveInAddBuffer,
+    waveInClose, waveInGetNumDevs, waveInOpen, waveInPrepareHeader, waveInReset, waveInStart,
+    waveInStop, waveInUnprepareHeader,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects};
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 
-use crate::cpu::{MmcssAudioGuard, pin_current_thread_to_p_cores};
+use crate::cpu::MmcssAudioGuard;
 
 const TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 const TARGET_CHANNELS: u16 = 1;
@@ -193,7 +195,8 @@ impl MicRecorder {
         let worker = std::thread::Builder::new()
             .name("seadive-audio-capture".to_string())
             .spawn(move || {
-                pin_current_thread_to_p_cores(true);
+                // Keep audio capture off the MLAS inference pool so DMA interrupts never evict
+                // encoder/decoder L1/L2 cache lines; MMCSS `Pro Audio` ensures glitch-free scheduling.
                 let _mmcss = MmcssAudioGuard::enter();
 
                 match capture_wasapi(
@@ -812,35 +815,99 @@ fn capture_wasapi(
                 detail: e.to_string(),
             }
         })?;
-    let audio_client: IAudioClient =
-        unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|e| DesktopError::PlatformError {
-            operation: "IMMDevice::Activate(IAudioClient)",
-            detail: e.to_string(),
-        })?;
-
-    let wfx_raw =
-        unsafe { audio_client.GetMixFormat() }.map_err(|e| DesktopError::PlatformError {
-            operation: "IAudioClient::GetMixFormat",
-            detail: e.to_string(),
-        })?;
-    let _wfx_guard = CoTaskMemWfx(wfx_raw);
-    let fmt = inspect_waveformat(wfx_raw)?;
 
     // Request 20ms event-driven native buffer (hardware engine picks optimal endpoint period <= 10ms).
+    // Attempt `AudioCategory_Speech` + `AUDCLNT_STREAMOPTIONS_RAW` first to bypass OEM noise gates
+    // that clip leading /s/, /f/, /t/ consonants; fall back cleanly if the driver rejects RAW mode.
     let buffer_duration_100ns = 200_000_i64;
-    unsafe {
-        audio_client.Initialize(
-            AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            buffer_duration_100ns,
-            0,
-            wfx_raw,
-            None,
-        )
+    let init_modes: [(bool, AUDCLNT_STREAMOPTIONS); 3] = [
+        (true, AUDCLNT_STREAMOPTIONS_RAW),
+        (true, AUDCLNT_STREAMOPTIONS_NONE),
+        (false, AUDCLNT_STREAMOPTIONS_NONE),
+    ];
+    let mut init_ok: Option<(IAudioClient, CoTaskMemWfx, NativeFormatInfo)> = None;
+    let mut last_init_err: Option<DesktopError> = None;
+
+    for (set_props, options) in init_modes {
+        let client: IAudioClient = match unsafe { device.Activate(CLSCTX_ALL, None) } {
+            Ok(c) => c,
+            Err(e) => {
+                last_init_err = Some(DesktopError::PlatformError {
+                    operation: "IMMDevice::Activate(IAudioClient)",
+                    detail: e.to_string(),
+                });
+                continue;
+            }
+        };
+        if set_props && let Ok(client2) = client.cast::<IAudioClient2>() {
+            let props = AudioClientProperties {
+                cbSize: size_of::<AudioClientProperties>() as u32,
+                bIsOffload: false.into(),
+                eCategory: AudioCategory_Speech,
+                Options: options,
+            };
+            // SAFETY: `props` has `cbSize` set to the exact struct size and lives for this call.
+            if let Err(err) = unsafe { client2.SetClientProperties(&props) } {
+                tracing::debug!(?options, error = %err, "IAudioClient2::SetClientProperties rejected");
+                if options == AUDCLNT_STREAMOPTIONS_RAW {
+                    continue;
+                }
+            }
+        }
+        let wfx_raw = match unsafe { client.GetMixFormat() } {
+            Ok(p) => p,
+            Err(e) => {
+                last_init_err = Some(DesktopError::PlatformError {
+                    operation: "IAudioClient::GetMixFormat",
+                    detail: e.to_string(),
+                });
+                continue;
+            }
+        };
+        let wfx_guard = CoTaskMemWfx(wfx_raw);
+        let fmt = match inspect_waveformat(wfx_raw) {
+            Ok(f) => f,
+            Err(e) => {
+                last_init_err = Some(e);
+                continue;
+            }
+        };
+        match unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                buffer_duration_100ns,
+                0,
+                wfx_raw,
+                None,
+            )
+        } {
+            Ok(()) => {
+                tracing::debug!(
+                    set_props,
+                    raw_capture = (options == AUDCLNT_STREAMOPTIONS_RAW),
+                    sample_rate = fmt.sample_rate,
+                    channels = fmt.channels,
+                    "WASAPI capture initialized"
+                );
+                init_ok = Some((client, wfx_guard, fmt));
+                break;
+            }
+            Err(e) => {
+                tracing::debug!(?options, error = %e, "WASAPI Initialize failed; trying fallback");
+                last_init_err = Some(DesktopError::PlatformError {
+                    operation: "IAudioClient::Initialize",
+                    detail: e.to_string(),
+                });
+            }
+        }
     }
-    .map_err(|e| DesktopError::PlatformError {
-        operation: "IAudioClient::Initialize",
-        detail: e.to_string(),
+
+    let (audio_client, _wfx_guard, fmt) = init_ok.ok_or_else(|| {
+        last_init_err.unwrap_or_else(|| DesktopError::PlatformError {
+            operation: "IAudioClient::Initialize",
+            detail: "all WASAPI capture initialization modes failed".to_string(),
+        })
     })?;
 
     let audio_event = SharedEventHandle::create_auto_reset()?;

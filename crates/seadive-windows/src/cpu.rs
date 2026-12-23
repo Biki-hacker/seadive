@@ -1,13 +1,16 @@
-//! Bare-metal Windows CPU topology detection (P-core vs E-core), thread pinning,
-//! MMCSS audio priority elevation, and sub-millisecond high-resolution waitable timers.
+//! Bare-metal Windows LLC-domain CPU topology discovery (Intel Hybrid, AMD Zen/Dual-CCD/X3D,
+//! ARM64 Oryon clusters), 1-based ORT thread affinity pinning, MMCSS audio elevation, physical
+//! memory/ISA queries, and sub-millisecond waitable timers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::{
-    CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    CpuSetInformation, GetSystemCpuSetInformation, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    SYSTEM_CPU_SET_INFORMATION,
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
@@ -18,31 +21,222 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::w;
 
-/// Snapshot of hybrid CPU topology discovered via `GetSystemCpuSetInformation`.
+/// Raw logical processor descriptor captured from `SYSTEM_CPU_SET_INFORMATION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RawCpuSetEntry {
+    id: u32,
+    group: u16,
+    logical_index: u8,
+    core_index: u8,
+    llc_index: u8,
+    numa_node: u8,
+    efficiency_class: u8,
+    scheduling_class: u8,
+}
+
+/// Snapshot of host CPU topology grouped by `(NumaNodeIndex, LastLevelCacheIndex)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuTopology {
-    /// Total logical processors visible in group 0 / all groups.
+    /// Total logical processors visible across all processor groups.
     pub total_logical_cpus: usize,
-    /// Number of physical Performance cores (distinct `CoreIndex` at highest efficiency class).
+    /// Number of distinct LLC domains observed across the system.
+    pub llc_domain_count: usize,
+    /// Number of physical cores inside the chosen high-performance LLC domain.
     pub p_core_physical_count: usize,
-    /// All logical processor indices (`0..N`) belonging to P-cores.
+    /// All logical processor indices (within Group 0 unless multi-group) in the chosen domain.
     pub p_core_logical_ids: Vec<u32>,
-    /// Non-SMT (one logical CPU per physical P-core) indices (`0..N`).
+    /// One primary logical processor index per physical core in the chosen domain.
     pub p_core_primary_logical_ids: Vec<u32>,
-    /// Windows CPU Set IDs (`SYSTEM_CPU_SET_INFORMATION.CpuSet.Id`) for P-cores.
+    /// 1-based ONNX Runtime processor affinity IDs (`group * 64 + logical_index + 1`) for the
+    /// recommended encoder inference pool (index 0 = calling STT worker thread).
+    pub ort_pool_affinity_ids: Vec<u32>,
+    /// Windows CPU Set IDs (`SYSTEM_CPU_SET_INFORMATION.CpuSet.Id`) for the chosen LLC domain.
     pub p_core_cpu_set_ids: Vec<u32>,
+    /// Single CPU Set ID reserved exclusively for worker #0 (the STT thread itself).
+    pub primary_worker_cpu_set_id: Option<u32>,
+    /// Recommended compute-bound thread count for `encoder.ort` / `frontend.model.ort`.
+    pub encoder_threads: usize,
+    /// Recommended memory-bandwidth-bound thread count for `decoder_kv.ort`.
+    pub decoder_threads: usize,
     /// Highest `EfficiencyClass` observed (`0` on homogeneous CPUs).
     pub max_efficiency_class: u8,
-    /// True when heterogeneous efficiency classes exist (e.g., Intel P+E hybrid).
+    /// True when heterogeneous efficiency classes exist (e.g. Intel P+E, AMD Zen 4/5 + 4c/5c).
     pub is_hybrid: bool,
+    /// True when thread pinning inside a single LLC/P-core domain should be enforced.
+    pub should_pin_llc: bool,
+}
+
+/// Structured ONNX Runtime thread pool configuration derived from LLC-domain discovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrtThreadConfig {
+    pub encoder_threads: usize,
+    pub decoder_threads: usize,
+    pub encoder_affinities: Option<String>,
+    pub decoder_affinities: Option<String>,
+    pub primary_cpu_set_id: Option<u32>,
+    pub p_core_cpu_set_ids: Vec<u32>,
 }
 
 static TOPOLOGY: OnceLock<CpuTopology> = OnceLock::new();
 
-/// Queries and caches Windows hybrid CPU topology (`GetSystemCpuSetInformation`).
+/// Computes the 1-based ONNX Runtime logical processor affinity ID required on Windows:
+/// Group 0 uses `1..=64`, Group 1 uses `65..=128`, etc.
+#[must_use]
+pub const fn ort_affinity_id(group: u16, logical_index: u8) -> u32 {
+    (group as u32) * 64 + (logical_index as u32) + 1
+}
+
+/// Queries and caches Windows LLC-domain CPU topology (`GetSystemCpuSetInformation`).
 #[must_use]
 pub fn cpu_topology() -> &'static CpuTopology {
     TOPOLOGY.get_or_init(detect_cpu_topology)
+}
+
+fn select_best_llc_topology(entries: &[RawCpuSetEntry]) -> Option<CpuTopology> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    let max_global_eff = entries
+        .iter()
+        .map(|e| e.efficiency_class)
+        .max()
+        .unwrap_or(0);
+    let min_global_eff = entries
+        .iter()
+        .map(|e| e.efficiency_class)
+        .min()
+        .unwrap_or(0);
+    let is_hybrid = max_global_eff > min_global_eff;
+
+    // Group all entries into LLC domains keyed by (NumaNodeIndex, LastLevelCacheIndex).
+    let mut domains: BTreeMap<(u8, u8), Vec<RawCpuSetEntry>> = BTreeMap::new();
+    for &entry in entries {
+        domains
+            .entry((entry.numa_node, entry.llc_index))
+            .or_default()
+            .push(entry);
+    }
+    let llc_domain_count = domains.len();
+
+    // Score each LLC domain:
+    // 1. Highest max(EfficiencyClass) (picks P-cores on Intel Hybrid / Zen 4/5 over 4c/5c)
+    // 2. Highest max(SchedulingClass) (picks fast / 3D V-Cache CCD on Ryzen X3D)
+    // 3. Largest physical core count inside the domain
+    // 4. Deterministic tie-break on lowest (numa, llc)
+    let mut best_key: Option<(u8, u8)> = None;
+    let mut best_score = (0u8, 0u8, 0usize);
+    for (&key, dom_entries) in &domains {
+        let dom_max_eff = dom_entries
+            .iter()
+            .map(|e| e.efficiency_class)
+            .max()
+            .unwrap_or(0);
+        // Restrict scoring to the highest-efficiency cores inside this domain.
+        let mut phys_cores = BTreeSet::new();
+        let mut dom_max_sched = 0u8;
+        for e in dom_entries {
+            if e.efficiency_class == dom_max_eff {
+                phys_cores.insert((e.group, e.core_index));
+                dom_max_sched = dom_max_sched.max(e.scheduling_class);
+            }
+        }
+        let score = (dom_max_eff, dom_max_sched, phys_cores.len());
+        if best_key.is_none() || score > best_score {
+            best_score = score;
+            best_key = Some(key);
+        }
+    }
+
+    let chosen_key = best_key?;
+    let mut chosen: Vec<RawCpuSetEntry> = domains
+        .get(&chosen_key)?
+        .iter()
+        .copied()
+        .filter(|e| e.efficiency_class == best_score.0)
+        .collect();
+    // Deterministic ordering: group, core, highest scheduling class first, logical index.
+    chosen.sort_by_key(|e| {
+        (
+            e.group,
+            e.core_index,
+            std::cmp::Reverse(e.scheduling_class),
+            e.logical_index,
+        )
+    });
+
+    if chosen.is_empty() {
+        return None;
+    }
+
+    let mut seen_cores = BTreeSet::new();
+    let mut primary_entries = Vec::new();
+    let mut all_logical_ids = Vec::with_capacity(chosen.len());
+    let mut cpu_set_ids = Vec::with_capacity(chosen.len());
+
+    for &e in &chosen {
+        all_logical_ids.push(u32::from(e.logical_index));
+        cpu_set_ids.push(e.id);
+        if seen_cores.insert((e.group, e.core_index)) {
+            primary_entries.push(e);
+        }
+    }
+
+    let primary_logical_ids: Vec<u32> = primary_entries
+        .iter()
+        .map(|e| u32::from(e.logical_index))
+        .collect();
+    let phys_count = primary_entries.len().max(1);
+
+    // Build ORT pool:
+    // - On 2P-core ultrabooks with SMT (e.g. i5-1235U/1335U -> 2 phys, 4 logical), use up to 4
+    //   logical threads so compute-bound encoder GEMMs aren't starved at 2 threads.
+    // - Otherwise prefer 1 thread per physical core inside the selected LLC domain, clamped [1, 8].
+    let use_smt_pool = phys_count <= 2 && chosen.len() > phys_count;
+    let pool_entries: Vec<RawCpuSetEntry> = if use_smt_pool {
+        // Order primary threads first (so worker 0..phys_count hit distinct physical cores),
+        // then append SMT siblings cleanly.
+        let mut ordered = primary_entries.clone();
+        let primary_ids: BTreeSet<u32> = primary_entries.iter().map(|e| e.id).collect();
+        for &e in &chosen {
+            if !primary_ids.contains(&e.id) {
+                ordered.push(e);
+            }
+        }
+        ordered.truncate(4);
+        ordered
+    } else {
+        primary_entries.into_iter().take(8).collect()
+    };
+
+    let encoder_threads = pool_entries.len().clamp(1, 8);
+    let decoder_threads = encoder_threads.min(4);
+    let ort_pool_affinity_ids: Vec<u32> = pool_entries
+        .iter()
+        .map(|e| ort_affinity_id(e.group, e.logical_index))
+        .collect();
+    let primary_worker_cpu_set_id = pool_entries.first().map(|e| e.id);
+
+    // Pin whenever the CPU is hybrid, multi-LLC (dual-CCD / ARM L2 clusters), or we selected
+    // a strict subset of logical CPUs (e.g. skipping SMT siblings).
+    let should_pin_llc = encoder_threads >= 2
+        && (is_hybrid || llc_domain_count > 1 || entries.len() > encoder_threads);
+
+    Some(CpuTopology {
+        total_logical_cpus: entries.len(),
+        llc_domain_count,
+        p_core_physical_count: phys_count,
+        p_core_logical_ids: all_logical_ids,
+        p_core_primary_logical_ids: primary_logical_ids,
+        ort_pool_affinity_ids,
+        p_core_cpu_set_ids: cpu_set_ids,
+        primary_worker_cpu_set_id,
+        encoder_threads,
+        decoder_threads,
+        max_efficiency_class: max_global_eff,
+        is_hybrid,
+        should_pin_llc,
+    })
 }
 
 fn detect_cpu_topology() -> CpuTopology {
@@ -116,56 +310,23 @@ fn detect_cpu_topology() -> CpuTopology {
         if info.Type == CpuSetInformation {
             // SAFETY: `info.Type == CpuSetInformation` guarantees the `CpuSet` union variant is active.
             let cs = unsafe { info.Anonymous.CpuSet };
-            entries.push((
-                cs.Id,
-                u32::from(cs.Group),
-                u32::from(cs.LogicalProcessorIndex),
-                u32::from(cs.CoreIndex),
-                cs.EfficiencyClass,
-            ));
+            // SAFETY: `SchedulingClass` shares the union slot with `Reserved` per Win32 docs.
+            let scheduling_class = unsafe { cs.Anonymous2.SchedulingClass };
+            entries.push(RawCpuSetEntry {
+                id: cs.Id,
+                group: cs.Group,
+                logical_index: cs.LogicalProcessorIndex,
+                core_index: cs.CoreIndex,
+                llc_index: cs.LastLevelCacheIndex,
+                numa_node: cs.NumaNodeIndex,
+                efficiency_class: cs.EfficiencyClass,
+                scheduling_class,
+            });
         }
         offset += entry_size;
     }
 
-    if entries.is_empty() {
-        return fallback_topology();
-    }
-
-    let max_eff = entries.iter().map(|e| e.4).max().unwrap_or(0);
-    let min_eff = entries.iter().map(|e| e.4).min().unwrap_or(0);
-    let mut p_logical = Vec::new();
-    let mut p_primary = Vec::new();
-    let mut p_set_ids = Vec::new();
-    let mut seen_cores = BTreeSet::new();
-
-    for &(id, group, lp, core, eff) in &entries {
-        if eff == max_eff {
-            // Keep Group 0 IDs < 64 for ORT intra-op affinity strings; CpuSet IDs already span groups.
-            if group == 0 && lp < 64 {
-                p_logical.push(lp);
-                if seen_cores.insert((group, core)) {
-                    p_primary.push(lp);
-                }
-            } else {
-                let _ = seen_cores.insert((group, core));
-            }
-            p_set_ids.push(id);
-        }
-    }
-
-    if p_logical.is_empty() {
-        return fallback_topology();
-    }
-
-    CpuTopology {
-        total_logical_cpus: entries.len(),
-        p_core_physical_count: seen_cores.len().max(1),
-        p_core_logical_ids: p_logical,
-        p_core_primary_logical_ids: p_primary,
-        p_core_cpu_set_ids: p_set_ids,
-        max_efficiency_class: max_eff,
-        is_hybrid: max_eff > min_eff,
-    }
+    select_best_llc_topology(&entries).unwrap_or_else(fallback_topology)
 }
 
 fn fallback_topology() -> CpuTopology {
@@ -173,24 +334,30 @@ fn fallback_topology() -> CpuTopology {
         .map(|n| n.get())
         .unwrap_or(4);
     let ids: Vec<u32> = (0..total as u32).collect();
+    let ort_ids: Vec<u32> = (1..=(total.min(8) as u32)).collect();
+    let encoder_threads = total.clamp(1, 8);
     CpuTopology {
         total_logical_cpus: total,
+        llc_domain_count: 1,
         p_core_physical_count: total,
         p_core_logical_ids: ids.clone(),
         p_core_primary_logical_ids: ids,
+        ort_pool_affinity_ids: ort_ids,
         p_core_cpu_set_ids: Vec::new(),
+        primary_worker_cpu_set_id: None,
+        encoder_threads,
+        decoder_threads: encoder_threads.min(4),
         max_efficiency_class: 0,
         is_hybrid: false,
+        should_pin_llc: false,
     }
 }
 
-/// Hints the Windows scheduler to run the calling thread exclusively on Performance cores
-/// (using `SetThreadSelectedCpuSets`) and optionally elevates thread priority slightly.
+/// Hints the Windows scheduler to run the calling thread on the selected high-performance LLC
+/// domain (used by non-audio burst workers such as capture/UIA/OCR).
 pub fn pin_current_thread_to_p_cores(above_normal_priority: bool) {
     let topo = cpu_topology();
-    // Only restrict CPU sets on true hybrid CPUs (Intel P+E, AMD Zen4+4c, ARM big.LITTLE);
-    // homogeneous CPUs retain full OS core scheduler mobility.
-    if topo.is_hybrid && !topo.p_core_cpu_set_ids.is_empty() {
+    if topo.should_pin_llc && !topo.p_core_cpu_set_ids.is_empty() {
         // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle; slice points to cached u32 IDs.
         unsafe {
             let _ = SetThreadSelectedCpuSets(GetCurrentThread(), &topo.p_core_cpu_set_ids);
@@ -204,31 +371,176 @@ pub fn pin_current_thread_to_p_cores(above_normal_priority: bool) {
     }
 }
 
-/// Computes recommended ONNX Runtime intra-op thread count and semicolon-separated
-/// `session.intra_op_thread_affinities` string targeting physical P-cores only.
-///
-/// ONNX Runtime expects `intra_op_num_threads - 1` semicolon-delimited zero-based processor IDs
-/// because the calling thread runs as worker #0 (which [`pin_current_thread_to_p_cores`] keeps
-/// on P-cores).
-#[must_use]
-pub fn ort_p_core_thread_config() -> (usize, Option<String>) {
-    let topo = cpu_topology();
-    let pool = if topo.p_core_primary_logical_ids.len() >= 2 {
-        &topo.p_core_primary_logical_ids
-    } else {
-        &topo.p_core_logical_ids
-    };
-    let n = pool.len().clamp(1, 8);
-    if n <= 1 || !topo.is_hybrid {
-        return (n, None);
+/// Pins the calling thread exclusively to a single Windows CPU Set ID (worker #0 of the ORT pool)
+/// so ORT intra-op workers `1..n` never collide with the calling thread while spinning.
+pub fn pin_current_thread_to_single_cpu_set(cpu_set_id: Option<u32>, above_normal_priority: bool) {
+    if let Some(id) = cpu_set_id {
+        let single = [id];
+        // SAFETY: Valid current thread pseudo-handle and single-element stack slice.
+        unsafe {
+            let _ = SetThreadSelectedCpuSets(GetCurrentThread(), &single);
+        }
     }
-    // Pin worker threads 1..n-1 onto primary P-core logical IDs (leaving index 0 for caller).
-    let affinities = pool[1..n]
+    if above_normal_priority {
+        // SAFETY: Valid current thread pseudo-handle.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
+/// Pins the calling STT worker thread exclusively to `pool[0]`'s single CPU Set ID.
+pub fn pin_current_thread_to_primary_p_core(above_normal_priority: bool) {
+    let topo = cpu_topology();
+    if topo.should_pin_llc {
+        pin_current_thread_to_single_cpu_set(topo.primary_worker_cpu_set_id, above_normal_priority);
+    } else if above_normal_priority {
+        // SAFETY: Valid current thread pseudo-handle.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
+fn format_affinities(ids: &[u32], count: usize) -> Option<String> {
+    if count <= 1 || ids.len() < count {
+        return None;
+    }
+    // Worker #0 is the calling thread (pinned exclusively to pool[0]); workers 1..count take 1..count.
+    let s = ids[1..count]
         .iter()
         .map(u32::to_string)
         .collect::<Vec<_>>()
         .join(";");
-    (n, Some(affinities))
+    (!s.is_empty()).then_some(s)
+}
+
+/// Computes LLC-local ONNX Runtime encoder and decoder thread configs with **1-based** Windows
+/// processor IDs (`group * 64 + logical_index + 1`).
+#[must_use]
+pub fn ort_llc_thread_config() -> OrtThreadConfig {
+    let topo = cpu_topology();
+    let enc_aff = if topo.should_pin_llc {
+        format_affinities(&topo.ort_pool_affinity_ids, topo.encoder_threads)
+    } else {
+        None
+    };
+    let dec_aff = if topo.should_pin_llc {
+        format_affinities(&topo.ort_pool_affinity_ids, topo.decoder_threads)
+    } else {
+        None
+    };
+    OrtThreadConfig {
+        encoder_threads: topo.encoder_threads,
+        decoder_threads: topo.decoder_threads,
+        encoder_affinities: enc_aff,
+        decoder_affinities: dec_aff,
+        primary_cpu_set_id: topo
+            .should_pin_llc
+            .then_some(topo.primary_worker_cpu_set_id)
+            .flatten(),
+        p_core_cpu_set_ids: topo.p_core_cpu_set_ids.clone(),
+    }
+}
+
+/// Backward-compatible wrapper returning `(encoder_threads, 1-based intra_op_thread_affinities)`.
+#[must_use]
+pub fn ort_p_core_thread_config() -> (usize, Option<String>) {
+    let cfg = ort_llc_thread_config();
+    (cfg.encoder_threads, cfg.encoder_affinities)
+}
+
+/// Queries total and currently available physical RAM in bytes via `GlobalMemoryStatusEx`.
+#[must_use]
+pub fn physical_memory_bytes() -> Option<(u64, u64)> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `status.dwLength` is initialized to the exact struct size.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some((status.ullTotalPhys, status.ullAvailPhys))
+}
+
+/// Reads the host CPU marketing brand string from the Windows registry.
+#[must_use]
+pub fn cpu_brand_string() -> String {
+    let mut size: u32 = 0;
+    // SAFETY: Querying required byte size for `ProcessorNameString`.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+            w!("ProcessorNameString"),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if rc != ERROR_SUCCESS || size == 0 {
+        return std::env::consts::ARCH.to_string();
+    }
+    let u16_len = (size as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    let mut actual_size = size;
+    // SAFETY: `buf` holds at least `actual_size` bytes.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"),
+            w!("ProcessorNameString"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut actual_size),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return std::env::consts::ARCH.to_string();
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let name = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    if name.is_empty() {
+        std::env::consts::ARCH.to_string()
+    } else {
+        name
+    }
+}
+
+/// Detects runtime SIMD/quantization ISA capabilities relevant to ONNX Runtime MLAS kernels.
+#[must_use]
+pub fn detect_cpu_isa_features() -> Vec<&'static str> {
+    #[allow(unused_mut)]
+    let mut feats = Vec::new();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx512vnni") {
+            feats.push("avx512vnni");
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            feats.push("avx512f");
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            feats.push("avx2");
+        }
+        if std::arch::is_x86_feature_detected!("fma") {
+            feats.push("fma");
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            feats.push("dotprod");
+        }
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            feats.push("i8mm");
+        }
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            feats.push("neon");
+        }
+    }
+    feats
 }
 
 /// RAII handle guarding a Multimedia Class Scheduler Service (`Pro Audio`) registration.
@@ -350,23 +662,133 @@ pub fn sleep_precise(duration: Duration) {
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
+    fn mk(
+        id: u32,
+        group: u16,
+        lp: u8,
+        core: u8,
+        llc: u8,
+        numa: u8,
+        eff: u8,
+        sched: u8,
+    ) -> RawCpuSetEntry {
+        RawCpuSetEntry {
+            id,
+            group,
+            logical_index: lp,
+            core_index: core,
+            llc_index: llc,
+            numa_node: numa,
+            efficiency_class: eff,
+            scheduling_class: sched,
+        }
+    }
+
+    #[test]
+    fn ort_affinity_id_is_one_based_across_groups() {
+        assert_eq!(ort_affinity_id(0, 0), 1);
+        assert_eq!(ort_affinity_id(0, 1), 2);
+        assert_eq!(ort_affinity_id(0, 10), 11);
+        assert_eq!(ort_affinity_id(0, 13), 14);
+        assert_eq!(ort_affinity_id(0, 63), 64);
+        assert_eq!(ort_affinity_id(1, 0), 65);
+    }
+
+    #[test]
+    fn intel_hybrid_255h_selects_one_based_p_cores_and_splits_decoder_threads() {
+        // Core Ultra 7 255H: P-cores at [0, 1, 10, 11, 12, 13] eff=1; E-cores eff=0
+        let entries = vec![
+            mk(256, 0, 0, 0, 0, 0, 1, 2),
+            mk(257, 0, 1, 1, 0, 0, 1, 2),
+            mk(258, 0, 2, 2, 0, 0, 0, 1),
+            mk(265, 0, 9, 9, 0, 0, 0, 1),
+            mk(266, 0, 10, 10, 0, 0, 1, 2),
+            mk(267, 0, 11, 11, 0, 0, 1, 2),
+            mk(268, 0, 12, 12, 0, 0, 1, 2),
+            mk(269, 0, 13, 13, 0, 0, 1, 2),
+        ];
+        let Some(topo) = select_best_llc_topology(&entries) else {
+            panic!("expected Intel hybrid topology");
+        };
+        assert!(topo.is_hybrid);
+        assert!(topo.should_pin_llc);
+        assert_eq!(topo.encoder_threads, 6);
+        assert_eq!(topo.decoder_threads, 4);
+        assert_eq!(topo.ort_pool_affinity_ids, vec![1, 2, 11, 12, 13, 14]);
+        assert_eq!(
+            format_affinities(&topo.ort_pool_affinity_ids, 6).as_deref(),
+            Some("2;11;12;13;14")
+        );
+        assert_eq!(
+            format_affinities(&topo.ort_pool_affinity_ids, 4).as_deref(),
+            Some("2;11;12")
+        );
+        assert_eq!(topo.primary_worker_cpu_set_id, Some(256));
+    }
+
+    #[test]
+    fn dual_ccd_x3d_pins_to_single_highest_sched_llc_domain() {
+        let mut entries = Vec::new();
+        // CCD 0 (standard, llc=0, sched=1)
+        for i in 0..8u8 {
+            entries.push(mk(100 + u32::from(i), 0, i, i, 0, 0, 0, 1));
+        }
+        // CCD 1 (V-Cache / faster sched=2, llc=1)
+        for i in 8..16u8 {
+            entries.push(mk(100 + u32::from(i), 0, i, i, 1, 0, 0, 2));
+        }
+        let Some(topo) = select_best_llc_topology(&entries) else {
+            panic!("expected dual-CCD topology");
+        };
+        assert!(!topo.is_hybrid);
+        assert_eq!(topo.llc_domain_count, 2);
+        assert!(topo.should_pin_llc);
+        assert_eq!(
+            topo.ort_pool_affinity_ids,
+            vec![9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        assert_eq!(topo.decoder_threads, 4);
+    }
+
+    #[test]
+    fn two_p_core_smt_ultrabook_uses_four_logical_threads() {
+        let entries = vec![
+            mk(1, 0, 0, 0, 0, 0, 1, 2),
+            mk(2, 0, 1, 0, 0, 0, 1, 2),
+            mk(3, 0, 2, 1, 0, 0, 1, 2),
+            mk(4, 0, 3, 1, 0, 0, 1, 2),
+            mk(5, 0, 4, 2, 0, 0, 0, 1),
+            mk(6, 0, 5, 3, 0, 0, 0, 1),
+        ];
+        let Some(topo) = select_best_llc_topology(&entries) else {
+            panic!("expected 2P+SMT topology");
+        };
+        assert_eq!(topo.p_core_physical_count, 2);
+        assert_eq!(topo.encoder_threads, 4);
+        assert_eq!(topo.decoder_threads, 4);
+        // Primary cores first (0, 2), then SMT siblings (1, 3), 1-based!
+        assert_eq!(topo.ort_pool_affinity_ids, vec![1, 3, 2, 4]);
+    }
+
     #[test]
     fn cpu_topology_and_high_res_timer_work() {
         let topo = cpu_topology();
         eprintln!("CPU_TOPOLOGY: {topo:?}");
-        eprintln!("ORT_P_CORE_CFG: {:?}", ort_p_core_thread_config());
+        eprintln!("ORT_LLC_CFG: {:?}", ort_llc_thread_config());
+        eprintln!("CPU_BRAND: {}", cpu_brand_string());
+        eprintln!("ISA: {:?}", detect_cpu_isa_features());
+        eprintln!("RAM: {:?}", physical_memory_bytes());
         assert!(topo.total_logical_cpus >= 1);
         assert!(topo.p_core_physical_count >= 1);
         assert!(!topo.p_core_logical_ids.is_empty());
-
-        pin_current_thread_to_p_cores(false);
+        assert!(physical_memory_bytes().is_some_and(|(t, _)| t > 0));
 
         let timer = HighResTimer::new();
         let t0 = std::time::Instant::now();
         timer.sleep(Duration::from_millis(2));
         let elapsed = t0.elapsed();
         eprintln!("HIGH_RES_TIMER_2MS: {}us", elapsed.as_micros());
-        // Should finish well under a 15.6ms default OS timer tick on Windows 10/11.
         assert!(elapsed < Duration::from_millis(12), "elapsed={elapsed:?}");
     }
 }

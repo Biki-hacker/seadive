@@ -108,6 +108,7 @@ fn context_minimization_redacts_secrets_and_caps_elements() {
                     is_offscreen: false,
                     has_keyboard_focus: false,
                     pid: 42,
+                    ..Default::default()
                 },
                 depth: 1,
             })
@@ -182,6 +183,7 @@ fn context_caps_oversized_untrusted_strings_to_protect_prompt_budget() {
                 is_offscreen: false,
                 has_keyboard_focus: false,
                 pid: 42,
+                ..Default::default()
             },
         }],
         uia_error: None,
@@ -474,6 +476,17 @@ async fn openai_provider_attaches_vision_image_url_and_rejects_malformed_content
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.shutdown().await;
         }
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *captured_ref.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_envelope}",
+                ok_envelope.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
     });
 
     let cfg = IntelligenceConfig {
@@ -508,7 +521,7 @@ async fn openai_provider_attaches_vision_image_url_and_rejects_malformed_content
     let sent_http = captured_req.lock().await;
     assert!(sent_http.contains("data:image/png;base64,"));
     assert!(sent_http.contains("image_url"));
-    assert!(sent_http.contains("\"detail\":\"high\""));
+    assert!(sent_http.contains("\"detail\":\"low\""));
     drop(sent_http);
 
     let err = provider
@@ -519,6 +532,13 @@ async fn openai_provider_attaches_vision_image_url_and_rejects_malformed_content
         err,
         IntelligenceError::InvalidModelResponse { .. }
     ));
+
+    // Escalating `high_detail_vision` switches back to `"detail":"high"`.
+    let mut hi_ctx = ctx.clone();
+    hi_ctx.high_detail_vision = true;
+    let _ = provider.plan(&hi_ctx, &CancelToken::new()).await;
+    let hi_http = captured_req.lock().await;
+    assert!(hi_http.contains("\"detail\":\"high\""));
 }
 
 #[tokio::test]
@@ -1586,6 +1606,7 @@ fn benchmark_vlm_downscale_and_png_encoding_realistic_ui() {
         },
         is_enabled: true,
         has_focus: false,
+        ..Default::default()
     };
     let el_json = serde_json::to_string(&el).unwrap();
     assert!(!el_json.contains("automation_id"));
@@ -1848,6 +1869,7 @@ fn parser_accepts_dumb_model_shorthands_and_extra_turn_commentary() {
         },
         is_enabled: true,
         has_focus: false,
+        ..Default::default()
     });
     ctx.browser = Some(CompactBrowserContext {
         port: 9222,
@@ -2028,6 +2050,7 @@ fn element_anchor_emits_diffs_keeps_stable_ids_and_reanchors_periodically_and_on
                 },
                 is_enabled: true,
                 has_focus: false,
+                ..Default::default()
             })
             .collect();
         ctx.browser = Some(CompactBrowserContext {
@@ -2148,6 +2171,7 @@ fn compact_prompt_context_shrinks_payload_deduplicates_som_and_keeps_full_elemen
                 is_offscreen: false,
                 has_keyboard_focus: i == 0,
                 pid: 100,
+                ..Default::default()
             },
         });
     }
@@ -2219,5 +2243,243 @@ fn compact_prompt_context_shrinks_payload_deduplicates_som_and_keeps_full_elemen
     assert!(
         !compact.contains("SOM (id src label"),
         "duplicate overlapping SoM mark should be omitted"
+    );
+}
+
+#[test]
+fn streaming_steps_scanner_emits_first_step_before_turn_closes() {
+    let mut scanner = seadive_intelligence::StreamingStepsScanner::new();
+    assert!(
+        scanner
+            .push_delta(r#"{"steps":[{"id":1,"action":{"action":"cli"#)
+            .is_empty()
+    );
+    let first = scanner.push_delta(r#"ck","target":{"kind":"element_id","value":7}}},{"id":2,"#);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].contains(r#""value":7"#));
+    let second =
+        scanner.push_delta(r#""action":{"action":"wait","duration_ms":100}}],"done":true}"#);
+    assert_eq!(second.len(), 1);
+    assert!(second[0].contains("duration_ms"));
+    assert_eq!(scanner.emitted_count(), 2);
+}
+
+#[test]
+fn terse_tuple_shorthand_and_tool_gating_work_cleanly() {
+    let raw = r#"{"s":[["c",14],["t",14,"hello world",1,1],["d"]]}"#;
+    let plan = parse_and_validate_turn_plan(raw).expect("terse tuple plan parses");
+    assert!(plan.done);
+    assert_eq!(plan.steps.len(), 5);
+    assert!(matches!(
+        plan.steps[0].action,
+        ActionKind::Click {
+            target: seadive_core::ActionTarget::ElementId(14),
+            ..
+        }
+    ));
+    assert!(matches!(plan.steps[4].action, ActionKind::PressKey { .. }));
+
+    let full_schema = serde_json::to_vec(&seadive_intelligence::turn_plan_response_format_gated(
+        seadive_intelligence::ToolGateFlags::ALL,
+    ))
+    .expect("full gated schema serializes");
+    let slim_schema = serde_json::to_vec(&seadive_intelligence::turn_plan_response_format_gated(
+        seadive_intelligence::ToolGateFlags(0),
+    ))
+    .expect("slim gated schema serializes");
+    assert!(
+        slim_schema.len() * 10 < full_schema.len() * 7,
+        "slim schema ({} B) should be >30% smaller than full ({} B)",
+        slim_schema.len(),
+        full_schema.len()
+    );
+    let slim_str = String::from_utf8_lossy(&slim_schema);
+    assert!(!slim_str.contains("draw_canvas"));
+    assert!(!slim_str.contains("annotate_screen"));
+    assert!(!slim_str.contains("browser_click"));
+}
+
+#[test]
+fn compact_prompt_emits_diff_removed_and_extended_uia_states() {
+    let mut ctx = seadive_intelligence::CompactContext {
+        instruction: "Toggle dark mode".to_string(),
+        active_window: None,
+        windows: Vec::new(),
+        is_diff: true,
+        elements: vec![seadive_intelligence::CompactElement {
+            id: Some(3),
+            name: "Dark Mode".to_string(),
+            control_type: 50002,
+            control_type_name: "CheckBox".to_string(),
+            rect: Rect {
+                left: 10,
+                top: 20,
+                right: 120,
+                bottom: 50,
+            },
+            is_enabled: true,
+            has_focus: false,
+            value: Some("enabled".to_string()),
+            toggle_state: Some(1),
+            is_selected: Some(true),
+            expand_collapse_state: Some(0),
+            help_text: "Switches theme".to_string(),
+            accelerator_key: "Ctrl+D".to_string(),
+            ..Default::default()
+        }],
+        som_marks: Vec::new(),
+        sections: Vec::new(),
+        browser: None,
+        preprocess: None,
+        removed_element_ids: vec![1, 2],
+        recent_results: Vec::new(),
+        screenshot: None,
+        encoded_image: None,
+        high_detail_vision: false,
+        prior_turn_messages: Vec::new(),
+        escalate_thinking: false,
+    };
+    let text = seadive_intelligence::format_compact_prompt_context("plan_turn", &ctx);
+    assert!(text.contains("DIFF: true"));
+    assert!(text.contains("REMOVED: #1,#2"));
+    assert!(text.contains("val=\"enabled\""));
+    assert!(text.contains("chk=on"));
+    assert!(text.contains("sel"));
+    assert!(text.contains("col"));
+    assert!(text.contains("tip=\"Switches theme\""));
+    assert!(text.contains("key=\"Ctrl+D\""));
+
+    // Verify 50/50 relevance+landmark budget retains bottom viewport Submit button.
+    let tree: Vec<UiTreeNode> = (0..100)
+        .map(|i| UiTreeNode {
+            depth: 1,
+            element: UiElementInfo {
+                runtime_id: vec![i],
+                name: if i == 99 {
+                    "Submit".to_string()
+                } else {
+                    format!("Ribbon {i}")
+                },
+                control_type: 50000,
+                control_type_name: "Button".to_string(),
+                bounding_rect: Rect {
+                    left: 10,
+                    top: i * 10,
+                    right: 100,
+                    bottom: i * 10 + 9,
+                },
+                is_enabled: true,
+                ..Default::default()
+            },
+        })
+        .collect();
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree,
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 0,
+    };
+    ctx = build_compact_context("Click somewhere", &obs, &[], 20, None);
+    assert!(
+        ctx.elements.iter().any(|e| e.name == "Submit"),
+        "bottom Submit control must not starve behind top ribbon buttons"
+    );
+}
+
+#[test]
+fn gemini_native_request_preserves_prior_turns_schema_and_thinking() {
+    let prior = vec!["BASELINE DOM: #1 btn #submit".to_string()];
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "done": { "type": "boolean" } },
+        "required": ["done"]
+    });
+    let body = seadive_intelligence::build_gemini_native_request_body(
+        "system rules",
+        &prior,
+        "DIFF: true",
+        None,
+        false,
+        "gemini-3.5-flash-lite",
+        seadive_core::ThinkingMode::High,
+        Some(&schema),
+    );
+    let contents = body["contents"].as_array().expect("contents array");
+    assert_eq!(contents.len(), 2, "prior baseline turn must not be dropped");
+    assert_eq!(
+        contents[0]["parts"][0]["text"].as_str(),
+        Some("BASELINE DOM: #1 btn #submit")
+    );
+    assert_eq!(contents[1]["parts"][0]["text"].as_str(), Some("DIFF: true"));
+    assert_eq!(
+        body["generationConfig"]["responseJsonSchema"], schema,
+        "strict responseJsonSchema must be forwarded to Gemini native"
+    );
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_str(),
+        Some("HIGH"),
+        "ThinkingMode::High must set thinkingLevel on gemini-3+"
+    );
+
+    let mut content = String::new();
+    let (mut pt, mut ct, mut out_t, mut rt) = (0u64, 0u64, 0u64, 0u64);
+    seadive_intelligence::apply_gemini_sse_data_line(
+        r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"internal reasoning"},{"text":"{\"done\":true}"}]}}],"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":350,"candidatesTokenCount":12,"thoughtsTokenCount":40}}"#,
+        &mut content,
+        &mut pt,
+        &mut ct,
+        &mut out_t,
+        &mut rt,
+    )
+    .expect("valid SSE line");
+    assert_eq!(content, "{\"done\":true}", "thought parts must be excluded");
+    assert_eq!((pt, ct, out_t, rt), (500, 350, 12, 40));
+}
+
+#[test]
+fn adaptive_thinking_only_applies_to_auto_mode_and_circuit_breaker_classifies_statuses() {
+    use seadive_core::ThinkingMode;
+    use seadive_intelligence::{
+        gemini_native_cooldown_for_status, resolve_effective_thinking_mode,
+    };
+
+    for fixed in [
+        ThinkingMode::Off,
+        ThinkingMode::Minimal,
+        ThinkingMode::Low,
+        ThinkingMode::Medium,
+        ThinkingMode::High,
+        ThinkingMode::XHigh,
+    ] {
+        assert_eq!(resolve_effective_thinking_mode(fixed, false), fixed);
+        assert_eq!(
+            resolve_effective_thinking_mode(fixed, true),
+            fixed,
+            "fixed thinking mode {fixed:?} must never be overridden dynamically"
+        );
+    }
+    assert_eq!(
+        resolve_effective_thinking_mode(ThinkingMode::Auto, false),
+        ThinkingMode::Minimal
+    );
+    assert_eq!(
+        resolve_effective_thinking_mode(ThinkingMode::Auto, true),
+        ThinkingMode::High
+    );
+
+    assert!(gemini_native_cooldown_for_status(400) >= std::time::Duration::from_secs(300));
+    assert!(gemini_native_cooldown_for_status(404) >= std::time::Duration::from_secs(300));
+    assert!(gemini_native_cooldown_for_status(422) >= std::time::Duration::from_secs(300));
+    assert_eq!(
+        gemini_native_cooldown_for_status(503),
+        std::time::Duration::from_secs(60)
+    );
+    assert_eq!(
+        gemini_native_cooldown_for_status(429),
+        std::time::Duration::from_secs(60)
     );
 }

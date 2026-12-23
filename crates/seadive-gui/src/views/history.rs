@@ -248,8 +248,19 @@ pub fn render(
                                     format!("{} · ", format_duration_ms(e - task.created_at_ms))
                                 })
                                 .unwrap_or_default();
+                            let tel = &task.telemetry;
+                            let tel_brief = if tel.turns_executed > 0 {
+                                format!(
+                                    " · {}t · {:.0}ms/t · ${:.4}",
+                                    tel.turns_executed,
+                                    tel.ms_per_turn(),
+                                    tel.estimated_cost_usd()
+                                )
+                            } else {
+                                String::new()
+                            };
                             let meta = format!(
-                                "#{} · {} · {dur}{}",
+                                "#{} · {} · {dur}{}{tel_brief}",
                                 task.id,
                                 task.final_state,
                                 format_timestamp_compact(task.created_at_ms)
@@ -323,6 +334,27 @@ pub fn render(
                             ui.add(
                                 egui::Label::new(text_secondary(summary, p.text_secondary)).wrap(),
                             );
+                        }
+                        let tel = &detail.task.telemetry;
+                        if tel.turns_executed > 0 || tel.prompt_tokens > 0 {
+                            ui.add_space(6.0);
+                            ui.label(text_mono(
+                                format!(
+                                    "{} · {} turns · {:.0} ms/turn · cache {:.0}% ({}/{} tok) · llm {}ms obs {}ms som {}ms enc {}ms · est ${:.4}",
+                                    tel.model_name.as_deref().unwrap_or("model"),
+                                    tel.turns_executed,
+                                    tel.ms_per_turn(),
+                                    tel.cache_hit_ratio() * 100.0,
+                                    tel.cached_tokens,
+                                    tel.prompt_tokens,
+                                    tel.total_llm_ms,
+                                    tel.total_observe_ms,
+                                    tel.total_som_ms,
+                                    tel.total_encode_ms,
+                                    tel.estimated_cost_usd(),
+                                ),
+                                p.text_muted,
+                            ));
                         }
                         if let Some(err) = &detail.task.error {
                             ui.add_space(SPACE_2);

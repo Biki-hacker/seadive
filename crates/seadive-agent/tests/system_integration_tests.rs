@@ -390,3 +390,67 @@ async fn cross_application_workflow_spans_filesystem_terminal_and_cdp_browser() 
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn filesystem_scope_edit_file_patches_safely_and_rejects_ambiguous_match() {
+    let root = std::env::temp_dir().join(format!("seadive_edit_file_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let scope = FilesystemScope::new(vec![root.clone()]).unwrap();
+    let target = root.join("sample.txt");
+    scope
+        .write_file(&target, "alpha beta alpha gamma", false)
+        .unwrap();
+
+    // Ambiguous match without replace_all must fail without modifying the file.
+    assert!(scope.edit_file(&target, "alpha", "omega", false).is_err());
+    assert_eq!(
+        scope.read_file(&target, 1024).unwrap(),
+        "alpha beta alpha gamma"
+    );
+
+    // NotFound error must suggest existing sibling filenames inside the allowed parent dir.
+    let missing_err = scope
+        .read_file(&root.join("smple.txt"), 1024)
+        .expect_err("missing file must fail");
+    let msg = missing_err.to_string();
+    assert!(
+        msg.contains("sample.txt"),
+        "NotFound error should list available sibling files, got: {msg}"
+    );
+
+    // copy_file creates destination parent dirs and rejects copying onto itself.
+    let copied = root.join("archive").join("copy.txt");
+    scope.copy_file(&target, &copied, true).unwrap();
+    assert_eq!(
+        scope.read_file(&copied, 1024).unwrap(),
+        "alpha beta alpha gamma"
+    );
+    assert!(scope.copy_file(&target, &target, false).is_err());
+
+    // move_file creates destination parent dirs and moves cleanly.
+    let moved = root.join("moved").join("final.txt");
+    scope.move_file_with_dirs(&copied, &moved, true).unwrap();
+    assert!(!copied.exists());
+    assert_eq!(
+        scope.read_file(&moved, 1024).unwrap(),
+        "alpha beta alpha gamma"
+    );
+
+    // replace_all patches both occurrences cleanly.
+    let count = scope.edit_file(&target, "alpha", "omega", true).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(
+        scope.read_file(&target, 1024).unwrap(),
+        "omega beta omega gamma"
+    );
+
+    // Single unique match succeeds.
+    assert_eq!(scope.edit_file(&target, "beta", "delta", false).unwrap(), 1);
+    assert_eq!(
+        scope.read_file(&target, 1024).unwrap(),
+        "omega delta omega gamma"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

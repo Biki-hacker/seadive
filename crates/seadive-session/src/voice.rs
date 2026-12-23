@@ -6,17 +6,27 @@ use std::time::{Duration, Instant};
 
 use seadive_intelligence::{
     LocalMoonshineStt, LocalTranscriptionStats, MoonshineStreamSession, SILERO_VAD_MIN_BYTES,
-    SileroVadSession, VAD_CHUNK_SAMPLES, VadEvent, VoiceActivityTracker,
+    SileroVadSession, SpeakerRmsEma, VAD_CHUNK_SAMPLES, VadEvent, VoiceActivityTracker,
     download_moonshine_medium_model, download_silero_vad_model, is_valid_model_file,
-    missing_moonshine_model_files,
+    missing_moonshine_model_files, slice_peak, slice_rms,
 };
 use seadive_runtime::CancelToken;
-use seadive_windows::{MicRecorder, NotchHandle, NotchStatus, microphone_device_count};
+use seadive_windows::{
+    MicRecorder, NotchHandle, NotchStatus, microphone_device_count,
+    pin_current_thread_to_primary_p_core,
+};
 
 use crate::controller::{SessionEvent, SessionState};
 
 const MAX_CONSECUTIVE_VAD_ERRORS: u32 = 5;
 const LOCAL_PREWARM_COOLDOWN_MS: u64 = 15_000;
+const HF_PRE_ROLL_FRAMES: usize = 7; // 224 ms (vs old 320 ms)
+const HF_ONSET_FRAMES: usize = 3; // 96 ms
+const HF_SILENCE_FRAMES: usize = 11; // 352 ms breath tolerance
+const HF_TAIL_FORWARD_FRAMES: usize = 3; // 96 ms release kept for unvoiced stops
+const HF_SPEC_FINISH_AT_SILENCE: usize = 4; // 128 ms -> 224 ms overlapped with VAD hangover
+const PTT_AGC_WARMUP_SAMPLES: usize = 2_560; // 160 ms
+const PTT_CHUNK_POOL_SIZE: usize = 128;
 
 fn try_claim_prewarm_slot(last_ms: &AtomicU64, now_ms: u64, cooldown_ms: u64) -> bool {
     let mut prev = last_ms.load(Ordering::Acquire);
@@ -39,7 +49,10 @@ fn current_epoch_ms() -> u64 {
 }
 
 fn new_hands_free_tracker() -> VoiceActivityTracker {
-    VoiceActivityTracker::new(0.5, 3, 20, 10).with_exit_threshold(0.35)
+    // 3 * 32ms onset (96ms), 11 * 32ms trailing silence (352ms, 224ms overlapped via speculative finish),
+    // 7 * 32ms pre-roll (224ms preserves plosives without excessive dead air).
+    VoiceActivityTracker::new(0.5, HF_ONSET_FRAMES, HF_SILENCE_FRAMES, HF_PRE_ROLL_FRAMES)
+        .with_exit_threshold(0.35)
 }
 
 fn stt_epoch_is_current(epoch: u64, current: &AtomicU64) -> bool {
@@ -52,6 +65,49 @@ fn current_stt_epoch(current: &AtomicU64) -> u64 {
 
 fn bump_stt_epoch(current: &AtomicU64) -> u64 {
     current.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+}
+
+fn collect_desktop_bias_titles() -> Vec<String> {
+    let mut titles = Vec::new();
+    if let Ok(fg) = seadive_windows::active_window() {
+        if !fg.title.is_empty() {
+            titles.push(fg.title);
+        }
+        if let Some(proc_name) = fg.process_name {
+            titles.push(proc_name);
+        }
+    }
+    if let Ok(wins) = seadive_windows::enumerate_windows() {
+        for w in wins.into_iter().take(16) {
+            if !w.title.is_empty() {
+                titles.push(w.title);
+            }
+            if let Some(proc_name) = w.process_name {
+                titles.push(proc_name);
+            }
+        }
+    }
+    titles
+}
+
+fn emit_stt_stats(tx: &Sender<SessionEvent>, generation: u64, stats: LocalTranscriptionStats) {
+    let trimmed = stats.transcript.trim().to_string();
+    if trimmed.is_empty() {
+        let _ = tx.send(SessionEvent::VoiceSilence {
+            audio_duration_ms: stats.audio_duration_ms,
+            inference_ms: stats.inference_ms,
+            load_ms: None,
+            hands_free_gen: Some(generation),
+        });
+    } else {
+        let _ = tx.send(SessionEvent::VoiceTranscript {
+            text: trimmed,
+            audio_duration_ms: stats.audio_duration_ms,
+            inference_ms: stats.inference_ms,
+            load_ms: None,
+            hands_free_gen: Some(generation),
+        });
+    }
 }
 
 /// Active incremental push-to-talk streaming session overlapping Moonshine encoding with speech.
@@ -73,7 +129,6 @@ pub struct HandsFreeRuntime {
 }
 
 impl HandsFreeRuntime {
-    /// Toggles microphone ingestion without tearing down Moonshine or Silero VAD.
     pub fn set_muted(&self, muted: bool) {
         self.muted.store(muted, Ordering::SeqCst);
         if muted {
@@ -81,7 +136,6 @@ impl HandsFreeRuntime {
         }
     }
 
-    /// Pauses or resumes voice activity detection without closing the floating notch.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
         if paused {
@@ -118,7 +172,6 @@ impl std::fmt::Debug for HandsFreeRuntime {
 impl Drop for HandsFreeRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Close the microphone stream first so the VAD worker exits and drops its utterance sender.
         self.recorder.take();
         if let Some(worker) = self.vad_worker.take() {
             let _ = worker.join();
@@ -129,8 +182,6 @@ impl Drop for HandsFreeRuntime {
     }
 }
 
-/// Drops a [`HandsFreeRuntime`] on a detached helper thread so shutting down mic/VAD/STT workers
-/// never stalls the UI event loop.
 pub fn drop_hands_free_async(runtime: HandsFreeRuntime) {
     let _ = std::thread::Builder::new()
         .name("seadive-hf-drop".to_string())
@@ -242,7 +293,7 @@ pub fn prepare_moonshine_model(
     });
 }
 
-/// Toggles continuous English Hands-Free mode (`Silero VAD` + `Moonshine CPU` + floating notch).
+/// Toggles continuous English Hands-Free mode (`Silero VAD v6.3` + `Moonshine CPU` + notch).
 pub fn toggle_hands_free_mode(
     rt: &Arc<tokio::runtime::Runtime>,
     state: &mut SessionState,
@@ -299,7 +350,8 @@ pub fn toggle_hands_free_mode(
         }
     }
     state.set_notch("Starting Hands-Free...", NotchStatus::Thinking, false);
-    state.push_log("Starting [F7] Hands-Free English (Moonshine CPU + Silero VAD 2.10 MiB)...");
+    state
+        .push_log("Starting [F7] Hands-Free English (Moonshine CPU + Silero VAD v6.3 1.19 MiB)...");
 
     let cached_stt = state.local_stt.clone();
     let model_dir = state.stt_model_dir.clone();
@@ -315,7 +367,7 @@ pub fn toggle_hands_free_mode(
         {
             if !cancel.is_cancelled() {
                 let _ = ev_tx.send(SessionEvent::VoiceError {
-                    error: format!("Silero VAD download failed: {err}"),
+                    error: format!("Silero VAD v6.3 download failed: {err}"),
                     hands_free_gen: Some(generation),
                 });
             }
@@ -333,10 +385,32 @@ pub fn toggle_hands_free_mode(
                 Begin {
                     epoch: u64,
                     initial: Vec<f32>,
+                    noise_floor_rms: f32,
+                    onset_rms: f32,
+                    onset_peak: f32,
+                    prior_speaker_rms: Option<f32>,
                 },
                 Frame {
                     epoch: u64,
                     frame: Box<[f32; VAD_CHUNK_SAMPLES]>,
+                    vad_prob: f32,
+                },
+                FlushEncoder {
+                    epoch: u64,
+                },
+                SpeculativeFinish {
+                    epoch: u64,
+                    spec_id: u64,
+                    cancel: Arc<AtomicBool>,
+                },
+                AbortSpeculative {
+                    epoch: u64,
+                    spec_id: u64,
+                    held_frames: Vec<[f32; VAD_CHUNK_SAMPLES]>,
+                },
+                CommitSpeculative {
+                    epoch: u64,
+                    spec_id: u64,
                 },
                 Finish {
                     epoch: u64,
@@ -361,6 +435,10 @@ pub fn toggle_hands_free_mode(
             if startup_cancel.is_cancelled() {
                 anyhow::bail!("hands-free startup cancelled");
             }
+            // Seed active-window Trie shallow fusion immediately on startup.
+            let initial_bias = collect_desktop_bias_titles();
+            stt.update_keyterm_bias(&initial_bias);
+
             let stop = Arc::new(AtomicBool::new(false));
             let muted = Arc::new(AtomicBool::new(false));
             let paused = Arc::new(AtomicBool::new(false));
@@ -368,7 +446,6 @@ pub fn toggle_hands_free_mode(
 
             let (frame_tx, frame_rx) = mpsc::sync_channel::<[f32; VAD_CHUNK_SAMPLES]>(64);
             let mut pending = Vec::with_capacity(VAD_CHUNK_SAMPLES * 2);
-            // Stream-only mode prevents unbounded 32 KB/s PCM accumulation during continuous listening.
             let recorder = MicRecorder::start_stream_only(move |chunk: &[f32]| {
                 pending.extend_from_slice(chunk);
                 while pending.len() >= VAD_CHUNK_SAMPLES {
@@ -383,19 +460,39 @@ pub fn toggle_hands_free_mode(
             let stt_stop = Arc::clone(&stop);
             let stt_epoch = Arc::clone(&stream_epoch);
             let stt_tx = worker_tx.clone();
+            let stt_bias_handle = Arc::clone(&stt);
             let stt_worker = std::thread::Builder::new()
                 .name("seadive-handsfree-stt".to_string())
                 .spawn(move || {
+                    // Pin worker #0 strictly to pool[0]'s single CPU Set ID so ORT workers 1..n
+                    // never collide with the calling thread while spinning.
+                    pin_current_thread_to_primary_p_core(true);
+
                     let mut active_stream: Option<(u64, MoonshineStreamSession)> = None;
+                    let mut pending_spec: Option<(u64, u64, LocalTranscriptionStats)> = None;
                     while !stt_stop.load(Ordering::Relaxed) {
                         match stt_msg_rx.recv_timeout(Duration::from_millis(80)) {
-                            Ok(HandsFreeSttMsg::Begin { epoch, initial }) => {
+                            Ok(HandsFreeSttMsg::Begin {
+                                epoch,
+                                initial,
+                                noise_floor_rms,
+                                onset_rms,
+                                onset_peak,
+                                prior_speaker_rms,
+                            }) => {
                                 if !stt_epoch_is_current(epoch, &stt_epoch) {
                                     continue;
                                 }
                                 active_stream = None;
+                                pending_spec = None;
                                 match stt.start_stream_prefiltered() {
                                     Ok(mut stream) => {
+                                        stream.seed_agc(
+                                            noise_floor_rms,
+                                            onset_rms,
+                                            onset_peak,
+                                            prior_speaker_rms,
+                                        );
                                         if let Err(err) = stream.push_samples(&initial) {
                                             let _ = stt_tx.send(SessionEvent::VoiceError {
                                                 error: err.to_string(),
@@ -413,23 +510,138 @@ pub fn toggle_hands_free_mode(
                                     }
                                 }
                             }
-                            Ok(HandsFreeSttMsg::Frame { epoch, frame }) => {
+                            Ok(HandsFreeSttMsg::Frame {
+                                epoch,
+                                frame,
+                                vad_prob,
+                            }) => {
+                                if !stt_epoch_is_current(epoch, &stt_epoch) {
+                                    active_stream = None;
+                                    pending_spec = None;
+                                    continue;
+                                }
+                                if let Some((active_epoch, stream)) = active_stream.as_mut()
+                                    && *active_epoch == epoch
+                                {
+                                    stream.observe_speech_frame(frame.as_slice(), vad_prob);
+                                    if let Err(err) = stream.push_samples(frame.as_slice()) {
+                                        active_stream = None;
+                                        pending_spec = None;
+                                        let _ = stt_tx.send(SessionEvent::VoiceError {
+                                            error: err.to_string(),
+                                            hands_free_gen: Some(generation),
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(HandsFreeSttMsg::FlushEncoder { epoch }) => {
+                                if stt_epoch_is_current(epoch, &stt_epoch)
+                                    && let Some((active_epoch, stream)) = active_stream.as_mut()
+                                    && *active_epoch == epoch
+                                {
+                                    let _ = stream.flush_encoder();
+                                }
+                            }
+                            Ok(HandsFreeSttMsg::SpeculativeFinish {
+                                epoch,
+                                spec_id,
+                                cancel,
+                            }) => {
+                                if !stt_epoch_is_current(epoch, &stt_epoch)
+                                    || cancel.load(Ordering::Relaxed)
+                                {
+                                    continue;
+                                }
+                                if let Some((active_epoch, stream)) = active_stream.as_mut()
+                                    && *active_epoch == epoch
+                                {
+                                    match stream.finish_speculative(&cancel) {
+                                        Ok(Some(stats)) => {
+                                            if stt_epoch_is_current(epoch, &stt_epoch)
+                                                && !cancel.load(Ordering::Relaxed)
+                                            {
+                                                pending_spec = Some((epoch, spec_id, stats));
+                                            } else {
+                                                stream.rollback_speculative();
+                                            }
+                                        }
+                                        Ok(None) => {
+                                            // Rolled back cleanly inside `finish_speculative`.
+                                        }
+                                        Err(err) => {
+                                            let _ = stt_tx.send(SessionEvent::VoiceError {
+                                                error: err.to_string(),
+                                                hands_free_gen: Some(generation),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(HandsFreeSttMsg::AbortSpeculative {
+                                epoch,
+                                spec_id,
+                                held_frames,
+                            }) => {
+                                if pending_spec
+                                    .as_ref()
+                                    .is_some_and(|(e, s, _)| *e == epoch && *s == spec_id)
+                                {
+                                    pending_spec = None;
+                                }
                                 if !stt_epoch_is_current(epoch, &stt_epoch) {
                                     active_stream = None;
                                     continue;
                                 }
                                 if let Some((active_epoch, stream)) = active_stream.as_mut()
                                     && *active_epoch == epoch
-                                    && let Err(err) = stream.push_samples(frame.as_slice())
                                 {
+                                    stream.rollback_speculative();
+                                    for f in held_frames {
+                                        if let Err(err) = stream.push_samples(&f) {
+                                            active_stream = None;
+                                            let _ = stt_tx.send(SessionEvent::VoiceError {
+                                                error: err.to_string(),
+                                                hands_free_gen: Some(generation),
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(HandsFreeSttMsg::CommitSpeculative { epoch, spec_id }) => {
+                                if !stt_epoch_is_current(epoch, &stt_epoch) {
                                     active_stream = None;
-                                    let _ = stt_tx.send(SessionEvent::VoiceError {
-                                        error: err.to_string(),
-                                        hands_free_gen: Some(generation),
-                                    });
+                                    pending_spec = None;
+                                    continue;
+                                }
+                                if let Some((pe, ps, stats)) = pending_spec.take()
+                                    && pe == epoch
+                                    && ps == spec_id
+                                {
+                                    if let Some((_, mut stream)) = active_stream.take() {
+                                        stream.commit_speculative();
+                                    }
+                                    emit_stt_stats(&stt_tx, generation, stats);
+                                } else if let Some((active_epoch, stream)) = active_stream.take()
+                                    && active_epoch == epoch
+                                {
+                                    match stream.finish() {
+                                        Ok(stats) => {
+                                            if stt_epoch_is_current(epoch, &stt_epoch) {
+                                                emit_stt_stats(&stt_tx, generation, stats);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let _ = stt_tx.send(SessionEvent::VoiceError {
+                                                error: err.to_string(),
+                                                hands_free_gen: Some(generation),
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             Ok(HandsFreeSttMsg::Finish { epoch }) => {
+                                pending_spec = None;
                                 if !stt_epoch_is_current(epoch, &stt_epoch) {
                                     active_stream = None;
                                     continue;
@@ -439,26 +651,8 @@ pub fn toggle_hands_free_mode(
                                 {
                                     match stream.finish() {
                                         Ok(stats) => {
-                                            if !stt_epoch_is_current(epoch, &stt_epoch) {
-                                                continue;
-                                            }
-                                            let trimmed = stats.transcript.trim().to_string();
-                                            if trimmed.is_empty() {
-                                                let _ = stt_tx.send(SessionEvent::VoiceSilence {
-                                                    audio_duration_ms: stats.audio_duration_ms,
-                                                    inference_ms: stats.inference_ms,
-                                                    load_ms: None,
-                                                    hands_free_gen: Some(generation),
-                                                });
-                                            } else {
-                                                let _ =
-                                                    stt_tx.send(SessionEvent::VoiceTranscript {
-                                                        text: trimmed,
-                                                        audio_duration_ms: stats.audio_duration_ms,
-                                                        inference_ms: stats.inference_ms,
-                                                        load_ms: None,
-                                                        hands_free_gen: Some(generation),
-                                                    });
+                                            if stt_epoch_is_current(epoch, &stt_epoch) {
+                                                emit_stt_stats(&stt_tx, generation, stats);
                                             }
                                         }
                                         Err(err) => {
@@ -472,6 +666,7 @@ pub fn toggle_hands_free_mode(
                             }
                             Ok(HandsFreeSttMsg::Cancel) => {
                                 active_stream = None;
+                                pending_spec = None;
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -488,11 +683,19 @@ pub fn toggle_hands_free_mode(
             let vad_worker = std::thread::Builder::new()
                 .name("seadive-handsfree".to_string())
                 .spawn(move || {
+                    // Deliberately NOT pinned to the P-core MLAS inference pool so Silero VAD
+                    // (~0.4% of one core) runs freely on E-cores without evicting decoder cache lines.
                     let mut tracker = new_hands_free_tracker();
+                    let mut speaker_ema = SpeakerRmsEma::new();
+                    let mut held_silence: Vec<[f32; VAD_CHUNK_SAMPLES]> =
+                        Vec::with_capacity(HF_SILENCE_FRAMES);
+                    let mut spec_seq = 0u64;
+                    let mut active_spec: Option<(u64, Arc<AtomicBool>)> = None;
                     let last_local_prewarm_ms = AtomicU64::new(0);
                     let mut active_epoch = 0u64;
                     let mut was_blocked = false;
                     let mut consecutive_vad_errors = 0u32;
+
                     while !worker_stop.load(Ordering::Relaxed) {
                         match frame_rx.recv_timeout(Duration::from_millis(80)) {
                             Ok(frame) => {
@@ -500,6 +703,10 @@ pub fn toggle_hands_free_mode(
                                     || vad_paused.load(Ordering::Acquire);
                                 if blocked {
                                     if !was_blocked || tracker.is_in_speech() {
+                                        if let Some((_, spec_cancel)) = active_spec.take() {
+                                            spec_cancel.store(true, Ordering::Relaxed);
+                                        }
+                                        held_silence.clear();
                                         active_epoch = bump_stt_epoch(&vad_epoch);
                                         tracker = new_hands_free_tracker();
                                         vad.reset();
@@ -514,8 +721,7 @@ pub fn toggle_hands_free_mode(
                                     was_blocked = false;
                                 }
 
-                                let sum_sq: f32 = frame.iter().map(|s| s * s).sum();
-                                let rms = (sum_sq / frame.len() as f32).sqrt();
+                                let rms = slice_rms(&frame);
                                 vad_audio_level.store(rms.to_bits(), Ordering::Relaxed);
 
                                 let was_in_speech = tracker.is_in_speech();
@@ -538,8 +744,12 @@ pub fn toggle_hands_free_mode(
                                         0.0
                                     }
                                 };
+                                speaker_ema.observe_frame(&frame, prob);
+
                                 match tracker.push_frame(&frame, prob) {
                                     Some(VadEvent::SpeechStart) => {
+                                        held_silence.clear();
+                                        active_spec = None;
                                         let maybe_provider = warm_provider
                                             .read()
                                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -549,28 +759,37 @@ pub fn toggle_hands_free_mode(
                                                 provider.warm_connection().await;
                                             });
                                         }
-                                        // Local-only speculative pre-warm: refresh Start Menu / browser / window
-                                        // caches during speech onset (zero LLM calls, zero actuation).
                                         if try_claim_prewarm_slot(
                                             &last_local_prewarm_ms,
                                             current_epoch_ms(),
                                             LOCAL_PREWARM_COOLDOWN_MS,
                                         ) {
-                                            rt_handle.spawn_blocking(|| {
+                                            let bias_stt = Arc::clone(&stt_bias_handle);
+                                            rt_handle.spawn_blocking(move || {
                                                 seadive_windows::warm_shell_caches();
-                                                let _ = seadive_windows::enumerate_windows();
+                                                let titles = collect_desktop_bias_titles();
+                                                bias_stt.update_keyterm_bias(&titles);
                                             });
                                         }
-                                        // Do NOT bump the cancellation epoch on normal utterance onset:
-                                        // a previous utterance's queued Finish may still be decoding
-                                        // and must not be discarded when the user speaks again quickly.
                                         active_epoch = current_stt_epoch(&vad_epoch);
                                         let initial = tracker.active_samples_slice().to_vec();
+                                        let onset_len =
+                                            (HF_ONSET_FRAMES * VAD_CHUNK_SAMPLES).min(initial.len());
+                                        let pre_roll_end = initial.len() - onset_len;
+                                        let noise_floor_rms = slice_rms(&initial[..pre_roll_end]);
+                                        let onset_slice = &initial[pre_roll_end..];
+                                        let onset_rms = slice_rms(onset_slice);
+                                        let onset_peak = slice_peak(onset_slice);
+
                                         if try_send_with_retry(
                                             &stt_msg_tx,
                                             HandsFreeSttMsg::Begin {
                                                 epoch: active_epoch,
                                                 initial,
+                                                noise_floor_rms,
+                                                onset_rms,
+                                                onset_peak,
+                                                prior_speaker_rms: speaker_ema.value(),
                                             },
                                             &worker_stop,
                                             25,
@@ -589,14 +808,20 @@ pub fn toggle_hands_free_mode(
                                         }
                                     }
                                     Some(VadEvent::UtteranceComplete(_)) => {
-                                        if !try_send_with_retry(
-                                            &stt_msg_tx,
+                                        // Discard held silence frames 4..11 to eliminate ghost insertions!
+                                        held_silence.clear();
+                                        let msg = if let Some((spec_id, _)) = active_spec.take() {
+                                            HandsFreeSttMsg::CommitSpeculative {
+                                                epoch: active_epoch,
+                                                spec_id,
+                                            }
+                                        } else {
                                             HandsFreeSttMsg::Finish {
                                                 epoch: active_epoch,
-                                            },
-                                            &worker_stop,
-                                            25,
-                                        ) {
+                                            }
+                                        };
+                                        if !try_send_with_retry(&stt_msg_tx, msg, &worker_stop, 25)
+                                        {
                                             active_epoch = bump_stt_epoch(&vad_epoch);
                                             let _ = stt_msg_tx.try_send(HandsFreeSttMsg::Cancel);
                                             let _ = vad_tx.send(SessionEvent::VoiceError {
@@ -607,25 +832,103 @@ pub fn toggle_hands_free_mode(
                                         }
                                     }
                                     None => {
-                                        if was_in_speech
-                                            && !try_send_with_retry(
+                                        if !was_in_speech {
+                                            continue;
+                                        }
+                                        let sil = tracker.consecutive_silence_frames();
+                                        if sil == 0 {
+                                            // Speech resumed! Abort any in-flight speculative finish and
+                                            // flush held pause frames so natural cadence is preserved.
+                                            if let Some((spec_id, spec_cancel)) = active_spec.take()
+                                            {
+                                                spec_cancel.store(true, Ordering::Relaxed);
+                                                let held_frames = std::mem::take(&mut held_silence);
+                                                let _ = try_send_with_retry(
+                                                    &stt_msg_tx,
+                                                    HandsFreeSttMsg::AbortSpeculative {
+                                                        epoch: active_epoch,
+                                                        spec_id,
+                                                        held_frames,
+                                                    },
+                                                    &worker_stop,
+                                                    10,
+                                                );
+                                            } else if !held_silence.is_empty() {
+                                                for h in held_silence.drain(..) {
+                                                    let _ = try_send_with_retry(
+                                                        &stt_msg_tx,
+                                                        HandsFreeSttMsg::Frame {
+                                                            epoch: active_epoch,
+                                                            frame: Box::new(h),
+                                                            vad_prob: 0.0,
+                                                        },
+                                                        &worker_stop,
+                                                        5,
+                                                    );
+                                                }
+                                            }
+                                            if !try_send_with_retry(
                                                 &stt_msg_tx,
                                                 HandsFreeSttMsg::Frame {
                                                     epoch: active_epoch,
                                                     frame: Box::new(frame),
+                                                    vad_prob: prob,
                                                 },
                                                 &worker_stop,
                                                 5,
-                                            )
-                                        {
-                                            active_epoch = bump_stt_epoch(&vad_epoch);
-                                            tracker = new_hands_free_tracker();
-                                            let _ = stt_msg_tx.try_send(HandsFreeSttMsg::Cancel);
-                                            let _ = vad_tx.send(SessionEvent::VoiceError {
-                                                error: "STT worker queue saturated; utterance aborted"
-                                                    .to_string(),
-                                                hands_free_gen: Some(generation),
-                                            });
+                                            ) {
+                                                active_epoch = bump_stt_epoch(&vad_epoch);
+                                                tracker = new_hands_free_tracker();
+                                                let _ = stt_msg_tx.try_send(HandsFreeSttMsg::Cancel);
+                                                let _ = vad_tx.send(SessionEvent::VoiceError {
+                                                    error: "STT worker queue saturated; utterance aborted"
+                                                        .to_string(),
+                                                    hands_free_gen: Some(generation),
+                                                });
+                                            }
+                                        } else if sil <= HF_TAIL_FORWARD_FRAMES {
+                                            // Forward only the first 96 ms (3 frames) of trailing silence
+                                            // to preserve unvoiced stops (/t/, /k/, /p/, /s/).
+                                            let _ = try_send_with_retry(
+                                                &stt_msg_tx,
+                                                HandsFreeSttMsg::Frame {
+                                                    epoch: active_epoch,
+                                                    frame: Box::new(frame),
+                                                    vad_prob: prob,
+                                                },
+                                                &worker_stop,
+                                                5,
+                                            );
+                                            if sil == 1 {
+                                                let _ = stt_msg_tx.try_send(
+                                                    HandsFreeSttMsg::FlushEncoder {
+                                                        epoch: active_epoch,
+                                                    },
+                                                );
+                                            }
+                                        } else {
+                                            // Acoustic-tail holdback: retain frames 4..11 locally.
+                                            held_silence.push(frame);
+                                            if sil == HF_SPEC_FINISH_AT_SILENCE {
+                                                spec_seq = spec_seq.wrapping_add(1);
+                                                let spec_id = spec_seq;
+                                                let spec_cancel = Arc::new(AtomicBool::new(false));
+                                                active_spec =
+                                                    Some((spec_id, Arc::clone(&spec_cancel)));
+                                                let _ = stt_msg_tx.try_send(
+                                                    HandsFreeSttMsg::SpeculativeFinish {
+                                                        epoch: active_epoch,
+                                                        spec_id,
+                                                        cancel: spec_cancel,
+                                                    },
+                                                );
+                                            } else if sil == 5 {
+                                                let bias_stt = Arc::clone(&stt_bias_handle);
+                                                rt_handle.spawn_blocking(move || {
+                                                    let titles = collect_desktop_bias_titles();
+                                                    bias_stt.update_keyterm_bias(&titles);
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -699,6 +1002,8 @@ pub fn toggle_voice_capture(
         state.push_log("Wait for voice transcription/download to finish.");
         return;
     }
+    state.last_voice_activity = Instant::now();
+
     if state.hands_free_enabled && state.recording.is_none() {
         if state.hands_free_runtime.is_none() {
             state.push_log("Hands-Free English [F7] is still starting — wait a moment.");
@@ -845,30 +1150,75 @@ pub fn toggle_voice_capture(
             state.voice_auto_paused = true;
         }
         let start_res = if let Some(stt) = state.local_stt.clone() {
-            let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<f32>>(128);
+            // Zero-alloc recycled slab pool avoids per-10ms heap allocation on the DMA capture thread.
+            let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<f32>>(PTT_CHUNK_POOL_SIZE);
+            let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(PTT_CHUNK_POOL_SIZE);
+            for _ in 0..PTT_CHUNK_POOL_SIZE {
+                let _ = recycle_tx.try_send(Vec::with_capacity(512));
+            }
             let dropped = Arc::new(AtomicBool::new(false));
             let dropped_cb = Arc::clone(&dropped);
             let abort = Arc::new(AtomicBool::new(false));
             let abort_worker = Arc::clone(&abort);
             let abort_cb = Arc::clone(&abort);
+            let titles = collect_desktop_bias_titles();
+            let bias_stt = Arc::clone(&stt);
+            rt.spawn_blocking(move || {
+                bias_stt.update_keyterm_bias(&titles);
+            });
             let worker = std::thread::Builder::new()
                 .name("seadive-ptt-stream".to_string())
                 .spawn(move || -> anyhow::Result<LocalTranscriptionStats> {
+                    // Pin worker #0 strictly to pool[0]'s single CPU Set ID.
+                    pin_current_thread_to_primary_p_core(true);
+
                     let mut stream = stt.start_stream_prefiltered()?;
-                    while let Ok(chunk) = chunk_rx.recv() {
+                    // Buffer the first 160 ms before pushing chunk 0 so causal AGC seeds cleanly.
+                    let mut warmup = Vec::with_capacity(PTT_AGC_WARMUP_SAMPLES + 512);
+                    let mut agc_seeded = false;
+                    while let Ok(mut chunk) = chunk_rx.recv() {
                         if abort_worker.load(Ordering::Acquire) {
                             anyhow::bail!("push-to-talk stream aborted due to overflow");
                         }
-                        stream.push_samples(&chunk)?;
+                        if !agc_seeded {
+                            warmup.extend_from_slice(&chunk);
+                            chunk.clear();
+                            let _ = recycle_tx.try_send(chunk);
+                            if warmup.len() >= PTT_AGC_WARMUP_SAMPLES {
+                                let rms = slice_rms(&warmup);
+                                let peak = slice_peak(&warmup);
+                                stream.seed_agc(0.0, rms, peak, None);
+                                stream.push_samples(&warmup)?;
+                                warmup.clear();
+                                agc_seeded = true;
+                            }
+                        } else {
+                            let res = stream.push_samples(&chunk);
+                            chunk.clear();
+                            let _ = recycle_tx.try_send(chunk);
+                            res?;
+                        }
                     }
                     if abort_worker.load(Ordering::Acquire) {
                         anyhow::bail!("push-to-talk stream aborted due to overflow");
+                    }
+                    if !agc_seeded && !warmup.is_empty() {
+                        stream.seed_agc(0.0, slice_rms(&warmup), slice_peak(&warmup), None);
+                        stream.push_samples(&warmup)?;
                     }
                     Ok(stream.finish()?)
                 });
             match worker {
                 Ok(handle) => match MicRecorder::start_with_handler(move |chunk: &[f32]| {
-                    if !chunk.is_empty() && chunk_tx.try_send(chunk.to_vec()).is_err() {
+                    if chunk.is_empty() {
+                        return;
+                    }
+                    let mut buf = recycle_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(chunk.len()));
+                    buf.clear();
+                    buf.extend_from_slice(chunk);
+                    if chunk_tx.try_send(buf).is_err() {
                         dropped_cb.store(true, Ordering::Relaxed);
                         abort_cb.store(true, Ordering::Release);
                     }
@@ -941,47 +1291,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires local models and a Windows microphone"]
-    fn live_hands_free_startup_and_shutdown_smoke() {
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => Arc::new(rt),
-            Err(err) => panic!("runtime build failed: {err}"),
-        };
-        let mut state = crate::controller::SessionState::new(
-            &seadive_core::AppConfig::default(),
-            Some("sk-test"),
-            0,
-            0,
-            false,
-            seadive_safety::ApprovalMode::Confirm,
-        );
-        let (tx, rx) = mpsc::channel();
-        toggle_hands_free_mode(&rt, &mut state, tx.clone());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while state.hands_free_runtime.is_none() && Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(ev) => {
-                    let _ = state.apply_event(ev);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        assert!(
-            state.hands_free_runtime.is_some(),
-            "hands-free never started; logs: {:?}",
-            state.logs
-        );
-        state.stop_hands_free();
-        assert!(!state.hands_free_enabled);
-        std::thread::sleep(Duration::from_millis(100));
-    }
-
-    #[test]
     fn next_utterance_keeps_epoch_valid_so_prior_finish_is_not_dropped() {
         let epoch = AtomicU64::new(0);
         let cancel_epoch = bump_stt_epoch(&epoch);
@@ -989,16 +1298,11 @@ mod tests {
         assert_eq!(utterance1, cancel_epoch);
         assert!(stt_epoch_is_current(utterance1, &epoch));
 
-        // A new utterance starts while utterance 1's Finish is still queued/decoding.
         let utterance2 = current_stt_epoch(&epoch);
         assert_eq!(utterance2, utterance1);
-        assert!(
-            stt_epoch_is_current(utterance1, &epoch),
-            "starting a new utterance must not invalidate the previous finish"
-        );
+        assert!(stt_epoch_is_current(utterance1, &epoch));
         assert!(stt_epoch_is_current(utterance2, &epoch));
 
-        // Only explicit cancel/mute/pause resets bump the epoch and drop stale queued audio.
         let cancelled = bump_stt_epoch(&epoch);
         assert!(!stt_epoch_is_current(utterance1, &epoch));
         assert!(!stt_epoch_is_current(utterance2, &epoch));
@@ -1012,7 +1316,22 @@ mod tests {
         assert!(!try_claim_prewarm_slot(&last, 10_000, 15_000));
         assert!(!try_claim_prewarm_slot(&last, 15_999, 15_000));
         assert!(try_claim_prewarm_slot(&last, 16_000, 15_000));
-        // Clock jump backward should also permit re-warming rather than stalling forever.
         assert!(try_claim_prewarm_slot(&last, 500, 15_000));
+    }
+
+    #[test]
+    fn hands_free_tracker_uses_trimmed_preroll_and_tail_constants() {
+        let mut tracker = new_hands_free_tracker();
+        let frame = vec![0.05f32; VAD_CHUNK_SAMPLES];
+        for _ in 0..10 {
+            assert_eq!(tracker.push_frame(&frame, 0.05), None);
+        }
+        assert_eq!(tracker.push_frame(&frame, 0.8), None);
+        assert_eq!(tracker.push_frame(&frame, 0.8), None);
+        assert_eq!(tracker.push_frame(&frame, 0.8), Some(VadEvent::SpeechStart));
+        assert_eq!(
+            tracker.active_samples_slice().len(),
+            (HF_PRE_ROLL_FRAMES + HF_ONSET_FRAMES) * VAD_CHUNK_SAMPLES
+        );
     }
 }

@@ -619,7 +619,11 @@ fn vision_status_json_reports_built_in_ocr_and_optional_icon_detect() {
             .icon_detect_download_url
             .contains("OmniParser-icon_detect")
     );
-    assert!(!report.icon_detect_installed);
+    let expected_installed = seadive_intelligence::is_valid_model_file(
+        &report.icon_detect_path,
+        seadive_intelligence::ICON_DETECT_MIN_BYTES,
+    );
+    assert_eq!(report.icon_detect_installed, expected_installed);
 
     let ask_no_som = Cli::try_parse_from(["seadive", "ask", "Inspect", "--no-som"])
         .expect("--no-som flag should parse on ask");

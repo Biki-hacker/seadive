@@ -8,7 +8,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
@@ -22,10 +24,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
     GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, MSG, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_NOREMOVE, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostThreadMessageW, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN,
-    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, TranslateMessage, WM_CLOSE, WM_QUIT,
-    WS_EX_TRANSPARENT,
+    IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_NOREMOVE,
+    PM_REMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, QS_ALLINPUT, SM_CXSCREEN,
+    SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
+    WM_QUIT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
@@ -47,6 +50,148 @@ impl Drop for OwnedHandle {
 
 pub(crate) fn to_hwnd(id: WindowId) -> HWND {
     HWND(id.0 as *mut _)
+}
+
+/// Excludes a Seadive overlay window from DXGI Desktop Duplication and WGC capture on
+/// Windows 10 2004+ (build 19041+) with zero flicker and zero sleep.
+pub(crate) fn exclude_window_from_capture(hwnd: HWND) {
+    // SAFETY: `hwnd` is a live window owned by the calling UI thread; ignored gracefully on older OS builds.
+    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+}
+
+/// Deterministic window arrangement mode executed via native `ShowWindow`/`MoveWindow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowArrangeMode {
+    Minimize,
+    Maximize,
+    Restore,
+    SnapLeft,
+    SnapRight,
+    SnapTop,
+    SnapBottom,
+    Center,
+}
+
+/// Moves and resizes `id` deterministically in physical virtual-screen pixels via `MoveWindow`.
+pub fn move_resize_window(id: WindowId, rect: Rect) -> Result<(), DesktopError> {
+    if !rect.is_valid() {
+        return Err(DesktopError::InvalidCoordinates {
+            reason: format!(
+                "invalid target rect [{},{}..{},{}]",
+                rect.left, rect.top, rect.right, rect.bottom
+            ),
+        });
+    }
+    let hwnd = validate_window(id)?;
+    // SAFETY: `hwnd` was validated; restore if minimized/maximized so `MoveWindow` applies cleanly.
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        MoveWindow(hwnd, rect.left, rect.top, rect.width(), rect.height(), true)
+    }
+    .map_err(|err| DesktopError::PlatformError {
+        operation: "MoveWindow",
+        detail: err.to_string(),
+    })?;
+    Ok(())
+}
+
+/// Arranges `id` (minimize, maximize, restore, snap half, or center) using native Win32 APIs.
+pub fn arrange_window(id: WindowId, mode: WindowArrangeMode) -> Result<(), DesktopError> {
+    let hwnd = validate_window(id)?;
+    match mode {
+        WindowArrangeMode::Minimize => {
+            // SAFETY: Validated `hwnd`.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            Ok(())
+        }
+        WindowArrangeMode::Maximize => {
+            // SAFETY: Validated `hwnd`.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            Ok(())
+        }
+        WindowArrangeMode::Restore => {
+            // SAFETY: Validated `hwnd`.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            Ok(())
+        }
+        WindowArrangeMode::SnapLeft
+        | WindowArrangeMode::SnapRight
+        | WindowArrangeMode::SnapTop
+        | WindowArrangeMode::SnapBottom
+        | WindowArrangeMode::Center => {
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: Queries work area of the monitor nearest `hwnd`.
+            let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            if hmon.is_invalid() || !unsafe { GetMonitorInfoW(hmon, &mut mi).as_bool() } {
+                return Err(DesktopError::PlatformError {
+                    operation: "GetMonitorInfoW",
+                    detail: format!("failed to query monitor work area for {id}"),
+                });
+            }
+            let wa = mi.rcWork;
+            let ww = wa.right - wa.left;
+            let wh = wa.bottom - wa.top;
+            let target = match mode {
+                WindowArrangeMode::SnapLeft => Rect {
+                    left: wa.left,
+                    top: wa.top,
+                    right: wa.left + ww / 2,
+                    bottom: wa.bottom,
+                },
+                WindowArrangeMode::SnapRight => Rect {
+                    left: wa.left + ww / 2,
+                    top: wa.top,
+                    right: wa.right,
+                    bottom: wa.bottom,
+                },
+                WindowArrangeMode::SnapTop => Rect {
+                    left: wa.left,
+                    top: wa.top,
+                    right: wa.right,
+                    bottom: wa.top + wh / 2,
+                },
+                WindowArrangeMode::SnapBottom => Rect {
+                    left: wa.left,
+                    top: wa.top + wh / 2,
+                    right: wa.right,
+                    bottom: wa.bottom,
+                },
+                WindowArrangeMode::Center => {
+                    let mut wr = RECT::default();
+                    let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+                    let cur_w = (wr.right - wr.left).clamp(320, ww);
+                    let cur_h = (wr.bottom - wr.top).clamp(240, wh);
+                    let left = wa.left + (ww - cur_w) / 2;
+                    let top = wa.top + (wh - cur_h) / 2;
+                    Rect {
+                        left,
+                        top,
+                        right: left + cur_w,
+                        bottom: top + cur_h,
+                    }
+                }
+                WindowArrangeMode::Minimize
+                | WindowArrangeMode::Maximize
+                | WindowArrangeMode::Restore => return Ok(()),
+            };
+            // SAFETY: Restores window before positioning so snapped rect takes effect.
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            move_resize_window(id, target)
+        }
+    }
 }
 
 /// Validates that `id` refers to an existing native window.
@@ -256,7 +401,9 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         return BOOL(1);
     }
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
-    if (ex_style & WS_EX_TRANSPARENT.0) != 0 || is_window_cloaked(hwnd) {
+    let is_ghost_tool_window =
+        (ex_style & WS_EX_TOOLWINDOW.0) != 0 && (ex_style & WS_EX_APPWINDOW.0) == 0;
+    if (ex_style & WS_EX_TRANSPARENT.0) != 0 || is_ghost_tool_window || is_window_cloaked(hwnd) {
         return BOOL(1);
     }
 

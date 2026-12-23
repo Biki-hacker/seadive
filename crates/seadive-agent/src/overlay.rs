@@ -15,6 +15,38 @@ use seadive_windows::{
     OverlayIntent, OverlayTarget, enable_per_monitor_v2_dpi,
 };
 
+/// Read-only per-stage observation timings reported by [`LoopObserver`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObserveStageTimings {
+    pub total_observe_ms: u64,
+    pub capture_ms: u64,
+    pub capture_backend: String,
+    pub dirty_rects_count: usize,
+    pub dirty_crop_used: bool,
+    pub frame_unchanged_skipped: bool,
+    pub uia_ms: u64,
+    pub uia_nodes_count: usize,
+    pub cdp_ms: u64,
+    pub cdp_nodes_count: usize,
+    pub ocr_ms: u64,
+    pub icon_detect_ms: u64,
+    pub som_ms: u64,
+    pub encode_ms: u64,
+}
+
+/// Read-only per-step execution & verification timing emitted after a turn executes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StepExecTelemetry {
+    pub step_index: usize,
+    pub verb: String,
+    pub backend: String,
+    pub actuation_ms: u64,
+    pub verify_ms: u64,
+    pub succeeded: bool,
+    pub batch_size: usize,
+    pub batch_aborted: bool,
+}
+
 /// Progress event emitted during [`Orchestrator::execute_interactive_task_with_sink`].
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
@@ -63,6 +95,17 @@ pub enum AgentEvent {
         som_ms: u64,
         encode_ms: u64,
         usage: seadive_intelligence::TurnUsage,
+    },
+    FastPathTriggered {
+        kind: String,
+    },
+    ObserveBreakdown {
+        turn: usize,
+        timings: ObserveStageTimings,
+    },
+    StepTelemetry {
+        turn: usize,
+        steps: Vec<StepExecTelemetry>,
     },
 }
 

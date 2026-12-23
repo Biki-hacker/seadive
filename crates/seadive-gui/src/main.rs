@@ -24,15 +24,17 @@ use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 use eframe::wgpu;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use seadive_core::{CliOverrides, default_config_path, load_config};
-use seadive_intelligence::configure_ort_hardware_hint;
+use seadive_intelligence::{
+    ModelBytes, configure_model_bytes_loader, configure_ort_hardware_hint_ex,
+};
 use seadive_session::{
     cleanup_old_update_artifacts, collect_provider_env_keys, resolve_saved_approval_mode,
     sync_current_install_version,
 };
 use seadive_telemetry::init_logging;
 use seadive_windows::{
-    WindowBackdrop, WindowChromeOptions, apply_window_chrome, enable_per_monitor_v2_dpi,
-    is_windows_11_or_newer, ort_p_core_thread_config, show_error_dialog,
+    MappedFile, WindowBackdrop, WindowChromeOptions, apply_window_chrome,
+    enable_per_monitor_v2_dpi, is_windows_11_or_newer, ort_llc_thread_config, show_error_dialog,
     system_prefers_reduced_motion, system_uses_dark_mode,
 };
 
@@ -412,8 +414,18 @@ fn run() -> anyhow::Result<()> {
     .context("failed to load Seadive configuration")?;
     let _ = init_logging(&loaded.config.logging);
 
-    let (p_core_threads, p_core_affinities) = ort_p_core_thread_config();
-    configure_ort_hardware_hint(p_core_threads, p_core_affinities);
+    let llc_cfg = ort_llc_thread_config();
+    configure_ort_hardware_hint_ex(
+        llc_cfg.encoder_threads,
+        llc_cfg.decoder_threads,
+        llc_cfg.encoder_affinities,
+        llc_cfg.decoder_affinities,
+    );
+    configure_model_bytes_loader(std::sync::Arc::new(|path| {
+        MappedFile::open(path)
+            .ok()
+            .map(|m| std::sync::Arc::new(m) as ModelBytes)
+    }));
 
     let env_keys = collect_provider_env_keys(&env_lookup);
     let model_dir_override = env_lookup("SEADIVE_MOONSHINE_MODEL_DIR");

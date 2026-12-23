@@ -2,20 +2,22 @@ use std::mem::size_of;
 use std::time::Duration;
 
 use seadive_core::DesktopError;
-use seadive_windows::HighResTimer;
+use seadive_windows::{ClipboardSwapGuard, HighResTimer};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK,
-    VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_BROWSER_REFRESH, VK_CAPITAL, VK_CONTROL, VK_DECIMAL,
-    VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT, VK_LEFT, VK_LWIN,
-    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP, VK_MENU,
-    VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5,
-    VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE, VK_PRIOR,
-    VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
+    VK_ADD, VK_APPS, VK_BACK, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_BROWSER_REFRESH, VK_CAPITAL,
+    VK_CONTROL, VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_LWIN, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP,
+    VK_MENU, VK_MULTIPLY, VK_NEXT, VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+    VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PAUSE,
+    VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT,
     VK_SNAPSHOT, VK_SUBTRACT, VK_TAB, VK_UP, VK_VOLUME_DOWN, VK_VOLUME_MUTE, VK_VOLUME_UP,
 };
 
 const MAX_TYPE_CHARS: usize = 8192;
+/// Minimum text length to prefer atomic clipboard swap (`Ctrl+V`) over per-char `KEYEVENTF_UNICODE`.
+const CLIPBOARD_SWAP_MIN_CHARS: usize = 25;
 /// Modern WinUI/Chromium input handlers resolve modifier state asynchronously; holding the chord
 /// down briefly prevents key-up events from being queued before the target processes key-down.
 const KEY_COMBO_DWELL: Duration = Duration::from_millis(15);
@@ -252,12 +254,15 @@ fn vk_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     } else {
         KEYBD_EVENT_FLAGS(0)
     };
+    // Populate hardware scancode so DirectInput, VMs, games, and raw-input hooks accept the event.
+    // SAFETY: Pure keyboard layout lookup with no pointer arguments.
+    let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
-                wScan: 0,
+                wScan: scan,
                 dwFlags: flags | ext,
                 time: 0,
                 dwExtraInfo: 0,
@@ -319,6 +324,20 @@ fn send_vk_batch(vks: &[VIRTUAL_KEY], keyup: bool, reversed: bool) -> Result<(),
     dispatch_keyboard(&events)
 }
 
+/// Guarantees held virtual keys are always released in reverse order if a chord exits early.
+struct KeyReleaseGuard<'a> {
+    vks: &'a [VIRTUAL_KEY],
+    armed: bool,
+}
+
+impl Drop for KeyReleaseGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.vks.is_empty() {
+            let _ = send_vk_batch(self.vks, true, true);
+        }
+    }
+}
+
 fn send_vk_events(vks: &[VIRTUAL_KEY], emit_down: bool, emit_up: bool) -> Result<(), DesktopError> {
     // Single non-chord taps need no modifier dwell and can be injected atomically in one `SendInput`.
     if emit_down && emit_up && vks.len() == 1 {
@@ -328,7 +347,9 @@ fn send_vk_events(vks: &[VIRTUAL_KEY], emit_down: bool, emit_up: bool) -> Result
             vk_input(vk, KEYEVENTF_KEYUP),
         ]);
     }
+    let mut guard = KeyReleaseGuard { vks, armed: false };
     if emit_down {
+        guard.armed = emit_up;
         send_vk_batch(vks, false, false)?;
     }
     if emit_up {
@@ -338,6 +359,7 @@ fn send_vk_events(vks: &[VIRTUAL_KEY], emit_down: bool, emit_up: bool) -> Result
             }
             COMBO_TIMER.with(|t| t.sleep(KEY_COMBO_DWELL));
         }
+        guard.armed = false;
         send_vk_batch(vks, true, true)?;
     }
     Ok(())
@@ -363,7 +385,8 @@ fn dispatch_keys(keys: &[Key], emit_down: bool, emit_up: bool) -> Result<(), Des
     send_vk_events(&vks, emit_down, emit_up)
 }
 
-/// Presses `keys` in order and releases them in reverse order in one atomic `SendInput` batch.
+/// Presses `keys` in order, holds briefly for WinUI/Chromium async input processing, and
+/// releases them in reverse order (guarded by RAII so modifiers cannot stick on abort/error).
 pub fn key_combo(keys: &[Key]) -> Result<(), DesktopError> {
     dispatch_keys(keys, true, true)
 }
@@ -373,7 +396,28 @@ pub fn key_state(keys: &[Key], down: bool) -> Result<(), DesktopError> {
     dispatch_keys(keys, down, !down)
 }
 
-/// Injects Unicode text into the currently focused control via `KEYEVENTF_UNICODE`.
+fn should_use_clipboard_swap(text: &str) -> bool {
+    let chars = text.chars().count();
+    if chars < CLIPBOARD_SWAP_MIN_CHARS {
+        return false;
+    }
+    if text.chars().any(|c| matches!(c, '\0' | '\t' | '\r' | '\n')) {
+        return false;
+    }
+    // Avoid putting apparent secret tokens/keys onto the shared clipboard even transiently.
+    let lower = text.to_ascii_lowercase();
+    !(lower.contains("sk-")
+        || lower.contains("bearer ")
+        || lower.contains("password")
+        || lower.contains("secret")
+        || lower.contains("token"))
+}
+
+/// Injects Unicode text into the currently focused control.
+///
+/// Uses an atomic clipboard swap (`save -> CF_UNICODETEXT -> Ctrl+V -> restore`) for longer
+/// non-sensitive single-line text so Electron/Word/Chrome do not drop characters or trigger IME
+/// churn, falling back cleanly to chunked `KEYEVENTF_UNICODE` otherwise.
 pub fn type_text(text: &str) -> Result<(), DesktopError> {
     if text.is_empty() {
         return Ok(());
@@ -386,6 +430,21 @@ pub fn type_text(text: &str) -> Result<(), DesktopError> {
                     "text length {char_count} exceeds max batch limit {MAX_TYPE_CHARS}"
                 ),
             });
+        }
+    }
+
+    if should_use_clipboard_swap(text)
+        && let Ok(swap) = ClipboardSwapGuard::swap_temporary(text)
+    {
+        let paste_res = key_combo(&[Key::Control, Key::Ascii('v')]);
+        // Brief settle so the target app reads `CF_UNICODETEXT` before the previous clipboard is restored.
+        thread_local! {
+            static PASTE_TIMER: HighResTimer = HighResTimer::new();
+        }
+        PASTE_TIMER.with(|t| t.sleep(Duration::from_millis(25)));
+        swap.restore();
+        if paste_res.is_ok() {
+            return Ok(());
         }
     }
 

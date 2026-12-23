@@ -18,7 +18,7 @@ use seadive_runtime::CancelToken;
 use seadive_safety::AuditEntry;
 use seadive_windows::{
     UiaClient, active_window, current_process_resources, enumerate_windows,
-    pin_current_thread_to_p_cores,
+    pin_current_thread_to_primary_p_core,
 };
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +96,12 @@ pub struct VoiceStatusReport {
     pub missing_files: Vec<String>,
     pub download_url: String,
     pub recommended_cpu_threads: usize,
+    #[serde(default)]
+    pub recommended_decoder_threads: usize,
+    #[serde(default)]
+    pub turbo_cpu_recommended: bool,
+    #[serde(default)]
+    pub recommended_tier: String,
 }
 
 /// Structured benchmark/transcription output for `seadive voice transcribe --json`.
@@ -176,6 +182,9 @@ pub fn build_voice_status_report(
         model_override.map(Path::new),
     );
     let missing_files = missing_moonshine_model_files(&model_dir);
+    let profile =
+        crate::hw_profile::load_hw_profile(crate::hw_profile::default_hw_profile_path().as_deref())
+            .unwrap_or_else(crate::hw_profile::HardwareProfile::from_host_basics);
     VoiceStatusReport {
         engine: "moonshine-medium-streaming-en (CPU ONNX)".to_string(),
         model_dir,
@@ -183,6 +192,12 @@ pub fn build_voice_status_report(
         missing_files,
         download_url: MOONSHINE_MEDIUM_DOWNLOAD_URL.to_string(),
         recommended_cpu_threads: recommended_cpu_threads(),
+        recommended_decoder_threads: seadive_intelligence::recommended_decoder_threads(),
+        turbo_cpu_recommended: profile.turbo_cpu_recommended,
+        recommended_tier: match profile.recommended_tier {
+            seadive_intelligence::MoonshineModelTier::Medium => "medium-streaming-en".to_string(),
+            seadive_intelligence::MoonshineModelTier::Small => "small-streaming-en".to_string(),
+        },
     }
 }
 
@@ -214,7 +229,7 @@ pub fn transcribe_wav_file(
     let wav = std::fs::read(wav_path)
         .with_context(|| format!("failed reading WAV file `{}`", wav_path.display()))?;
 
-    pin_current_thread_to_p_cores(true);
+    pin_current_thread_to_primary_p_core(true);
     let before = current_process_resources().ok();
     let load_started = Instant::now();
     let stt = LocalMoonshineStt::load_cpu(&model_dir, threads)

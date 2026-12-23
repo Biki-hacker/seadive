@@ -170,7 +170,12 @@ pub fn render_approval_modal(
     };
     let consequence = match &pending.step.action {
         ActionKind::FsDelete { .. } => "Deletes only this specific file inside allowed roots.",
-        ActionKind::FsWrite { .. } => "Writes or replaces UTF-8 text inside an allowed directory.",
+        ActionKind::FsWrite { .. }
+        | ActionKind::FsMove { .. }
+        | ActionKind::FsCopy { .. }
+        | ActionKind::EditFile { .. } => {
+            "Writes, patches, or replaces UTF-8 text inside an allowed directory."
+        }
         ActionKind::RunProcess { .. } => {
             "Executes the binary directly without shell expansion (bounded to 30 s)."
         }

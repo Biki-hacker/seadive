@@ -4,6 +4,7 @@
 pub mod config;
 pub mod desktop;
 pub mod error;
+pub mod hash;
 pub mod task;
 
 pub use config::{
@@ -19,8 +20,9 @@ pub use desktop::{
     resolve_window_relative_point, scale_for_dpi,
 };
 pub use error::{ConfigError, CoreError, DesktopError};
+pub use hash::sha256_hex;
 pub use task::{
     ActionId, ActionKind, ActionStep, ActionTarget, AnnotationColor, AnnotationShape,
     CanvasPrimitive, FailureClass, MouseButtonKind, PermissionClass, ScreenAnnotation, TaskId,
-    TaskState, VerificationSpec,
+    TaskState, VerificationSpec, WindowArrangeKind,
 };

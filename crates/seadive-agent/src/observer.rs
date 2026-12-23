@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use crate::error::AgentError;
 use crate::helpers::is_host_terminal_or_desktop;
+use crate::overlay::ObserveStageTimings;
 use seadive_browser::{BrowserDomSnapshot, inspect_active_browser_dom};
-use seadive_capture::{capture_primary_monitor_shared, capture_window};
+use seadive_capture::{capture_primary_monitor_with_dirty_rects, capture_window};
 use seadive_core::{CapturedFrame, FailureClass, Rect, ScreenPoint, WindowInfo};
 use seadive_intelligence::{
     CompactBrowserContext, CompactBrowserElement, CompactContext, IconDetectSession,
@@ -89,6 +90,11 @@ pub trait LoopObserver: Send + Sync {
         let _ = plan;
         self.observe_for_verification(turn, force_vision, prefer_dom, full_screen, cancel)
     }
+
+    /// Returns and clears read-only stage timings from the most recent observe call, if supported.
+    fn take_last_observe_timings(&self) -> Option<ObserveStageTimings> {
+        None
+    }
 }
 
 /// Enriches `ctx` with CPU-only Set-of-Marks tags and UI sections using built-in Windows OCR and optional `icon_detect`.
@@ -142,9 +148,28 @@ pub(crate) fn enrich_context_with_som_shared(
     frame: &Arc<CapturedFrame>,
     frame_origin: ScreenPoint,
     data_dir: Option<&Path>,
-    _icon_session: &mut Option<IconDetectSession>,
+    icon_session: &mut Option<IconDetectSession>,
     cached_icon_labels: &[(u64, String)],
 ) -> usize {
+    enrich_context_with_som_shared_timed(
+        ctx,
+        frame,
+        frame_origin,
+        data_dir,
+        icon_session,
+        cached_icon_labels,
+    )
+    .0
+}
+
+pub(crate) fn enrich_context_with_som_shared_timed(
+    ctx: &mut CompactContext,
+    frame: &Arc<CapturedFrame>,
+    frame_origin: ScreenPoint,
+    data_dir: Option<&Path>,
+    _icon_session: &mut Option<IconDetectSession>,
+    cached_icon_labels: &[(u64, String)],
+) -> (usize, u64, u64) {
     let model_path = resolve_icon_detect_model_path(data_dir);
     let cache = ICON_DETECT_CACHE.get_or_init(|| Mutex::new(None));
     let mut cache_guard = cache
@@ -161,9 +186,11 @@ pub(crate) fn enrich_context_with_som_shared(
 
     // When ONNX `icon_detect` is cached, run Windows OCR and ONNX concurrently without cloning pixels;
     // otherwise pass shared OCR results into the OCR-masked pure-Rust icon fallback.
-    let (ocr_regions, icons) = if let Some((_, det)) = cache_guard.as_mut() {
+    let (ocr_regions, icons, ocr_ms, icon_detect_ms) = if let Some((_, det)) = cache_guard.as_mut()
+    {
         std::thread::scope(|scope| {
             let ocr_handle = scope.spawn(|| {
+                let t0 = std::time::Instant::now();
                 let text_lines = match recognize_frame_text_shared(frame, frame_origin) {
                     Ok(lines) => lines,
                     Err(err) => {
@@ -171,28 +198,36 @@ pub(crate) fn enrich_context_with_som_shared(
                         Vec::new()
                     }
                 };
-                text_lines
+                let elapsed = t0.elapsed().as_millis() as u64;
+                let regions = text_lines
                     .into_iter()
                     .map(|line| SomTextRegion {
                         text: line.text,
                         rect: line.rect,
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (regions, elapsed)
             });
+            let icon_t0 = std::time::Instant::now();
             let onnx_res = det.detect(frame, frame_origin);
-            let ocr = ocr_handle.join().unwrap_or_default();
+            let mut icon_elapsed = icon_t0.elapsed().as_millis() as u64;
+            let (ocr, ocr_elapsed) = ocr_handle.join().unwrap_or_default();
             let icons = match onnx_res {
                 Ok(detected) => detected,
                 Err(err) => {
                     tracing::warn!(
                         "icon_detect ONNX inference failed, falling back to edge heuristic: {err}"
                     );
-                    detect_edge_contrast_icons_with_ocr(frame, frame_origin, &ocr, 36)
+                    let fb_t0 = std::time::Instant::now();
+                    let fb = detect_edge_contrast_icons_with_ocr(frame, frame_origin, &ocr, 36);
+                    icon_elapsed = icon_elapsed.saturating_add(fb_t0.elapsed().as_millis() as u64);
+                    fb
                 }
             };
-            (ocr, icons)
+            (ocr, icons, ocr_elapsed, icon_elapsed)
         })
     } else {
+        let ocr_t0 = std::time::Instant::now();
         let text_lines = match recognize_frame_text_shared(frame, frame_origin) {
             Ok(lines) => lines,
             Err(err) => {
@@ -200,6 +235,7 @@ pub(crate) fn enrich_context_with_som_shared(
                 Vec::new()
             }
         };
+        let ocr_elapsed = ocr_t0.elapsed().as_millis() as u64;
         let ocr = text_lines
             .into_iter()
             .map(|line| SomTextRegion {
@@ -207,19 +243,22 @@ pub(crate) fn enrich_context_with_som_shared(
                 rect: line.rect,
             })
             .collect::<Vec<_>>();
+        let icon_t0 = std::time::Instant::now();
         let icons = detect_edge_contrast_icons_with_ocr(frame, frame_origin, &ocr, 36);
-        (ocr, icons)
+        let icon_elapsed = icon_t0.elapsed().as_millis() as u64;
+        (ocr, icons, ocr_elapsed, icon_elapsed)
     };
     drop(cache_guard);
 
-    compute_som_grounding_on_frame(
+    let count = compute_som_grounding_on_frame(
         ctx,
         frame,
         frame_origin,
         &ocr_regions,
         &icons,
         cached_icon_labels,
-    )
+    );
+    (count, ocr_ms, icon_detect_ms)
 }
 
 /// Live Windows UIA + on-demand WGC vision + loopback CDP browser DOM observer.
@@ -231,6 +270,7 @@ pub struct DesktopLoopObserver {
     cdp_port: Option<u16>,
     max_dom_elements: usize,
     vision: Arc<AtomicBool>,
+    last_timings: Arc<Mutex<Option<ObserveStageTimings>>>,
 }
 
 impl DesktopLoopObserver {
@@ -252,6 +292,7 @@ impl DesktopLoopObserver {
             cdp_port,
             max_dom_elements: 96,
             vision,
+            last_timings: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -342,10 +383,19 @@ fn crop_frame_to_rect(frame: &CapturedFrame, rect: Rect) -> Option<(CapturedFram
     ))
 }
 
+struct CaptureAttemptMeta {
+    frame: Option<CapturedFrame>,
+    origin: ScreenPoint,
+    capture_ms: u64,
+    backend: &'static str,
+    dirty_rects_count: usize,
+}
+
 fn capture_observer_target_frame(
     target: Option<&WindowInfo>,
     prefer_full_monitor: bool,
-) -> (Option<CapturedFrame>, ScreenPoint) {
+) -> CaptureAttemptMeta {
+    let cap_started = std::time::Instant::now();
     // Check target monitor bounds BEFORE capturing the primary monitor so secondary-monitor
     // windows go straight to `capture_window` without wasting a full primary grab.
     if !prefer_full_monitor
@@ -364,19 +414,36 @@ fn capture_observer_target_frame(
                     x: win.rect.left,
                     y: win.rect.top,
                 });
-                return (Some(frame), origin);
+                return CaptureAttemptMeta {
+                    frame: Some(frame),
+                    origin,
+                    capture_ms: cap_started.elapsed().as_millis() as u64,
+                    backend: "WGC",
+                    dirty_rects_count: 0,
+                };
             }
         }
     }
     // Capture the primary monitor when full-screen verification or desktop/terminal is needed;
     // when working in a single window on the primary monitor, crop tightly to `win.rect` so upload
     // size drops while keeping 1:1 physical screen coordinates without DWM shadow border drift.
-    if let Ok(primary) = capture_primary_monitor_shared(Duration::from_secs(3)) {
+    if let Ok(pmf) = capture_primary_monitor_with_dirty_rects(Duration::from_secs(3)) {
+        let dirty_rects_count = pmf.dirty_rects.len();
+        let backend = if dirty_rects_count > 0 || !pmf.changed {
+            "DXGI"
+        } else {
+            "DXGI/WGC"
+        };
+        let capture_ms = cap_started.elapsed().as_millis() as u64;
+        let primary = pmf.frame;
         if prefer_full_monitor || target.is_none_or(is_host_terminal_or_desktop) {
-            return (
-                Some(Arc::try_unwrap(primary).unwrap_or_else(|p| (*p).clone())),
-                ScreenPoint { x: 0, y: 0 },
-            );
+            return CaptureAttemptMeta {
+                frame: Some(Arc::try_unwrap(primary).unwrap_or_else(|p| (*p).clone())),
+                origin: ScreenPoint { x: 0, y: 0 },
+                capture_ms,
+                backend,
+                dirty_rects_count,
+            };
         }
         if let Some(win) = target {
             let pw = primary.width as i32;
@@ -387,12 +454,21 @@ fn capture_observer_target_frame(
                 && win.rect.bottom <= ph.saturating_add(24);
             if on_primary_monitor {
                 if let Some((cropped, origin)) = crop_frame_to_rect(&primary, win.rect) {
-                    return (Some(cropped), origin);
+                    return CaptureAttemptMeta {
+                        frame: Some(cropped),
+                        origin,
+                        capture_ms,
+                        backend,
+                        dirty_rects_count,
+                    };
                 }
-                return (
-                    Some(Arc::try_unwrap(primary).unwrap_or_else(|p| (*p).clone())),
-                    ScreenPoint { x: 0, y: 0 },
-                );
+                return CaptureAttemptMeta {
+                    frame: Some(Arc::try_unwrap(primary).unwrap_or_else(|p| (*p).clone())),
+                    origin: ScreenPoint { x: 0, y: 0 },
+                    capture_ms,
+                    backend,
+                    dirty_rects_count,
+                };
             }
         }
     }
@@ -403,9 +479,21 @@ fn capture_observer_target_frame(
             x: win.rect.left,
             y: win.rect.top,
         });
-        return (Some(frame), origin);
+        return CaptureAttemptMeta {
+            frame: Some(frame),
+            origin,
+            capture_ms: cap_started.elapsed().as_millis() as u64,
+            backend: "WGC",
+            dirty_rects_count: 0,
+        };
     }
-    (None, ScreenPoint { x: 0, y: 0 })
+    CaptureAttemptMeta {
+        frame: None,
+        origin: ScreenPoint { x: 0, y: 0 },
+        capture_ms: cap_started.elapsed().as_millis() as u64,
+        backend: "Skipped",
+        dirty_rects_count: 0,
+    }
 }
 
 impl DesktopLoopObserver {
@@ -423,8 +511,10 @@ impl DesktopLoopObserver {
         let cdp_port = self.cdp_port;
         let max_dom = self.max_dom_elements;
         let vision = self.vision.load(Ordering::Acquire);
+        let last_timings = Arc::clone(&self.last_timings);
 
         Box::pin(async move {
+            let obs_started = std::time::Instant::now();
             if cancel.is_cancelled() {
                 return Err(AgentError::Runtime(RuntimeError::Cancelled));
             }
@@ -432,6 +522,13 @@ impl DesktopLoopObserver {
                 && p.skip_observe
                 && !force_vision
             {
+                if let Ok(mut slot) = last_timings.lock() {
+                    *slot = Some(ObserveStageTimings {
+                        total_observe_ms: obs_started.elapsed().as_millis() as u64,
+                        capture_backend: "Skipped".to_string(),
+                        ..Default::default()
+                    });
+                }
                 return Ok(empty_turn_snapshot(Vec::new()));
             }
             if let Some(ref p) = plan
@@ -448,6 +545,7 @@ impl DesktopLoopObserver {
                     && let Some(port) = cdp_port.filter(|&port| port > 0)
                     && is_tcp_port_listening_local(port)
                 {
+                    let cdp_t0 = std::time::Instant::now();
                     let browser = match inspect_active_browser_dom(
                         port,
                         max_dom,
@@ -465,9 +563,27 @@ impl DesktopLoopObserver {
                             None
                         }
                     };
+                    let cdp_ms = cdp_t0.elapsed().as_millis() as u64;
+                    let cdp_nodes_count = browser.as_ref().map_or(0, |b| b.elements.len());
+                    if let Ok(mut slot) = last_timings.lock() {
+                        *slot = Some(ObserveStageTimings {
+                            total_observe_ms: obs_started.elapsed().as_millis() as u64,
+                            capture_backend: "Skipped".to_string(),
+                            cdp_ms,
+                            cdp_nodes_count,
+                            ..Default::default()
+                        });
+                    }
                     let mut snap = empty_turn_snapshot(windows);
                     snap.browser = browser;
                     return Ok(snap);
+                }
+                if let Ok(mut slot) = last_timings.lock() {
+                    *slot = Some(ObserveStageTimings {
+                        total_observe_ms: obs_started.elapsed().as_millis() as u64,
+                        capture_backend: "Skipped".to_string(),
+                        ..Default::default()
+                    });
                 }
                 return Ok(empty_turn_snapshot(windows));
             }
@@ -480,38 +596,43 @@ impl DesktopLoopObserver {
             let active_cdp_port = cdp_port
                 .filter(|&port| port > 0)
                 .filter(|&port| want_cdp && is_tcp_port_listening_local(port));
-            let (observation, browser, screenshot, frame_origin) = match active_cdp_port {
+            let (observation, browser, cap_meta, uia_ms, cdp_ms) = match active_cdp_port {
                 Some(port) => {
                     // Run CDP DOM inspection and desktop UIA/window enumeration concurrently,
                     // then capture WGC only when DOM does not suppress vision.
                     let browser_fut = async move {
-                        match inspect_active_browser_dom(
+                        let t0 = std::time::Instant::now();
+                        let res = inspect_active_browser_dom(
                             port,
                             max_dom,
                             Duration::from_millis(600),
                             cancel,
                         )
-                        .await
-                        {
-                            Ok(snap) => Ok(Some(snap)),
+                        .await;
+                        let elapsed = t0.elapsed().as_millis() as u64;
+                        match res {
+                            Ok(snap) => Ok((Some(snap), elapsed)),
                             Err(seadive_browser::BrowserError::Cancelled) => {
                                 Err(AgentError::Runtime(RuntimeError::Cancelled))
                             }
                             Err(err) => {
                                 tracing::debug!(port, "CDP DOM inspection failed: {err}");
-                                Ok(None)
+                                Ok((None, elapsed))
                             }
                         }
                     };
                     let obs_fut = tokio::task::spawn_blocking(move || {
-                        observe_desktop(&uia, None, depth, max_nodes, None)
+                        let t0 = std::time::Instant::now();
+                        let res = observe_desktop(&uia, None, depth, max_nodes, None);
+                        (res, t0.elapsed().as_millis() as u64)
                     });
                     let (browser_res, obs_res) = tokio::join!(browser_fut, obs_fut);
-                    let browser = browser_res?;
-                    let obs = obs_res.map_err(|e| AgentError::Failure {
+                    let (browser, cdp_ms) = browser_res?;
+                    let (obs_inner, uia_ms) = obs_res.map_err(|e| AgentError::Failure {
                         class: FailureClass::Fatal,
                         detail: format!("observer task panicked: {e}"),
-                    })??;
+                    })?;
+                    let obs = obs_inner?;
 
                     let has_usable_dom = browser.as_ref().is_some_and(|br| {
                         !br.elements.is_empty()
@@ -525,7 +646,7 @@ impl DesktopLoopObserver {
                     let suppress_vision_for_dom =
                         !force_vision && has_usable_dom && (prefer_dom || browser_foreground);
 
-                    let (shot, origin) = if want_vision && !suppress_vision_for_dom {
+                    let cap_meta = if want_vision && !suppress_vision_for_dom {
                         let capture_target = if force_vision {
                             browser
                                 .as_ref()
@@ -554,27 +675,53 @@ impl DesktopLoopObserver {
                             detail: format!("capture task panicked: {e}"),
                         })?
                     } else {
-                        (None, ScreenPoint { x: 0, y: 0 })
+                        CaptureAttemptMeta {
+                            frame: None,
+                            origin: ScreenPoint { x: 0, y: 0 },
+                            capture_ms: 0,
+                            backend: "Skipped",
+                            dirty_rects_count: 0,
+                        }
                     };
-                    (obs, browser, shot, origin)
+                    (obs, browser, cap_meta, uia_ms, cdp_ms)
                 }
                 None => {
                     // Without a CDP endpoint, UIA tree + WGC capture run concurrently in one scope.
-                    let (obs, (shot, origin)) = tokio::task::spawn_blocking(move || {
+                    let (obs, cap_meta, uia_ms) = tokio::task::spawn_blocking(move || {
                         if !want_vision {
-                            return observe_desktop(&uia, None, depth, max_nodes, None)
-                                .map(|obs| (obs, (None, ScreenPoint { x: 0, y: 0 })));
+                            let t0 = std::time::Instant::now();
+                            let res = observe_desktop(&uia, None, depth, max_nodes, None);
+                            let uia_ms = t0.elapsed().as_millis() as u64;
+                            return res.map(|obs| {
+                                (
+                                    obs,
+                                    CaptureAttemptMeta {
+                                        frame: None,
+                                        origin: ScreenPoint { x: 0, y: 0 },
+                                        capture_ms: 0,
+                                        backend: "Skipped",
+                                        dirty_rects_count: 0,
+                                    },
+                                    uia_ms,
+                                )
+                            });
                         }
                         let fg_win = active_window().ok();
                         std::thread::scope(|scope| {
                             let target = fg_win.as_ref();
                             let cap_handle = scope
                                 .spawn(move || capture_observer_target_frame(target, full_screen));
+                            let t0 = std::time::Instant::now();
                             let obs_res = observe_desktop(&uia, None, depth, max_nodes, None);
-                            let cap_res = cap_handle
-                                .join()
-                                .unwrap_or((None, ScreenPoint { x: 0, y: 0 }));
-                            obs_res.map(|obs| (obs, cap_res))
+                            let uia_ms = t0.elapsed().as_millis() as u64;
+                            let cap_res = cap_handle.join().unwrap_or(CaptureAttemptMeta {
+                                frame: None,
+                                origin: ScreenPoint { x: 0, y: 0 },
+                                capture_ms: 0,
+                                backend: "Skipped",
+                                dirty_rects_count: 0,
+                            });
+                            obs_res.map(|obs| (obs, cap_res, uia_ms))
                         })
                     })
                     .await
@@ -582,15 +729,29 @@ impl DesktopLoopObserver {
                         class: FailureClass::Fatal,
                         detail: format!("observer task panicked: {e}"),
                     })??;
-                    (obs, None, shot, origin)
+                    (obs, None, cap_meta, uia_ms, 0)
                 }
             };
+
+            if let Ok(mut slot) = last_timings.lock() {
+                *slot = Some(ObserveStageTimings {
+                    total_observe_ms: obs_started.elapsed().as_millis() as u64,
+                    capture_ms: cap_meta.capture_ms,
+                    capture_backend: cap_meta.backend.to_string(),
+                    dirty_rects_count: cap_meta.dirty_rects_count,
+                    uia_ms,
+                    uia_nodes_count: observation.tree.len(),
+                    cdp_ms,
+                    cdp_nodes_count: browser.as_ref().map_or(0, |b| b.elements.len()),
+                    ..Default::default()
+                });
+            }
 
             Ok(TurnSnapshot {
                 observation,
                 browser,
-                screenshot,
-                frame_origin,
+                screenshot: cap_meta.frame,
+                frame_origin: cap_meta.origin,
             })
         })
     }
@@ -650,6 +811,10 @@ impl LoopObserver for DesktopLoopObserver {
             full_screen,
             cancel,
         )
+    }
+
+    fn take_last_observe_timings(&self) -> Option<ObserveStageTimings> {
+        self.last_timings.lock().ok()?.take()
     }
 }
 

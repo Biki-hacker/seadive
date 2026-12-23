@@ -69,7 +69,10 @@ impl ApprovalMode {
                 Self::AutoUi => matches!(
                     action,
                     ActionKind::FsWrite { .. }
+                        | ActionKind::FsMove { .. }
+                        | ActionKind::FsCopy { .. }
                         | ActionKind::FsDelete { .. }
+                        | ActionKind::EditFile { .. }
                         | ActionKind::RunProcess { .. }
                 ),
                 Self::FullAuto => false,

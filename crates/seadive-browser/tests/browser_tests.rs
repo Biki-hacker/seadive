@@ -633,3 +633,159 @@ async fn dom_observer_detects_revision_change_and_network_idle_waits_for_infligh
     assert!(t0.elapsed() >= Duration::from_millis(75));
     session.close().await;
 }
+
+#[tokio::test]
+async fn dom_change_marker_observes_shadow_roots_and_form_values_and_events_are_composed() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "Runtime.evaluate" => {
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        if expr.contains("MutationObserver") {
+                            assert!(
+                                expr.contains("shadowRoot")
+                                    && expr.contains("WeakSet")
+                                    && expr.contains("addEventListener"),
+                                "DOM marker must observe shadowRoots, deduplicate via WeakSet, and listen for input/change events: {expr}"
+                            );
+                            serde_json::json!({
+                                "id": id,
+                                "result": { "result": { "value": { "rev": 1, "sig": "s1" } } }
+                            })
+                        } else {
+                            assert!(
+                                expr.contains("composed: true"),
+                                "select/option events must set composed:true to cross Shadow DOM boundaries: {expr}"
+                            );
+                            serde_json::json!({
+                                "id": id,
+                                "result": { "result": { "value": "selected" } }
+                            })
+                        }
+                    }
+                    _ => serde_json::json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+    });
+
+    let cancel = CancelToken::new();
+    let mut session = CdpSession::connect(
+        &format!("ws://127.0.0.1:{ws_port}/devtools/page/1"),
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    let (rev, _) = session
+        .read_dom_change_marker(Duration::from_secs(2), &cancel)
+        .await
+        .expect("marker succeeds");
+    assert_eq!(rev, 1);
+
+    session
+        .type_selector("#t-severity", "critical", Duration::from_secs(2), &cancel)
+        .await
+        .expect("select succeeds with composed event");
+    session.close().await;
+}
+
+#[tokio::test]
+async fn rejects_playwright_pseudo_selectors_and_supports_ax_extract_and_select_and_shadow_dom() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_listener.accept().await {
+            let mut ws = accept_async(stream).await.expect("ws handshake");
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let reply = match method {
+                    "DOM.resolveNode" => serde_json::json!({
+                        "id": id,
+                        "result": { "object": { "objectId": "obj-41" } }
+                    }),
+                    "Runtime.callFunctionOn" => serde_json::json!({
+                        "id": id,
+                        "result": { "result": { "value": "Resolved AX text" } }
+                    }),
+                    "Runtime.evaluate" => {
+                        let expr = req["params"]["expression"].as_str().unwrap_or("");
+                        assert!(
+                            expr.contains("shadowRoot") && expr.contains("contentDocument"),
+                            "DOM query expression must pierce open shadowRoot and same-origin iframe: {expr}"
+                        );
+                        let val = if expr.contains("OPTION") {
+                            serde_json::json!({ "selected": true })
+                        } else if expr.contains("dispatchEvent") && expr.contains("SELECT") {
+                            serde_json::json!("selected")
+                        } else {
+                            serde_json::json!({ "x": 10.0, "y": 20.0 })
+                        };
+                        serde_json::json!({
+                            "id": id,
+                            "result": { "result": { "value": val } }
+                        })
+                    }
+                    _ => serde_json::json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+    });
+
+    let cancel = CancelToken::new();
+    let mut session = CdpSession::connect(
+        &format!("ws://127.0.0.1:{ws_port}/devtools/page/1"),
+        Duration::from_secs(2),
+        &cancel,
+    )
+    .await
+    .unwrap();
+
+    for bad in [
+        "button:has-text('New Ticket')",
+        "text=\"Promo Code\"",
+        "div:text('CARD-102')",
+    ] {
+        let err = session
+            .click_selector(bad, Duration::from_secs(2), &cancel)
+            .await
+            .expect_err("playwright pseudo selector must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("CSS") && msg.contains("ax:"),
+            "error should guide model to CSS or ax:<id>, got: {msg}"
+        );
+    }
+
+    let ax_txt = session
+        .extract_text("ax:41", Duration::from_secs(2), &cancel)
+        .await
+        .expect("extract_text should resolve ax:<backendDOMNodeId>");
+    assert_eq!(ax_txt, "Resolved AX text");
+
+    session
+        .type_selector("#t-severity", "low", Duration::from_secs(2), &cancel)
+        .await
+        .expect("type_selector should handle <select> via value/label");
+
+    session
+        .click_selector("option[value='docks']", Duration::from_secs(2), &cancel)
+        .await
+        .expect("click_selector should select <option> directly");
+
+    session.close().await;
+}

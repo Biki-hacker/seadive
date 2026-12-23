@@ -176,8 +176,11 @@ pub(crate) fn draw_frame(
                     ActionKind::FsDelete { .. } => {
                         "Deletes only this specific file inside allowed roots."
                     }
-                    ActionKind::FsWrite { .. } => {
-                        "Writes UTF-8 text inside an allowed directory."
+                    ActionKind::FsWrite { .. }
+                    | ActionKind::FsMove { .. }
+                    | ActionKind::FsCopy { .. }
+                    | ActionKind::EditFile { .. } => {
+                        "Writes or patches UTF-8 text inside an allowed directory."
                     }
                     ActionKind::RunProcess { .. } => {
                         "Runs directly without shell command expansion; bounded to 30s."

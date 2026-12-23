@@ -75,7 +75,7 @@ fn to_compact_window(w: &WindowInfo) -> CompactWindow {
 }
 
 /// Compact UI element descriptor minimizing token footprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CompactElement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<usize>,
@@ -89,6 +89,18 @@ pub struct CompactElement {
     pub is_enabled: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_focus: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand_collapse_state: Option<i32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub help_text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accelerator_key: String,
 }
 
 /// Compact interactive DOM element descriptor from an active CDP browser tab.
@@ -166,6 +178,15 @@ pub struct CompactContext {
     pub screenshot: Option<CapturedFrame>,
     #[serde(skip_serializing)]
     pub encoded_image: Option<EncodedFrameImage>,
+    /// When `false` (default), providers send vision frames at `detail="low"` / `MEDIA_RESOLUTION_LOW`.
+    #[serde(default, skip_serializing)]
+    pub high_detail_vision: bool,
+    /// Optional append-only frozen baseline + prior diff turns for KV prefix-cache reuse.
+    #[serde(default, skip_serializing)]
+    pub prior_turn_messages: Vec<String>,
+    /// Hint consumed only when `ThinkingMode::Auto` is active (never overrides fixed modes).
+    #[serde(default, skip_serializing)]
+    pub escalate_thinking: bool,
 }
 
 impl CompactContext {
@@ -332,24 +353,114 @@ fn build_compact_context_with_targets(
         .iter()
         .map(|node| {
             let tier = classify_tier(node);
-            let rel = score_element_with_instruction_tokens(
+            let combined_text =
+                if node.element.automation_id.is_empty() && node.element.help_text.is_empty() {
+                    node.element.name.as_str().to_string()
+                } else {
+                    format!(
+                        "{} {} {}",
+                        node.element.name, node.element.automation_id, node.element.help_text
+                    )
+                };
+            let mut rel = score_element_with_instruction_tokens(
                 &inst_toks,
                 target_phrases,
-                &node.element.name,
+                &combined_text,
                 tier == 0,
-            )
-            .max(if node.element.has_keyboard_focus {
-                50
-            } else {
-                0
-            });
+            );
+            if node.element.has_keyboard_focus {
+                rel = rel.max(60);
+            }
+            if node
+                .element
+                .control_type_name
+                .eq_ignore_ascii_case("button")
+                && matches!(
+                    node.element.name.trim().to_ascii_lowercase().as_str(),
+                    "ok" | "submit" | "send" | "save" | "apply" | "confirm" | "yes" | "cancel"
+                )
+            {
+                rel = rel.saturating_add(15);
+            }
             (tier, rel, node)
         })
         .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| {
+                a.2.element
+                    .bounding_rect
+                    .top
+                    .cmp(&b.2.element.bounding_rect.top)
+            })
+            .then_with(|| {
+                a.2.element
+                    .bounding_rect
+                    .left
+                    .cmp(&b.2.element.bounding_rect.left)
+            })
+            .then_with(|| a.2.element.name.cmp(&b.2.element.name))
+    });
 
-    let mut elements = Vec::with_capacity(max_elements.min(candidates.len()));
-    for (_, _, node) in candidates.into_iter().take(max_elements) {
+    // Reserve 50% of slots for top-scored relevant elements and 50% for evenly distributed
+    // viewport landmarks (top/middle/bottom bands) so bottom Submit/OK/composer controls never starve.
+    let selected: Vec<&seadive_core::UiTreeNode> = if candidates.len() <= max_elements {
+        candidates.into_iter().map(|(_, _, n)| n).collect()
+    } else {
+        let relevant_quota = max_elements / 2;
+        let landmark_quota = max_elements - relevant_quota;
+        let mut chosen_ptrs = std::collections::HashSet::with_capacity(max_elements);
+        let mut picked = Vec::with_capacity(max_elements);
+
+        for (_, _, n) in candidates.iter().take(relevant_quota) {
+            let ptr = (*n) as *const seadive_core::UiTreeNode;
+            if chosen_ptrs.insert(ptr) {
+                picked.push(*n);
+            }
+        }
+
+        let mut remaining: Vec<&seadive_core::UiTreeNode> = candidates
+            .iter()
+            .filter(|(_, _, n)| !chosen_ptrs.contains(&((*n) as *const seadive_core::UiTreeNode)))
+            .map(|(_, _, n)| *n)
+            .collect();
+        remaining.sort_by(|a, b| {
+            a.element
+                .bounding_rect
+                .top
+                .cmp(&b.element.bounding_rect.top)
+                .then_with(|| {
+                    a.element
+                        .bounding_rect
+                        .left
+                        .cmp(&b.element.bounding_rect.left)
+                })
+        });
+
+        let rem_len = remaining.len();
+        if rem_len <= landmark_quota {
+            picked.extend(remaining);
+        } else if landmark_quota > 0 {
+            for slot in 0..landmark_quota {
+                let idx = if landmark_quota == 1 {
+                    rem_len - 1
+                } else {
+                    (slot * (rem_len - 1)) / (landmark_quota - 1)
+                };
+                if let Some(&n) = remaining.get(idx) {
+                    let ptr = n as *const seadive_core::UiTreeNode;
+                    if chosen_ptrs.insert(ptr) {
+                        picked.push(n);
+                    }
+                }
+            }
+        }
+        picked
+    };
+
+    let mut elements = Vec::with_capacity(selected.len());
+    for node in selected {
         elements.push(CompactElement {
             id: None,
             name: redacted_capped(&node.element.name, MAX_ELEMENT_NAME_CHARS),
@@ -359,12 +470,23 @@ fn build_compact_context_with_targets(
             rect: node.element.bounding_rect,
             is_enabled: node.element.is_enabled,
             has_focus: node.element.has_keyboard_focus,
+            value: node
+                .element
+                .value
+                .as_deref()
+                .map(|v| redacted_capped(v, MAX_ELEMENT_NAME_CHARS)),
+            toggle_state: node.element.toggle_state,
+            is_selected: node.element.is_selected,
+            expand_collapse_state: node.element.expand_collapse_state,
+            help_text: redacted_capped(&node.element.help_text, MAX_ELEMENT_NAME_CHARS),
+            accelerator_key: cap_chars(&node.element.accelerator_key, 48),
         });
     }
 
+    let recent_skip = recent_results.len().saturating_sub(16);
     let redacted_results = recent_results
         .iter()
-        .take(16)
+        .skip(recent_skip)
         .map(|entry| redacted_capped(entry, MAX_RECENT_RESULT_CHARS))
         .collect();
 
@@ -382,6 +504,9 @@ fn build_compact_context_with_targets(
         recent_results: redacted_results,
         screenshot,
         encoded_image: None,
+        high_detail_vision: false,
+        prior_turn_messages: Vec::new(),
+        escalate_thinking: false,
     }
 }
 
@@ -984,6 +1109,7 @@ pub fn encode_frame_png_bytes(frame: &CapturedFrame) -> Result<Vec<u8>, Intellig
 pub fn format_compact_prompt_context(mode: &str, ctx: &CompactContext) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(2048);
+    // Prefix-cache ordering: static task/window/app baseline first, volatile deltas last.
     let _ = writeln!(out, "MODE: {mode}");
     let _ = writeln!(out, "GOAL: {}", ctx.instruction);
 
@@ -1021,38 +1147,6 @@ pub fn format_compact_prompt_context(mode: &str, ctx: &CompactContext) -> String
         if !pre.quoted_literals.is_empty() {
             let _ = writeln!(out, "QUOTED: {}", pre.quoted_literals.join(" | "));
         }
-        if !pre.pre_matched_targets.is_empty() {
-            let _ = writeln!(out, "MATCHED:");
-            for m in pre.pre_matched_targets.iter().take(12) {
-                let _ = writeln!(
-                    out,
-                    "  {} \"{}\" score={} {}",
-                    m.source,
-                    m.label,
-                    m.score,
-                    m.rect.map_or_else(
-                        || "-".to_string(),
-                        |r| format!("[{},{}..{},{}]", r.left, r.top, r.right, r.bottom)
-                    )
-                );
-            }
-        }
-    }
-
-    if let Some(w) = &ctx.active_window {
-        let _ = writeln!(
-            out,
-            "ACTIVE: {} \"{}\" ({}) [{},{}..{},{}] dpi={}{}",
-            w.id.0,
-            w.title,
-            w.process_name.as_deref().unwrap_or("-"),
-            w.rect.left,
-            w.rect.top,
-            w.rect.right,
-            w.rect.bottom,
-            w.dpi,
-            if w.is_minimized { " min" } else { "" }
-        );
     }
 
     if !ctx.windows.is_empty() {
@@ -1074,8 +1168,36 @@ pub fn format_compact_prompt_context(mode: &str, ctx: &CompactContext) -> String
         }
     }
 
+    if let Some(w) = &ctx.active_window {
+        let _ = writeln!(
+            out,
+            "ACTIVE: {} \"{}\" ({}) [{},{}..{},{}] dpi={}{}",
+            w.id.0,
+            w.title,
+            w.process_name.as_deref().unwrap_or("-"),
+            w.rect.left,
+            w.rect.top,
+            w.rect.right,
+            w.rect.bottom,
+            w.dpi,
+            if w.is_minimized { " min" } else { "" }
+        );
+    }
+
+    if ctx.is_diff {
+        let _ = writeln!(out, "DIFF: true");
+        if !ctx.removed_element_ids.is_empty() {
+            let ids: Vec<String> = ctx
+                .removed_element_ids
+                .iter()
+                .map(|id| format!("#{id}"))
+                .collect();
+            let _ = writeln!(out, "REMOVED: {}", ids.join(","));
+        }
+    }
+
     if !ctx.elements.is_empty() {
-        let _ = writeln!(out, "UI_ELEMENTS (id type name [l,t..r,b] flags):");
+        let _ = writeln!(out, "UI_ELEMENTS (id type name [l,t..r,b] flags/state):");
         for el in &ctx.elements {
             let id = el.id.unwrap_or(0);
             let _ = write!(out, "  #{id} {} \"{}\"", el.control_type_name, el.name);
@@ -1092,6 +1214,40 @@ pub fn format_compact_prompt_context(mode: &str, ctx: &CompactContext) -> String
             }
             if el.has_focus {
                 let _ = write!(out, " focus");
+            }
+            if let Some(val) = &el.value {
+                let _ = write!(out, " val=\"{val}\"");
+            }
+            if let Some(ts) = el.toggle_state {
+                let label = match ts {
+                    1 => "on",
+                    2 => "mid",
+                    _ => "off",
+                };
+                let _ = write!(out, " chk={label}");
+            }
+            if el.is_selected == Some(true) {
+                let _ = write!(out, " sel");
+            }
+            if let Some(ec) = el.expand_collapse_state {
+                match ec {
+                    0 => {
+                        let _ = write!(out, " col");
+                    }
+                    1 => {
+                        let _ = write!(out, " exp");
+                    }
+                    2 => {
+                        let _ = write!(out, " part");
+                    }
+                    _ => {}
+                }
+            }
+            if !el.help_text.is_empty() && el.help_text != el.name {
+                let _ = write!(out, " tip=\"{}\"", el.help_text);
+            }
+            if !el.accelerator_key.is_empty() {
+                let _ = write!(out, " key=\"{}\"", el.accelerator_key);
             }
             let _ = writeln!(out);
         }
@@ -1125,6 +1281,25 @@ pub fn format_compact_prompt_context(mode: &str, ctx: &CompactContext) -> String
                 }
                 let _ = writeln!(out);
             }
+        }
+    }
+
+    if let Some(pre) = &ctx.preprocess
+        && !pre.pre_matched_targets.is_empty()
+    {
+        let _ = writeln!(out, "MATCHED:");
+        for m in pre.pre_matched_targets.iter().take(12) {
+            let _ = writeln!(
+                out,
+                "  {} \"{}\" score={} {}",
+                m.source,
+                m.label,
+                m.score,
+                m.rect.map_or_else(
+                    || "-".to_string(),
+                    |r| format!("[{},{}..{},{}]", r.left, r.top, r.right, r.bottom)
+                )
+            );
         }
     }
 

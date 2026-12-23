@@ -1,10 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use seadive_core::{DesktopError, Rect, UiElementInfo, UiQuery, UiTargetRef, UiTreeNode, WindowId};
-use windows::Win32::Foundation::{LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, VARIANT_BOOL, WPARAM};
+use windows::Win32::Foundation::{LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     SAFEARRAY,
@@ -18,18 +19,16 @@ use windows::Win32::UI::Accessibility::{
     AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation, IUIAutomation,
     IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
     IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker,
-    IUIAutomationValuePattern, TreeScope_Subtree, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_CheckBoxControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId,
-    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_E_ELEMENTNOTAVAILABLE, UIA_EditControlTypeId,
-    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
-    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_ListItemControlTypeId, UIA_LocalizedControlTypePropertyId,
-    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_ProcessIdPropertyId,
-    UIA_RadioButtonControlTypeId, UIA_RuntimeIdPropertyId, UIA_SelectionItemPatternId,
-    UIA_SliderControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
-    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    IUIAutomationValuePattern, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_CONTROLTYPE_ID,
+    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_E_ELEMENTNOTAVAILABLE, UIA_ExpandCollapseExpandCollapseStatePropertyId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NULL};
 use windows::core::{BSTR, Interface};
@@ -38,11 +37,16 @@ use crate::cpu::pin_current_thread_to_p_cores;
 use crate::window::validate_window;
 
 const UIA_STALE_HRESULT: i32 = UIA_E_ELEMENTNOTAVAILABLE as i32;
-// UIA_E_TIMEOUT (0x80131505) and Win32 HRESULT_FROM_WIN32(ERROR_TIMEOUT) (0x800705B4).
-const UIA_TIMEOUT_HRESULT: i32 = 0x8013_1505_u32 as i32;
-const WIN32_ERROR_TIMEOUT_HRESULT: i32 = 0x8007_05B4_u32 as i32;
 const UIA_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_UIA_RESULTS_CAP: usize = 512;
+const UIA_TREE_CACHE_TTL: Duration = Duration::from_millis(400);
+
+static UIA_CACHE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Invalidates cached UIA trees across turns (called after mutating desktop actions or focus shifts).
+pub fn bump_uia_cache_epoch() {
+    UIA_CACHE_EPOCH.fetch_add(1, Ordering::Release);
+}
 
 struct ComMtaGuard {
     should_uninit: bool,
@@ -99,17 +103,6 @@ impl OwnedVariant {
             let inner = &mut *variant.Anonymous.Anonymous;
             inner.vt = VT_I4;
             inner.Anonymous.lVal = value;
-        }
-        Self(variant)
-    }
-
-    fn from_bool(value: bool) -> Self {
-        let mut variant = VARIANT::default();
-        // SAFETY: Constructing a `VT_BOOL` VARIANT on stack memory.
-        unsafe {
-            let inner = &mut *variant.Anonymous.Anonymous;
-            inner.vt = VT_BOOL;
-            inner.Anonymous.boolVal = VARIANT_BOOL::from(value);
         }
         Self(variant)
     }
@@ -177,57 +170,20 @@ impl Drop for OwnedSafeArray {
     }
 }
 
+struct CachedTreeEntry {
+    epoch: u64,
+    max_depth: usize,
+    max_nodes: usize,
+    captured_at: Instant,
+    nodes: Vec<UiTreeNode>,
+}
+
 struct UiaWorkerCtx {
     uia: IUIAutomation,
     walker: IUIAutomationTreeWalker,
     tree_cache: IUIAutomationCacheRequest,
     read_cache: IUIAutomationCacheRequest,
-    interactive_cond: IUIAutomationCondition,
-}
-
-fn build_interactive_condition(
-    uia: &IUIAutomation,
-) -> Result<IUIAutomationCondition, DesktopError> {
-    let types = [
-        UIA_ButtonControlTypeId,
-        UIA_CheckBoxControlTypeId,
-        UIA_ComboBoxControlTypeId,
-        UIA_EditControlTypeId,
-        UIA_HyperlinkControlTypeId,
-        UIA_ImageControlTypeId,
-        UIA_ListItemControlTypeId,
-        UIA_MenuItemControlTypeId,
-        UIA_RadioButtonControlTypeId,
-        UIA_SliderControlTypeId,
-        UIA_SplitButtonControlTypeId,
-        UIA_TabItemControlTypeId,
-        UIA_TreeItemControlTypeId,
-        UIA_DocumentControlTypeId,
-        UIA_DataItemControlTypeId,
-    ];
-    let mut iter = types.into_iter();
-    let Some(first) = iter.next() else {
-        // SAFETY: Fallback catch-all condition on MTA worker thread.
-        return unsafe { uia.CreateTrueCondition() }
-            .map_err(|e| map_uia_err("CreateTrueCondition", e));
-    };
-    let v0 = OwnedVariant::from_i32(first.0);
-    let mut combined = unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v0.0) }
-        .map_err(|e| map_uia_err("CreatePropertyCondition(ControlType)", e))?;
-    for ct in iter {
-        let v = OwnedVariant::from_i32(ct.0);
-        let next = unsafe { uia.CreatePropertyCondition(UIA_ControlTypePropertyId, &v.0) }
-            .map_err(|e| map_uia_err("CreatePropertyCondition(ControlType)", e))?;
-        combined = unsafe { uia.CreateOrCondition(&combined, &next) }
-            .map_err(|e| map_uia_err("CreateOrCondition", e))?;
-    }
-    // Filter offscreen/virtualized descendants in-tree to match `extract_cached_tree_candidate`.
-    let not_offscreen_val = OwnedVariant::from_bool(false);
-    let not_offscreen =
-        unsafe { uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &not_offscreen_val.0) }
-            .map_err(|e| map_uia_err("CreatePropertyCondition(IsOffscreen)", e))?;
-    unsafe { uia.CreateAndCondition(&combined, &not_offscreen) }
-        .map_err(|e| map_uia_err("CreateAndCondition", e))
+    cached_trees: HashMap<WindowId, CachedTreeEntry>,
 }
 
 fn build_element_cache_request(
@@ -262,6 +218,13 @@ fn build_element_cache_request(
             UIA_HasKeyboardFocusPropertyId,
             UIA_ProcessIdPropertyId,
             UIA_RuntimeIdPropertyId,
+            // Extended state properties fetched in the SAME COM round-trip (~0.2 ms extra).
+            UIA_ValueValuePropertyId,
+            UIA_ToggleToggleStatePropertyId,
+            UIA_SelectionItemIsSelectedPropertyId,
+            UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            UIA_HelpTextPropertyId,
+            UIA_AcceleratorKeyPropertyId,
         ] {
             req.AddProperty(prop)
                 .map_err(|e| map_uia_err("CacheRequest::AddProperty", e))?;
@@ -374,19 +337,12 @@ fn uia_worker() -> Result<&'static mpsc::SyncSender<QueuedUiaCommand>, DesktopEr
                         return;
                     }
                 };
-                let interactive_cond = match build_interactive_condition(&uia) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        let _ = init_tx.send(Err(err.to_string()));
-                        return;
-                    }
-                };
-                let ctx = UiaWorkerCtx {
+                let mut ctx = UiaWorkerCtx {
                     uia,
                     walker,
                     tree_cache,
                     read_cache,
-                    interactive_cond,
+                    cached_trees: HashMap::new(),
                 };
 
                 if init_tx.send(Ok(())).is_err() {
@@ -397,7 +353,7 @@ fn uia_worker() -> Result<&'static mpsc::SyncSender<QueuedUiaCommand>, DesktopEr
                     if Instant::now() >= item.deadline {
                         continue;
                     }
-                    handle_command(&ctx, item.cmd);
+                    handle_command(&mut ctx, item.cmd);
                 }
             });
         if let Err(err) = spawn_res {
@@ -549,7 +505,7 @@ impl UiaClient {
     }
 }
 
-fn handle_command(ctx: &UiaWorkerCtx, cmd: UiaCommand) {
+fn handle_command(ctx: &mut UiaWorkerCtx, cmd: UiaCommand) {
     match cmd {
         UiaCommand::RootElementName { reply } => {
             let _ = reply.send(read_root_name(&ctx.uia));
@@ -573,7 +529,9 @@ fn handle_command(ctx: &UiaWorkerCtx, cmd: UiaCommand) {
             let _ = reply.send(walk_shallow_tree(ctx, window, max_depth, max_nodes));
         }
         UiaCommand::Invoke { target, reply } => {
+            ctx.cached_trees.remove(&target.window);
             let res = execute_with_stale_retry(ctx, &target, invoke_element, true);
+            bump_uia_cache_epoch();
             let _ = reply.send(res);
         }
         UiaCommand::SetValue {
@@ -581,23 +539,20 @@ fn handle_command(ctx: &UiaWorkerCtx, cmd: UiaCommand) {
             value,
             reply,
         } => {
-            let _ = reply.send(execute_with_stale_retry(
-                ctx,
-                &target,
-                |el| set_element_value(el, &value),
-                false,
-            ));
+            ctx.cached_trees.remove(&target.window);
+            let res =
+                execute_with_stale_retry(ctx, &target, |el| set_element_value(el, &value), false);
+            bump_uia_cache_epoch();
+            let _ = reply.send(res);
         }
         UiaCommand::GetValue { target, reply } => {
             let _ = reply.send(read_element_value(ctx, &target));
         }
         UiaCommand::Select { target, reply } => {
-            let _ = reply.send(execute_with_stale_retry(
-                ctx,
-                &target,
-                select_element,
-                false,
-            ));
+            ctx.cached_trees.remove(&target.window);
+            let res = execute_with_stale_retry(ctx, &target, select_element, false);
+            bump_uia_cache_epoch();
+            let _ = reply.send(res);
         }
     }
 }
@@ -815,7 +770,7 @@ fn find_elements_in_window_exact(
 }
 
 fn walk_shallow_tree(
-    ctx: &UiaWorkerCtx,
+    ctx: &mut UiaWorkerCtx,
     window: WindowId,
     max_depth: usize,
     max_nodes: usize,
@@ -823,44 +778,34 @@ fn walk_shallow_tree(
     if max_nodes == 0 {
         return Ok(Vec::new());
     }
-    let hwnd = validate_window(window)?;
-    // Fast path: single cross-process `FindAllBuildCache` query for interactive controls avoids
-    // per-node `GetFirstChild`/`GetNextSibling` IPC round-trips across deep WinUI/Chromium trees.
-    if let Ok(root) = unsafe { ctx.uia.ElementFromHandle(hwnd) } {
-        match unsafe {
-            root.FindAllBuildCache(TreeScope_Subtree, &ctx.interactive_cond, &ctx.read_cache)
-        } {
-            Ok(arr) => {
-                if let Ok(len) = unsafe { arr.Length() } {
-                    let mut fast = Vec::with_capacity((len as usize).min(max_nodes));
-                    for i in 0..len {
-                        if fast.len() >= max_nodes {
-                            break;
-                        }
-                        let Ok(el) = (unsafe { arr.GetElement(i) }) else {
-                            continue;
-                        };
-                        if let Ok(info) = extract_cached_tree_candidate(&el, 1) {
-                            fast.push(UiTreeNode {
-                                element: info,
-                                depth: 1,
-                            });
-                        }
-                    }
-                    if !fast.is_empty() {
-                        return Ok(fast);
-                    }
-                }
-            }
-            Err(err) => {
-                let hr = err.code().0;
-                if hr == UIA_TIMEOUT_HRESULT || hr == WIN32_ERROR_TIMEOUT_HRESULT {
-                    return Err(map_uia_err("FindAllBuildCache", err));
-                }
-            }
-        }
+    let epoch = UIA_CACHE_EPOCH.load(Ordering::Acquire);
+    if let Some(entry) = ctx.cached_trees.get(&window)
+        && entry.epoch == epoch
+        && entry.max_depth == max_depth
+        && entry.max_nodes == max_nodes
+        && entry.captured_at.elapsed() < UIA_TREE_CACHE_TTL
+    {
+        return Ok(entry.nodes.clone());
     }
-    walk_shallow_tree_bfs(ctx, hwnd, max_depth, max_nodes)
+    let hwnd = validate_window(window)?;
+    // Depth-bounded `IUIAutomationTreeWalker` BFS with offscreen/zero-area subtree pruning
+    // avoids unbounded cross-process `FindAllBuildCache(TreeScope_Subtree)` stalls on deep
+    // Electron/Chromium/Excel/VS Code accessibility trees (5,000+ nodes).
+    let nodes = walk_shallow_tree_bfs(ctx, hwnd, max_depth, max_nodes)?;
+    if ctx.cached_trees.len() >= 16 {
+        ctx.cached_trees.clear();
+    }
+    ctx.cached_trees.insert(
+        window,
+        CachedTreeEntry {
+            epoch,
+            max_depth,
+            max_nodes,
+            captured_at: Instant::now(),
+            nodes: nodes.clone(),
+        },
+    );
+    Ok(nodes)
 }
 
 fn walk_shallow_tree_bfs(
@@ -874,8 +819,8 @@ fn walk_shallow_tree_bfs(
         .map_err(|e| map_uia_err("ElementFromHandleBuildCache", e))?;
 
     let mut out = Vec::with_capacity(max_nodes);
-    let max_visits = max_nodes.saturating_mul(20).clamp(160, 2048);
-    let deadline = Instant::now() + Duration::from_millis(220);
+    let max_visits = max_nodes.saturating_mul(20).clamp(160, 1024);
+    let deadline = Instant::now() + Duration::from_millis(180);
     let mut visits = 0usize;
     let mut queue = VecDeque::with_capacity(64);
     queue.push_back((root, 0usize));
@@ -886,8 +831,17 @@ fn walk_shallow_tree_bfs(
         }
         visits += 1;
 
-        // Fast visibility + identity pre-check from prefetched cache avoids ClassName BSTR and
-        // RuntimeId SAFEARRAY allocations for filtered/invisible layout nodes while preserving child walk.
+        // Early subtree pruning: skip descending into offscreen or zero-area containers.
+        if depth > 0 {
+            let is_offscreen = unsafe { node.CachedIsOffscreen() }
+                .map(|b| b.as_bool())
+                .unwrap_or(false);
+            let rect = unsafe { node.CachedBoundingRectangle() }.unwrap_or_default();
+            if is_offscreen || rect.right <= rect.left || rect.bottom <= rect.top {
+                continue;
+            }
+        }
+
         if let Ok(info) = extract_cached_tree_candidate(&node, depth) {
             out.push(UiTreeNode {
                 element: info,
@@ -1152,6 +1106,50 @@ fn read_cached_runtime_id(el: &IUIAutomationElement) -> Vec<i32> {
     }
 }
 
+fn read_cached_opt_string(
+    el: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<String> {
+    // SAFETY: Reads prefetched variant property wrapped immediately in `OwnedVariant`.
+    let var = unsafe { el.GetCachedPropertyValue(prop) }.ok()?;
+    let owned = OwnedVariant(var);
+    unsafe {
+        let inner = &*owned.0.Anonymous.Anonymous;
+        if inner.vt == VT_BSTR {
+            let s = bstr_to_string(&inner.Anonymous.bstrVal);
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_cached_opt_i32(
+    el: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<i32> {
+    // SAFETY: Reads prefetched variant property wrapped immediately in `OwnedVariant`.
+    let var = unsafe { el.GetCachedPropertyValue(prop) }.ok()?;
+    let owned = OwnedVariant(var);
+    unsafe {
+        let inner = &*owned.0.Anonymous.Anonymous;
+        (inner.vt == VT_I4).then_some(inner.Anonymous.lVal)
+    }
+}
+
+fn read_cached_opt_bool(
+    el: &IUIAutomationElement,
+    prop: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Option<bool> {
+    // SAFETY: Reads prefetched variant property wrapped immediately in `OwnedVariant`.
+    let var = unsafe { el.GetCachedPropertyValue(prop) }.ok()?;
+    let owned = OwnedVariant(var);
+    unsafe {
+        let inner = &*owned.0.Anonymous.Anonymous;
+        (inner.vt == VT_BOOL).then_some(inner.Anonymous.boolVal.as_bool())
+    }
+}
+
 fn extract_cached_tree_candidate(
     el: &IUIAutomationElement,
     depth: usize,
@@ -1205,6 +1203,19 @@ fn extract_cached_tree_candidate(
             .map(|b| b.as_bool())
             .unwrap_or(false);
         let pid = el.CachedProcessId().unwrap_or(0) as u32;
+        let value = read_cached_opt_string(el, UIA_ValueValuePropertyId);
+        let toggle_state = read_cached_opt_i32(el, UIA_ToggleToggleStatePropertyId);
+        let is_selected = read_cached_opt_bool(el, UIA_SelectionItemIsSelectedPropertyId);
+        let expand_collapse_state =
+            read_cached_opt_i32(el, UIA_ExpandCollapseExpandCollapseStatePropertyId);
+        let help_text = el
+            .CachedHelpText()
+            .map(|b| bstr_to_string(&b))
+            .unwrap_or_default();
+        let accelerator_key = el
+            .CachedAcceleratorKey()
+            .map(|b| bstr_to_string(&b))
+            .unwrap_or_default();
 
         Ok(UiElementInfo {
             runtime_id: read_cached_runtime_id(el),
@@ -1223,6 +1234,12 @@ fn extract_cached_tree_candidate(
             is_offscreen,
             has_keyboard_focus,
             pid,
+            value,
+            toggle_state,
+            is_selected,
+            expand_collapse_state,
+            help_text,
+            accelerator_key,
         })
     }
 }

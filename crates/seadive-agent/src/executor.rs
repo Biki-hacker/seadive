@@ -21,14 +21,18 @@ use seadive_browser::{
 use seadive_capture::capture_primary_monitor_shared;
 use seadive_core::{
     ActionKind, ActionTarget, CapturedFrame, CoreError, DesktopError, FailureClass,
-    MouseButtonKind, Rect, ScreenPoint, UiElementInfo, VerificationSpec, WindowId,
+    MouseButtonKind, Rect, ScreenPoint, UiElementInfo, VerificationSpec, WindowArrangeKind,
+    WindowId,
 };
 use seadive_intelligence::{
     compile_canvas_strokes_to_screen, describe_compiled_strokes, downscale_frame_for_vlm,
 };
 use seadive_perception::{DesktopObservation, compute_frame_diff, observe_desktop};
 use seadive_runtime::{CancelToken, RuntimeError};
-use seadive_windows::{UiaClient, WinEventWatcher, active_window_id, focus_window};
+use seadive_windows::{
+    UiaClient, WinEventWatcher, WindowArrangeMode, active_window_id, arrange_window,
+    bump_uia_cache_epoch, focus_window, read_clipboard_text, write_clipboard_text,
+};
 
 /// Output produced by executing an [`ActionKind`].
 #[derive(Debug, Clone)]
@@ -373,7 +377,10 @@ impl ActionExecutor for DesktopExecutor {
                         });
                     };
                     let rect_copy = *rect;
-                    let min_ratio = f64::from(min_change_ratio_bps.unwrap_or(5)) / 10_000.0;
+                    // Thin canvas/Paint strokes in a scoped rect can change < 5 bps; default to 1 bp (0.01%).
+                    let default_bps = if rect_copy.is_some() { 1 } else { 5 };
+                    let min_ratio =
+                        f64::from(min_change_ratio_bps.unwrap_or(default_bps)) / 10_000.0;
                     tokio::task::spawn_blocking(move || {
                         let deadline = std::time::Instant::now() + timeout;
                         loop {
@@ -487,7 +494,7 @@ fn capture_assertion_frame(rect: Option<Rect>, timeout: Duration) -> Option<Capt
         height: ch,
         bgra_pixels: dst,
     };
-    let (thumb, _, _) = downscale_frame_for_vlm(&crop, 480);
+    let (thumb, _, _) = downscale_frame_for_vlm(&crop, 960);
     Some(thumb)
 }
 
@@ -637,6 +644,22 @@ fn execute_blocking(
         }
         ActionKind::FocusWindow { window } => {
             focus_window(*window)?;
+            bump_uia_cache_epoch();
+            Ok(ActionOutput::None)
+        }
+        ActionKind::WindowArrange { window, mode } => {
+            let win_mode = match mode {
+                WindowArrangeKind::Minimize => WindowArrangeMode::Minimize,
+                WindowArrangeKind::Maximize => WindowArrangeMode::Maximize,
+                WindowArrangeKind::Restore => WindowArrangeMode::Restore,
+                WindowArrangeKind::SnapLeft => WindowArrangeMode::SnapLeft,
+                WindowArrangeKind::SnapRight => WindowArrangeMode::SnapRight,
+                WindowArrangeKind::SnapTop => WindowArrangeMode::SnapTop,
+                WindowArrangeKind::SnapBottom => WindowArrangeMode::SnapBottom,
+                WindowArrangeKind::Center => WindowArrangeMode::Center,
+            };
+            arrange_window(*window, win_mode)?;
+            bump_uia_cache_epoch();
             Ok(ActionOutput::None)
         }
         ActionKind::InvokeControl { target } => {
@@ -658,10 +681,12 @@ fn execute_blocking(
         }
         ActionKind::Click { target, button } => {
             click_target(uia, target, to_mouse_button(*button))?;
+            bump_uia_cache_epoch();
             Ok(ActionOutput::None)
         }
         ActionKind::DoubleClick { target } => {
             double_click_target(uia, target)?;
+            bump_uia_cache_epoch();
             Ok(ActionOutput::None)
         }
         ActionKind::Drag { button, points } => {
@@ -727,12 +752,14 @@ fn execute_blocking(
                 click_target(uia, t, MouseButton::Left)?;
             }
             type_text(text)?;
+            bump_uia_cache_epoch();
             Ok(ActionOutput::None)
         }
         ActionKind::PressKey { keys } => {
             let parsed: Result<Vec<Key>, DesktopError> =
                 keys.iter().map(|s| Key::from_name(s)).collect();
             key_combo(&parsed?)?;
+            bump_uia_cache_epoch();
             Ok(ActionOutput::None)
         }
         ActionKind::KeyHold { keys, down } => {
@@ -767,6 +794,40 @@ fn execute_blocking(
         }
         ActionKind::FsDelete { path } => {
             require_fs_scope(fs_scope)?.delete_file(path)?;
+            Ok(ActionOutput::None)
+        }
+        ActionKind::FsMove {
+            from,
+            to,
+            create_dirs,
+        } => {
+            let _ = require_fs_scope(fs_scope)?.move_file_with_dirs(from, to, *create_dirs)?;
+            Ok(ActionOutput::None)
+        }
+        ActionKind::FsCopy {
+            from,
+            to,
+            create_dirs,
+        } => {
+            let _ = require_fs_scope(fs_scope)?.copy_file(from, to, *create_dirs)?;
+            Ok(ActionOutput::None)
+        }
+        ActionKind::EditFile {
+            path,
+            old_text,
+            new_text,
+            replace_all,
+        } => {
+            let count =
+                require_fs_scope(fs_scope)?.edit_file(path, old_text, new_text, *replace_all)?;
+            Ok(ActionOutput::Text(format!("replaced {count} match(es)")))
+        }
+        ActionKind::ClipboardRead => {
+            let text = read_clipboard_text()?.unwrap_or_default();
+            Ok(ActionOutput::Text(text))
+        }
+        ActionKind::ClipboardWrite { text } => {
+            write_clipboard_text(text)?;
             Ok(ActionOutput::None)
         }
         ActionKind::Wait { .. }

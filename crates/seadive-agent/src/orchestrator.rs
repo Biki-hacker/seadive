@@ -21,6 +21,7 @@ pub struct TaskReport {
     pub state_history: Vec<TaskState>,
     pub outputs: Vec<ActionOutput>,
     pub audit: Vec<AuditEntry>,
+    pub step_timings: Vec<(u64, u64)>,
     pub error: Option<String>,
 }
 
@@ -79,6 +80,7 @@ impl Orchestrator {
         let mut state = TaskState::Idle;
         let mut outputs = Vec::new();
         let mut audit = Vec::new();
+        let mut step_timings = Vec::new();
 
         macro_rules! finish_err {
             ($target_state:expr, $msg:expr) => {{
@@ -92,6 +94,7 @@ impl Orchestrator {
                     state_history: history,
                     outputs,
                     audit,
+                    step_timings,
                     error: Some($msg),
                 };
             }};
@@ -193,6 +196,7 @@ impl Orchestrator {
                     };
                     baselines.push(b);
                 }
+                let wave_exec_t0 = std::time::Instant::now();
                 let exec_futs = approved_steps.iter().map(|step| {
                     let timeout = Duration::from_millis(step.timeout_ms.max(50));
                     run_with_cancel_deadline(
@@ -202,10 +206,12 @@ impl Orchestrator {
                     )
                 });
                 let exec_results = join_all(exec_futs).await;
+                let wave_exec_ms = wave_exec_t0.elapsed().as_millis() as u64;
 
                 step_state!(TaskState::Observation);
                 step_state!(TaskState::Verification);
 
+                let wave_verify_t0 = std::time::Instant::now();
                 let verify_futs = approved_steps
                     .iter()
                     .zip(exec_results.iter())
@@ -233,6 +239,7 @@ impl Orchestrator {
                         }
                     });
                 let verify_results = join_all(verify_futs).await;
+                let wave_verify_ms = wave_verify_t0.elapsed().as_millis() as u64;
 
                 let mut first_err: Option<(TaskState, String)> = None;
                 for ((step, exec_res), verify_res) in approved_steps
@@ -240,6 +247,7 @@ impl Orchestrator {
                     .zip(exec_results)
                     .zip(verify_results)
                 {
+                    step_timings.push((wave_exec_ms, wave_verify_ms));
                     match (exec_res, verify_res) {
                         (Ok(output), Ok(())) => {
                             let outcome = summarize_action_outcome(&output);
@@ -341,6 +349,7 @@ impl Orchestrator {
                     crate::executor::AssertionBaseline::default()
                 };
 
+                let step_exec_t0 = std::time::Instant::now();
                 let timed_exec = if let ActionKind::Wait { duration_ms } = step.action {
                     let mut remaining = Duration::from_millis(duration_ms);
                     loop {
@@ -384,6 +393,7 @@ impl Orchestrator {
                     )
                     .await
                 };
+                let step_exec_ms = step_exec_t0.elapsed().as_millis() as u64;
 
                 if steered_mid_step {
                     step_state!(TaskState::Observation);
@@ -396,6 +406,7 @@ impl Orchestrator {
                         step_state!(TaskState::Observation);
                         step_state!(TaskState::Verification);
 
+                        let step_verify_t0 = std::time::Instant::now();
                         let verify_res = if apply_verify {
                             run_with_cancel_deadline(
                                 cancel,
@@ -411,17 +422,20 @@ impl Orchestrator {
                         } else {
                             Ok(())
                         };
+                        let step_verify_ms = step_verify_t0.elapsed().as_millis() as u64;
 
                         match verify_res {
                             Ok(()) => {
                                 let outcome = summarize_action_outcome(&output);
                                 outputs.push(output);
+                                step_timings.push((step_exec_ms, step_verify_ms));
                                 audit.push(AuditEntry::record(
                                     task_id, step, "approved", outcome, true,
                                 ));
                                 break;
                             }
                             Err(verr) if verr.failure_class() == FailureClass::Cancelled => {
+                                step_timings.push((step_exec_ms, step_verify_ms));
                                 audit.push(AuditEntry::record(
                                     task_id,
                                     step,
@@ -432,6 +446,7 @@ impl Orchestrator {
                                 finish_err!(TaskState::Cancelled, verr.to_string());
                             }
                             Err(verr) => {
+                                step_timings.push((step_exec_ms, step_verify_ms));
                                 step_state!(TaskState::Recovery);
                                 let class = verr.failure_class();
                                 if attempt < self.max_recovery_attempts
@@ -467,6 +482,7 @@ impl Orchestrator {
                         }
                     }
                     Err(err) if err.failure_class() == FailureClass::Cancelled => {
+                        step_timings.push((step_exec_ms, 0));
                         audit.push(AuditEntry::record(
                             task_id,
                             step,
@@ -477,6 +493,7 @@ impl Orchestrator {
                         finish_err!(TaskState::Cancelled, err.to_string());
                     }
                     Err(err) => {
+                        step_timings.push((step_exec_ms, 0));
                         step_state!(TaskState::Recovery);
                         let class = err.failure_class();
 
@@ -549,6 +566,7 @@ impl Orchestrator {
             state_history: history,
             outputs,
             audit,
+            step_timings,
             error: None,
         }
     }
@@ -609,17 +627,35 @@ impl Orchestrator {
 
 /// Rejects incompatible `assert_dom_change` specs attached to non-browser actions (e.g. a UIA
 /// click on the browser's native New Tab button, where polling the previous tab's DOM stalls
-/// until timeout and causes recovery to misfire).
+/// until timeout and causes recovery to misfire) and `assert_screen_change` on headless actions.
 fn verification_applies_to_action(action: &ActionKind, spec: &VerificationSpec) -> bool {
-    if matches!(spec, VerificationSpec::AssertDomChange { .. }) {
-        return matches!(
+    match spec {
+        VerificationSpec::AssertDomChange { .. } => matches!(
             action,
             ActionKind::BrowserNavigate { .. }
                 | ActionKind::BrowserClick { .. }
                 | ActionKind::BrowserType { .. }
-        );
+        ),
+        VerificationSpec::AssertScreenChange { .. } => !matches!(
+            action,
+            ActionKind::FsList { .. }
+                | ActionKind::FsRead { .. }
+                | ActionKind::FsWrite { .. }
+                | ActionKind::FsDelete { .. }
+                | ActionKind::FsMove { .. }
+                | ActionKind::FsCopy { .. }
+                | ActionKind::EditFile { .. }
+                | ActionKind::ClipboardRead
+                | ActionKind::ClipboardWrite { .. }
+                | ActionKind::RunProcess { .. }
+                | ActionKind::Wait { .. }
+                | ActionKind::Observe { .. }
+                | ActionKind::LookAtRegion { .. }
+                | ActionKind::BrowserNavigate { .. }
+                | ActionKind::BrowserExtract { .. }
+        ),
+        _ => true,
     }
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -644,6 +680,7 @@ fn classify_lane(action: &ActionKind) -> StepLane<'_> {
         | ActionKind::Observe { .. }
         | ActionKind::LookAtRegion { .. }
         | ActionKind::FocusWindow { .. }
+        | ActionKind::WindowArrange { .. }
         | ActionKind::AnnotateScreen { .. } => StepLane::Barrier,
         ActionKind::LaunchApp { .. } => StepLane::Launch,
         ActionKind::RunProcess { .. } => StepLane::Process,
@@ -674,10 +711,15 @@ fn classify_lane(action: &ActionKind) -> StepLane<'_> {
             path: path.as_path(),
             is_write: false,
         },
-        ActionKind::FsWrite { path, .. } | ActionKind::FsDelete { path } => StepLane::Fs {
+        ActionKind::FsWrite { path, .. }
+        | ActionKind::FsDelete { path }
+        | ActionKind::FsMove { to: path, .. }
+        | ActionKind::FsCopy { to: path, .. }
+        | ActionKind::EditFile { path, .. } => StepLane::Fs {
             path: path.as_path(),
             is_write: true,
         },
+        ActionKind::ClipboardRead | ActionKind::ClipboardWrite { .. } => StepLane::Barrier,
         ActionKind::MoveMouse { .. }
         | ActionKind::Click { .. }
         | ActionKind::DoubleClick { .. }
@@ -829,6 +871,61 @@ mod tests {
                 rect: None,
                 min_change_ratio_bps: None,
             }
+        ));
+    }
+
+    #[test]
+    fn assert_screen_change_skipped_for_headless_actions() {
+        let screen_assert = VerificationSpec::AssertScreenChange {
+            rect: None,
+            min_change_ratio_bps: None,
+        };
+        for headless in [
+            ActionKind::RunProcess {
+                executable: "python".to_string(),
+                args: vec!["-c".to_string(), "pass".to_string()],
+                working_dir: None,
+            },
+            ActionKind::FsWrite {
+                path: PathBuf::from("a.txt"),
+                content: "ok".to_string(),
+                create_dirs: false,
+            },
+            ActionKind::FsList {
+                path: PathBuf::from("."),
+            },
+            ActionKind::FsRead {
+                path: PathBuf::from("a.txt"),
+            },
+            ActionKind::EditFile {
+                path: PathBuf::from("a.txt"),
+                old_text: "a".to_string(),
+                new_text: "b".to_string(),
+                replace_all: false,
+            },
+            ActionKind::BrowserExtract {
+                endpoint_port: 9222,
+                target_id: None,
+                selector: "body".to_string(),
+            },
+        ] {
+            assert!(
+                !verification_applies_to_action(&headless, &screen_assert),
+                "headless action {headless:?} must not block on assert_screen_change"
+            );
+        }
+        assert!(verification_applies_to_action(
+            &ActionKind::DrawCanvas {
+                canvas_rect: seadive_core::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 100,
+                    bottom: 100,
+                },
+                preserve_aspect: true,
+                strokes: Vec::new(),
+            },
+            &screen_assert
         ));
     }
 

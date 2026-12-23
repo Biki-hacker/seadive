@@ -233,6 +233,8 @@ pub struct SessionState {
     pub stt_ready: bool,
     pub stt_threads: usize,
     pub local_stt: Option<Arc<LocalMoonshineStt>>,
+    pub last_voice_activity: Instant,
+    pub hw_profile: crate::hw_profile::HardwareProfile,
     pub downloading_stt: bool,
     pub(crate) shared_provider: Option<Arc<OpenAiProvider>>,
     pub(crate) warm_provider_slot: Arc<RwLock<Option<Arc<OpenAiProvider>>>>,
@@ -316,6 +318,10 @@ impl SessionState {
         let stt_ready = missing_moonshine_model_files(&stt_model_dir).is_empty();
         let stt_threads = recommended_cpu_threads();
         let vad_model_path = resolve_silero_vad_model_path(config.paths.data_dir.as_deref());
+        let hw_profile = crate::hw_profile::load_hw_profile(
+            crate::hw_profile::default_hw_profile_path().as_deref(),
+        )
+        .unwrap_or_else(crate::hw_profile::HardwareProfile::from_host_basics);
         let shared_provider = OpenAiProvider::new(
             config.intelligence.clone(),
             Arc::new(EnvCredResolver::new_with_config_path(
@@ -370,6 +376,8 @@ impl SessionState {
             stt_ready,
             stt_threads,
             local_stt: None,
+            last_voice_activity: Instant::now(),
+            hw_profile,
             downloading_stt: false,
             shared_provider,
             warm_provider_slot,
@@ -562,10 +570,30 @@ impl SessionState {
             let model_dir = self.stt_model_dir.clone();
             let threads = self.stt_threads;
             let preload_tx = ev_tx.clone();
+            let mut profile_snapshot = self.hw_profile.clone();
             rt.spawn(async move {
-                match tokio::task::spawn_blocking(move || {
-                    LocalMoonshineStt::load_cpu(&model_dir, threads)
-                })
+                match tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<Arc<LocalMoonshineStt>> {
+                        seadive_windows::pin_current_thread_to_primary_p_core(true);
+                        let stt = LocalMoonshineStt::load_cpu(&model_dir, threads)?;
+                        // Run 100 ms synthetic micro-probe once per CPU brand (warms caches & OS pages).
+                        if profile_snapshot.decoder_ms_per_token <= 0.0
+                            && let Ok(ms_per_tok) = stt.run_decoder_micro_probe()
+                        {
+                            profile_snapshot.apply_measured_decoder_speed(ms_per_tok);
+                            if let Some(p) = crate::hw_profile::default_hw_profile_path() {
+                                let _ = crate::hw_profile::save_hw_profile(&p, &profile_snapshot);
+                            }
+                            tracing::info!(
+                                decoder_ms_per_token = ms_per_tok,
+                                est_finish_ms = profile_snapshot.estimated_finish_ms,
+                                recommended_tier = ?profile_snapshot.recommended_tier,
+                                "startup STT hardware profile calibrated"
+                            );
+                        }
+                        Ok(stt)
+                    },
+                )
                 .await
                 {
                     Ok(Ok(stt)) => {
@@ -582,6 +610,28 @@ impl SessionState {
         }
         if hands_free {
             crate::voice::toggle_hands_free_mode(rt, self, ev_tx);
+        }
+    }
+
+    /// Evicts cached Moonshine STT weights after 15 minutes idle on low-RAM (`<= 8-9 GiB`) hosts
+    /// when Hands-Free and PTT are inactive; zero-copy mmap reloads cleanly under ~1 s on demand.
+    pub fn maybe_evict_idle_stt(&mut self) -> bool {
+        const IDLE_EVICT_AFTER: Duration = Duration::from_secs(15 * 60);
+        if !self.hw_profile.is_low_ram()
+            || self.hands_free_enabled
+            || self.recording.is_some()
+            || self.transcribing
+            || self.last_voice_activity.elapsed() < IDLE_EVICT_AFTER
+        {
+            return false;
+        }
+        let dropped_local = self.local_stt.take().is_some();
+        let dropped_cache = seadive_intelligence::evict_moonshine_engine_cache();
+        if dropped_local || dropped_cache {
+            self.push_log("Idle memory hygiene: evicted cached Moonshine weights (low-RAM mode).");
+            true
+        } else {
+            false
         }
     }
 
@@ -1354,6 +1404,7 @@ impl SessionState {
             }
             SessionEvent::VoiceSttLoaded(stt) => {
                 self.local_stt = Some(stt);
+                self.last_voice_activity = Instant::now();
                 self.stt_ready = true;
                 self.stt_loading = false;
                 self.refresh_system_metrics();
@@ -1806,6 +1857,9 @@ impl SessionState {
                         "turn telemetry"
                     );
                 }
+                AgentEvent::FastPathTriggered { .. }
+                | AgentEvent::ObserveBreakdown { .. }
+                | AgentEvent::StepTelemetry { .. } => {}
             },
             SessionEvent::ApprovalNeeded {
                 step,
@@ -2133,7 +2187,7 @@ impl SessionState {
                 .or_else(default_chrome_profile_dir);
             let loop_cfg = AgentLoopConfig {
                 max_turns,
-                max_uia_elements: 48,
+                max_uia_elements: 72,
                 cdp_port: cdp_opt,
                 chrome_profile_dir,
                 user_paths_hint: effective_paths_hint,

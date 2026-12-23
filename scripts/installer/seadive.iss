@@ -1,5 +1,5 @@
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.7"
+  #define MyAppVersion "0.1.8"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\seadive-v" + MyAppVersion + "-windows-x86_64"

@@ -8,12 +8,14 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
 use seadive_core::{CliOverrides, LogFormat, LogLevel, WindowId, default_config_path, load_config};
-use seadive_intelligence::configure_ort_hardware_hint;
+use seadive_intelligence::{
+    ModelBytes, configure_model_bytes_loader, configure_ort_hardware_hint_ex,
+};
 use seadive_perception::observe_desktop;
 use seadive_safety::ApprovalMode;
 use seadive_telemetry::init_logging;
 use seadive_windows::{
-    UiaClient, enable_per_monitor_v2_dpi, enumerate_windows, ort_p_core_thread_config,
+    MappedFile, UiaClient, enable_per_monitor_v2_dpi, enumerate_windows, ort_llc_thread_config,
 };
 
 mod commands;
@@ -573,8 +575,18 @@ where
         ) | None
     );
     if needs_ort {
-        let (p_core_threads, p_core_affinities) = ort_p_core_thread_config();
-        configure_ort_hardware_hint(p_core_threads, p_core_affinities);
+        let llc_cfg = ort_llc_thread_config();
+        configure_ort_hardware_hint_ex(
+            llc_cfg.encoder_threads,
+            llc_cfg.decoder_threads,
+            llc_cfg.encoder_affinities,
+            llc_cfg.decoder_affinities,
+        );
+        configure_model_bytes_loader(std::sync::Arc::new(|path| {
+            MappedFile::open(path)
+                .ok()
+                .map(|m| std::sync::Arc::new(m) as ModelBytes)
+        }));
     }
 
     match cli.command {

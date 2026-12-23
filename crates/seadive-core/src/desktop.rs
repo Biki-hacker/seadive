@@ -157,7 +157,7 @@ impl Default for UiQuery {
 }
 
 /// Compact metadata extracted for an accessible UI element.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct UiElementInfo {
     pub runtime_id: Vec<i32>,
     pub name: String,
@@ -170,6 +170,24 @@ pub struct UiElementInfo {
     pub is_offscreen: bool,
     pub has_keyboard_focus: bool,
     pub pid: u32,
+    /// Current `Value.Value` string if exposed by the control (cached in same COM round-trip).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Current `Toggle.ToggleState` (`0`=Off, `1`=On, `2`=Indeterminate) if exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<i32>,
+    /// Current `SelectionItem.IsSelected` flag if exposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_selected: Option<bool>,
+    /// Current `ExpandCollapse.ExpandCollapseState` (`0`=Collapsed, `1`=Expanded, `2`=Partial, `3`=Leaf).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand_collapse_state: Option<i32>,
+    /// Tooltip/help text (`UIA_HelpTextPropertyId`) for unlabeled icon controls.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub help_text: String,
+    /// Keyboard shortcut (`UIA_AcceleratorKeyPropertyId`) exposed by the control.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub accelerator_key: String,
 }
 
 /// Bounded tree traversal node pairing an element with its depth from the window root.
