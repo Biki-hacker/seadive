@@ -38,3 +38,6 @@ Desktop.ini
 *.swp
 *.tmp
 *.bak
+
+# Benchmark outputs
+/bench-results/
