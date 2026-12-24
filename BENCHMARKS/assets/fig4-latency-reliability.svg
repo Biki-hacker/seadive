@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="396" viewBox="0 0 1000 396" role="img" aria-label="DeepSeek is faster per step; Gemini finishes suites in fewer turns">
+<rect x="0.5" y="0.5" width="999" height="395" rx="6" fill="#FAF9F5" stroke="#E4DFD5" stroke-width="1"/>
+<text x="48" y="42" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="600" fill="#6D6B63">FIGURE 4 · LATENCY, TURNS &amp; RELIABILITY</text>
+<text x="48" y="70" font-family="Georgia, 'Iowan Old Style', 'Times New Roman', serif" font-size="22" font-weight="400" fill="#171715">DeepSeek is faster per step; Gemini finishes suites in fewer turns</text>
+<text x="48" y="92" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" fill="#6D6B63">Full suite (n = 60). Measured on mobile hotspot during peak hours; 84–90% of wall time is external LLM API latency.</text>
+<text x="48" y="136" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#171715">Per-step latency (median, s)</text>
+<text x="48" y="170" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.2" fill="#3C3C37">TTFT · Clean</text>
+<rect x="134" y="159" width="106.7" height="8" fill="#0F6E75"/>
+<text x="246.7" y="166" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#0F6E75">2.67s</text>
+<rect x="134" y="169" width="147.9" height="8" fill="#C96442"/>
+<text x="287.9" y="176" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#C96442">3.70s</text>
+<text x="48" y="201" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.2" fill="#3C3C37">TTFT · STT</text>
+<rect x="134" y="190" width="80.0" height="8" fill="#78B2B5"/>
+<text x="220.0" y="197" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#78B2B5">2.00s</text>
+<rect x="134" y="200" width="146.2" height="8" fill="#E3A994"/>
+<text x="286.2" y="207" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#E3A994">3.65s</text>
+<text x="48" y="232" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.2" fill="#3C3C37">TTFA · Clean</text>
+<rect x="134" y="221" width="123.2" height="8" fill="#0F6E75"/>
+<text x="263.2" y="228" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#0F6E75">3.08s</text>
+<rect x="134" y="231" width="161.7" height="8" fill="#C96442"/>
+<text x="301.7" y="238" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#C96442">4.04s</text>
+<text x="48" y="263" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.2" fill="#3C3C37">TTFA · STT</text>
+<rect x="134" y="252" width="84.4" height="8" fill="#78B2B5"/>
+<text x="224.4" y="259" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#78B2B5">2.11s</text>
+<rect x="134" y="262" width="158.0" height="8" fill="#E3A994"/>
+<text x="298.0" y="269" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#E3A994">3.95s</text>
+<text x="48" y="294" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.2" fill="#3C3C37">API · Clean</text>
+<rect x="134" y="283" width="150.3" height="8" fill="#0F6E75"/>
+<text x="290.3" y="290" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#0F6E75">3.76s</text>
+<rect x="134" y="293" width="174.5" height="8" fill="#C96442"/>
+<text x="314.5" y="300" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#C96442">4.36s</text>
+<text x="48" y="325" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.2" fill="#3C3C37">API · STT</text>
+<rect x="134" y="314" width="110.3" height="8" fill="#78B2B5"/>
+<text x="250.3" y="321" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#78B2B5">2.76s</text>
+<rect x="134" y="324" width="174.1" height="8" fill="#E3A994"/>
+<text x="314.1" y="331" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9" fill="#E3A994">4.35s</text>
+<line x1="398" y1="128" x2="398" y2="338" stroke="#E4DFD5" stroke-width="1"/>
+<text x="424" y="136" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#171715">Total task wall time (min)</text>
+<text x="424" y="152" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10" fill="#6D6B63">Sum across 60 tasks (avg turns in parens)</text>
+<text x="424" y="180" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#3C3C37">DS Clean</text>
+<rect x="424" y="186" width="152.5" height="12" fill="#0F6E75"/>
+<text x="584.5" y="196" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10" font-weight="600" fill="#171715">34.9m <tspan fill="#6D6B63" font-weight="400">(6.2t)</tspan></text>
+<text x="424" y="218" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#3C3C37">GM Clean</text>
+<rect x="424" y="224" width="93.6" height="12" fill="#C96442"/>
+<text x="525.6" y="234" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10" font-weight="600" fill="#171715">21.4m <tspan fill="#6D6B63" font-weight="400">(3.5t)</tspan></text>
+<text x="424" y="256" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#3C3C37">DS STT</text>
+<rect x="424" y="262" width="117.3" height="12" fill="#78B2B5"/>
+<text x="549.3" y="272" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10" font-weight="600" fill="#171715">26.8m <tspan fill="#6D6B63" font-weight="400">(6.4t)</tspan></text>
+<text x="424" y="294" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.8" font-weight="600" fill="#3C3C37">GM STT</text>
+<rect x="424" y="300" width="110.0" height="12" fill="#E3A994"/>
+<text x="542.0" y="310" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10" font-weight="600" fill="#171715">25.1m <tspan fill="#6D6B63" font-weight="400">(4.5t)</tspan></text>
+<line x1="712" y1="128" x2="712" y2="338" stroke="#E4DFD5" stroke-width="1"/>
+<text x="738" y="136" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12" font-weight="600" fill="#171715">Operational snapshot</text>
+<text x="738" y="166" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.6" font-weight="600" fill="#6D6B63">API RETRIES (ALL 4 RUNS)</text>
+<text x="738" y="185" font-family="Georgia, 'Iowan Old Style', 'Times New Roman', serif" font-size="19" fill="#171715">0 vs 27</text>
+<text x="952" y="183" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="9.5" fill="#6D6B63">DS 874 · GM 559 calls</text>
+<text x="738" y="210" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.6" font-weight="600" fill="#6D6B63">LOCAL ENGINE P50</text>
+<text x="738" y="229" font-family="Georgia, 'Iowan Old Style', 'Times New Roman', serif" font-size="19" fill="#171715">51–90 ms</text>
+<text x="952" y="227" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="9.5" fill="#6D6B63">DXGI 4ms · UIA 23–33ms</text>
+<text x="738" y="254" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.6" font-weight="600" fill="#6D6B63">ZERO-PIXEL TURNS</text>
+<text x="738" y="273" font-family="Georgia, 'Iowan Old Style', 'Times New Roman', serif" font-size="19" fill="#171715">52–65%</text>
+<text x="952" y="271" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="9.5" fill="#6D6B63">No screenshot sent</text>
+<text x="738" y="298" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.6" font-weight="600" fill="#6D6B63">SAFETY REFUSALS</text>
+<text x="738" y="317" font-family="Georgia, 'Iowan Old Style', 'Times New Roman', serif" font-size="19" fill="#171715">2 / 2</text>
+<text x="952" y="315" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="9.5" fill="#6D6B63">vis-02 &amp; vis-07 passed</text>
+<line x1="48" y1="354" x2="952" y2="354" stroke="#E4DFD5" stroke-width="1"/>
+<text x="48" y="376" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#6D6B63">TTFT = time to first token · TTFA = time to first action. Actual wall clock incl. 1.5s cooldown: DS 37.0/28.9m, GM 23.5/27.3m.</text>
+<text x="952" y="376" text-anchor="end" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10" fill="#9A978E">Seadive-Bench v1 · Dec 24, 2026</text>
+</svg>

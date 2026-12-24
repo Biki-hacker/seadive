@@ -247,6 +247,8 @@ fn contrast_ratio(a: Color32, b: Color32) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn assert_wcag_aa(name: &str, fg: Color32, bg: Color32, min_ratio: f64) {
@@ -257,43 +259,155 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dark_palette_passes_wcag_aa_contrast() {
-        let p = ColorPalette::DARK;
-        assert_wcag_aa("dark primary/canvas", p.text_primary, p.bg_canvas, 4.5);
-        assert_wcag_aa("dark primary/surface", p.text_primary, p.bg_surface, 4.5);
-        assert_wcag_aa("dark secondary/canvas", p.text_secondary, p.bg_canvas, 4.5);
-        assert_wcag_aa("dark muted/canvas", p.text_muted, p.bg_canvas, 4.5);
-        assert_wcag_aa("dark muted/surface", p.text_muted, p.bg_surface, 4.5);
+    fn assert_palette_wcag_aa(label: &str, p: ColorPalette) {
+        let surfaces = [
+            ("window", p.bg_window),
+            ("sidebar", p.bg_sidebar),
+            ("canvas", p.bg_canvas),
+            ("surface", p.bg_surface),
+            ("elevated", p.bg_surface_elevated),
+            ("recessed", p.bg_recessed),
+            ("modal", p.bg_modal),
+        ];
+        for (surf_name, bg) in surfaces {
+            assert_wcag_aa(
+                &format!("{label} primary/{surf_name}"),
+                p.text_primary,
+                bg,
+                4.5,
+            );
+            assert_wcag_aa(
+                &format!("{label} secondary/{surf_name}"),
+                p.text_secondary,
+                bg,
+                4.5,
+            );
+            assert_wcag_aa(&format!("{label} muted/{surf_name}"), p.text_muted, bg, 4.5);
+        }
         assert_wcag_aa(
-            "dark muted/elevated",
-            p.text_muted,
-            p.bg_surface_elevated,
+            &format!("{label} accent/canvas"),
+            p.accent,
+            p.bg_canvas,
             4.5,
         );
-        assert_wcag_aa("dark muted/recessed", p.text_muted, p.bg_recessed, 4.5);
-        assert_wcag_aa("dark accent/canvas", p.accent, p.bg_canvas, 4.5);
-        assert_wcag_aa("dark on_accent/accent", p.text_on_accent, p.accent, 4.5);
-        assert_wcag_aa("dark success/surface", p.success, p.bg_surface, 4.5);
-        assert_wcag_aa("dark warning/surface", p.warning, p.bg_surface, 4.5);
-        assert_wcag_aa("dark error/surface", p.error, p.bg_surface, 4.5);
-        assert_wcag_aa("dark info/surface", p.info, p.bg_surface, 4.5);
+        assert_wcag_aa(
+            &format!("{label} on_accent/accent"),
+            p.text_on_accent,
+            p.accent,
+            4.5,
+        );
+        assert_wcag_aa(
+            &format!("{label} success/surface"),
+            p.success,
+            p.bg_surface,
+            4.5,
+        );
+        assert_wcag_aa(
+            &format!("{label} warning/surface"),
+            p.warning,
+            p.bg_surface,
+            4.5,
+        );
+        assert_wcag_aa(
+            &format!("{label} error/surface"),
+            p.error,
+            p.bg_surface,
+            4.5,
+        );
+        assert_wcag_aa(&format!("{label} info/surface"), p.info, p.bg_surface, 4.5);
+    }
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                collect_rs_files(&path, out)?;
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    fn count_raw_color_literals(src: &str) -> usize {
+        const NEEDLES: &[&str] = &[
+            "Color32::from_rgb(",
+            "Color32::from_rgba_unmultiplied(",
+            "Color32::from_rgba_premultiplied(",
+            "Color32::from_hex(",
+            "Color32::WHITE",
+            "Color32::BLACK",
+            "Color32::RED",
+            "Color32::GREEN",
+            "Color32::BLUE",
+            "Color32::YELLOW",
+        ];
+        src.lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .map(|line| {
+                NEEDLES
+                    .iter()
+                    .map(|n| line.matches(n).count())
+                    .sum::<usize>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn dark_palette_passes_wcag_aa_contrast() {
+        assert_palette_wcag_aa("dark", ColorPalette::DARK);
     }
 
     #[test]
     fn light_palette_passes_wcag_aa_contrast() {
-        let p = ColorPalette::LIGHT;
-        assert_wcag_aa("light primary/canvas", p.text_primary, p.bg_canvas, 4.5);
-        assert_wcag_aa("light primary/surface", p.text_primary, p.bg_surface, 4.5);
-        assert_wcag_aa("light secondary/canvas", p.text_secondary, p.bg_canvas, 4.5);
-        assert_wcag_aa("light muted/canvas", p.text_muted, p.bg_canvas, 4.5);
-        assert_wcag_aa("light muted/surface", p.text_muted, p.bg_surface, 4.5);
-        assert_wcag_aa("light muted/recessed", p.text_muted, p.bg_recessed, 4.5);
-        assert_wcag_aa("light accent/canvas", p.accent, p.bg_canvas, 4.5);
-        assert_wcag_aa("light on_accent/accent", p.text_on_accent, p.accent, 4.5);
-        assert_wcag_aa("light success/surface", p.success, p.bg_surface, 4.5);
-        assert_wcag_aa("light warning/surface", p.warning, p.bg_surface, 4.5);
-        assert_wcag_aa("light error/surface", p.error, p.bg_surface, 4.5);
-        assert_wcag_aa("light info/surface", p.info, p.bg_surface, 4.5);
+        assert_palette_wcag_aa("light", ColorPalette::LIGHT);
+    }
+
+    #[test]
+    fn typography_scale_respects_readability_floors() {
+        const {
+            assert!(TEXT_CAPTION >= 11.0);
+            assert!(TEXT_MONO >= 11.0);
+            assert!(TEXT_SECONDARY >= 12.0);
+            assert!(TEXT_BODY >= 13.0);
+            assert!(TEXT_PAGE_TITLE >= 18.0);
+            assert!(TEXT_CAPTION <= TEXT_SECONDARY);
+            assert!(TEXT_SECONDARY <= TEXT_BODY);
+            assert!(TEXT_BODY < TEXT_PAGE_TITLE);
+        }
+    }
+
+    #[test]
+    fn gui_sources_do_not_add_raw_color_literals() {
+        let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        if let Err(err) = collect_rs_files(&src_dir, &mut files) {
+            panic!("failed scanning {}: {err}", src_dir.display());
+        }
+        files.sort();
+
+        for path in files {
+            let Ok(rel) = path.strip_prefix(&src_dir) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if rel_str == "tokens.rs" {
+                continue;
+            }
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                panic!("failed reading {}", path.display());
+            };
+            let count = count_raw_color_literals(&content);
+            // Ratchet: existing legacy allowances may only decrease, never grow.
+            let max_allowed = match rel_str.as_str() {
+                "app.rs" => 1,         // texture tint multiplier on brand logo
+                "components.rs" => 10, // lerp hover/press shades & solid button fg
+                _ => 0,
+            };
+            assert!(
+                count <= max_allowed,
+                "{rel_str}: found {count} raw Color32 literals (ratchet max: {max_allowed}). Use ColorPalette tokens from tokens.rs."
+            );
+        }
     }
 }
