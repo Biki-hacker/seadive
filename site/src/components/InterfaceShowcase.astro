@@ -1,0 +1,341 @@
+---
+import { INTERFACE_SHOTS } from '../data/seadive';
+
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+---
+
+<section id="interfaces" class="crosshair-band py-20 sm:py-28 bg-[var(--bg-canvas)] border-y border-[var(--border-subtle)]">
+  <div class="swiss-container">
+    <div data-reveal class="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+      <div class="max-w-2xl">
+        <div class="index-badge">
+          <span class="index-badge-num">02</span>
+          <span class="index-badge-label">Two Native Interfaces</span>
+        </div>
+        <h2 class="mt-4 font-display font-semibold tracking-[-0.04em] leading-[1.02] text-[clamp(2rem,4.6vw,3.5rem)] text-[var(--text-primary)]">
+          Desktop GUI &amp; Terminal UI.<br />
+          <span class="text-[var(--text-muted)]">One shared Rust core.</span>
+        </h2>
+      </div>
+
+      <!-- Segmented switcher -->
+      <div
+        role="tablist"
+        aria-label="Interface gallery selector"
+        class="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-1 self-start lg:self-auto max-w-full overflow-x-auto no-scrollbar shrink-0"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected="true"
+          data-iface-switch="gui"
+          class="iface-switch shrink-0 rounded-lg px-3.5 sm:px-4 py-2 text-[13px] font-semibold transition-all cursor-pointer bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm whitespace-nowrap"
+        >
+          Desktop GUI
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-iface-switch="tui"
+          class="iface-switch shrink-0 rounded-lg px-3.5 sm:px-4 py-2 text-[13px] font-semibold transition-all cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)] whitespace-nowrap"
+        >
+          Terminal UI
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-iface-switch="walkthrough"
+          class="iface-switch shrink-0 rounded-lg px-3.5 sm:px-4 py-2 text-[13px] font-semibold transition-all cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)] whitespace-nowrap"
+        >
+          Onboarding GIFs
+        </button>
+      </div>
+    </div>
+
+    <!-- GUI Panel: all 8 WebP layers pre-rendered in fixed aspect box for zero-flash instant crossfade -->
+    <div data-iface-panel="gui" data-reveal class="mt-10 sm:mt-12">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div class="lg:col-span-9 min-w-0">
+          <button
+            type="button"
+            id="gui-hero-btn"
+            data-lightbox-src={`${base}${INTERFACE_SHOTS.gui[0].src}`}
+            data-lightbox-caption={`seadive-gui.exe — ${INTERFACE_SHOTS.gui[0].title}`}
+            aria-label="Inspect full resolution desktop GUI screenshot"
+            class="win11-frame group relative block w-full border border-[var(--border-subtle)] cursor-zoom-in aspect-[1600/950] bg-[var(--bg-recessed)]"
+          >
+            {INTERFACE_SHOTS.gui.map((shot, i) => (
+              <img
+                src={`${base}${shot.src}`}
+                alt={`seadive-gui.exe — ${shot.title}`}
+                width="1600"
+                height="950"
+                loading="eager"
+                decoding="async"
+                data-shot-img="gui"
+                data-shot-index={i}
+                class:list={[
+                  'absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-300 ease-out',
+                  i === 0 ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none',
+                ]}
+              />
+            ))}
+          </button>
+          <div class="mt-4 flex flex-wrap items-baseline justify-between gap-2">
+            <div class="min-w-0">
+              <h3 id="gui-hero-title" class="font-display font-semibold text-[18px] text-[var(--text-primary)]">
+                {INTERFACE_SHOTS.gui[0].title}
+              </h3>
+              <p id="gui-hero-cap" class="mt-1 text-[14px] text-[var(--text-secondary)]">
+                {INTERFACE_SHOTS.gui[0].caption}
+              </p>
+            </div>
+            <span class="font-mono-num text-[11px] uppercase tracking-wider text-[var(--text-muted)] shrink-0">
+              wgpu DirectX 12 · glow fallback
+            </span>
+          </div>
+        </div>
+
+        <!-- Selector rail (horizontal snap strip on mobile/tablet, vertical rail on desktop) -->
+        <div class="lg:col-span-3 flex lg:flex-col gap-2 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1 lg:pb-0">
+          {INTERFACE_SHOTS.gui.map((shot, i) => (
+            <button
+              type="button"
+              data-shot-group="gui"
+              data-shot-target={i}
+              data-shot-src={`${base}${shot.src}`}
+              data-shot-title={shot.title}
+              data-shot-cap={shot.caption}
+              class:list={[
+                'shot-btn snap-start shrink-0 lg:shrink flex flex-col items-start rounded-xl border px-3.5 py-2.5 text-left transition-all cursor-pointer',
+                i === 0
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]',
+              ]}
+            >
+              <span class="font-mono-num text-[10px] uppercase tracking-widest text-[var(--text-muted)]">
+                {shot.tag}
+              </span>
+              <span class="mt-0.5 text-[13px] font-medium text-[var(--text-primary)] whitespace-nowrap lg:whitespace-normal">
+                {shot.title}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+
+    <!-- TUI Panel: all 6 WebP layers pre-rendered for instant zero-flash switching -->
+    <div data-iface-panel="tui" class="mt-10 sm:mt-12 hidden">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div class="lg:col-span-9 min-w-0">
+          <button
+            type="button"
+            id="tui-hero-btn"
+            data-lightbox-src={`${base}${INTERFACE_SHOTS.tui[0].src}`}
+            data-lightbox-caption={`seadive.exe ui — ${INTERFACE_SHOTS.tui[0].title}`}
+            aria-label="Inspect full resolution terminal UI screenshot"
+            class="win11-frame group relative block w-full border border-[var(--border-subtle)] cursor-zoom-in aspect-[1600/950] bg-[#0C0C0C]"
+          >
+            {INTERFACE_SHOTS.tui.map((shot, i) => (
+              <img
+                src={`${base}${shot.src}`}
+                alt={`seadive.exe ui — ${shot.title}`}
+                width="1600"
+                height="950"
+                loading="eager"
+                decoding="async"
+                data-shot-img="tui"
+                data-shot-index={i}
+                class:list={[
+                  'absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-300 ease-out',
+                  i === 0 ? 'opacity-100 z-10' : 'opacity-0 z-0 pointer-events-none',
+                ]}
+              />
+            ))}
+          </button>
+          <div class="mt-4 flex flex-wrap items-baseline justify-between gap-2">
+            <div class="min-w-0">
+              <h3 id="tui-hero-title" class="font-display font-semibold text-[18px] text-[var(--text-primary)]">
+                {INTERFACE_SHOTS.tui[0].title}
+              </h3>
+              <p id="tui-hero-cap" class="mt-1 text-[14px] text-[var(--text-secondary)]">
+                {INTERFACE_SHOTS.tui[0].caption}
+              </p>
+            </div>
+            <span class="font-mono-num text-[11px] uppercase tracking-wider text-[var(--text-muted)] shrink-0">
+              Ratatui · Windows Terminal · F1–F9
+            </span>
+          </div>
+        </div>
+
+        <div class="lg:col-span-3 flex lg:flex-col gap-2 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1 lg:pb-0">
+          {INTERFACE_SHOTS.tui.map((shot, i) => (
+            <button
+              type="button"
+              data-shot-group="tui"
+              data-shot-target={i}
+              data-shot-src={`${base}${shot.src}`}
+              data-shot-title={shot.title}
+              data-shot-cap={shot.caption}
+              class:list={[
+                'shot-btn snap-start shrink-0 lg:shrink flex flex-col items-start rounded-xl border px-3.5 py-2.5 text-left transition-all cursor-pointer',
+                i === 0
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]',
+              ]}
+            >
+              <span class="font-mono-num text-[10px] uppercase tracking-widest text-[var(--text-muted)]">
+                {shot.tag}
+              </span>
+              <span class="mt-0.5 text-[13px] font-medium text-[var(--text-primary)] whitespace-nowrap lg:whitespace-normal">
+                {shot.title}
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+
+    <!-- Animated Onboarding GIF Walkthroughs (real src always present + fixed aspect ratio) -->
+    <div data-iface-panel="walkthrough" class="mt-10 sm:mt-12 hidden">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div class="surface-card overflow-hidden">
+          <button
+            type="button"
+            data-lightbox-src={`${base}assets/onboarding-gui.gif`}
+            data-lightbox-caption="Real Windows capture — seadive-gui.exe 3-step first-run onboarding"
+            aria-label="Enlarge GUI onboarding walkthrough GIF"
+            class="relative block w-full aspect-[1120/665] bg-[var(--bg-recessed)] cursor-zoom-in overflow-hidden"
+          >
+            <img
+              src={`${base}assets/onboarding-gui.gif`}
+              alt="Animated walkthrough of Seadive Desktop GUI first-run onboarding"
+              width="1120"
+              height="665"
+              loading="lazy"
+              decoding="async"
+              data-walkthrough-gif
+              class="w-full h-full object-cover object-top block"
+            />
+          </button>
+          <div class="p-5 border-t border-[var(--border-subtle)]">
+            <h3 class="font-display font-semibold text-[16px] text-[var(--text-primary)]">Desktop GUI Onboarding</h3>
+            <p class="mt-1 text-[13.5px] text-[var(--text-secondary)]">
+              Step 1 Privacy &amp; Safety → Step 2 Connect Provider → Step 3 Local Models → Command Center.
+            </p>
+          </div>
+        </div>
+        <div class="surface-card overflow-hidden">
+          <button
+            type="button"
+            data-lightbox-src={`${base}assets/onboarding-tui.gif`}
+            data-lightbox-caption="Real Windows capture — seadive.exe ui keyboard setup wizard"
+            aria-label="Enlarge TUI onboarding walkthrough GIF"
+            class="relative block w-full aspect-[1120/665] bg-[#0C0C0C] cursor-zoom-in overflow-hidden"
+          >
+            <img
+              src={`${base}assets/onboarding-tui.gif`}
+              alt="Animated walkthrough of Seadive Terminal UI setup wizard"
+              width="1120"
+              height="665"
+              loading="lazy"
+              decoding="async"
+              data-walkthrough-gif
+              class="w-full h-full object-cover object-top block"
+            />
+          </button>
+          <div class="p-5 border-t border-[var(--border-subtle)]">
+            <h3 class="font-display font-semibold text-[16px] text-[var(--text-primary)]">Terminal UI Setup Wizard</h3>
+            <p class="mt-1 text-[13.5px] text-[var(--text-secondary)]">
+              Run <code class="font-mono-num text-[var(--text-primary)]">seadive.exe ui --setup</code> or press <span class="keycap">F1</span> anytime to configure DPAPI keys &amp; models.
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const switchBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-iface-switch]'));
+  const panels = Array.from(document.querySelectorAll<HTMLElement>('[data-iface-panel]'));
+
+  const ensureWalkthroughLoaded = () => {
+    document.querySelectorAll<HTMLImageElement>('[data-walkthrough-gif]').forEach((img) => {
+      if (img.loading === 'lazy') {
+        img.loading = 'eager';
+      }
+    });
+  };
+
+  switchBtns.forEach((btn) => {
+    const target = btn.getAttribute('data-iface-switch');
+    if (target === 'walkthrough') {
+      btn.addEventListener('pointerenter', ensureWalkthroughLoaded, { once: true });
+      btn.addEventListener('focus', ensureWalkthroughLoaded, { once: true });
+    }
+    btn.addEventListener('click', () => {
+      switchBtns.forEach((b) => {
+        const active = b === btn;
+        b.setAttribute('aria-selected', String(active));
+        b.classList.toggle('bg-[var(--bg-surface)]', active);
+        b.classList.toggle('text-[var(--text-primary)]', active);
+        b.classList.toggle('shadow-sm', active);
+        b.classList.toggle('text-[var(--text-muted)]', !active);
+      });
+      panels.forEach((p) => {
+        const show = p.getAttribute('data-iface-panel') === target;
+        p.classList.toggle('hidden', !show);
+      });
+      if (target === 'walkthrough') {
+        ensureWalkthroughLoaded();
+      }
+    });
+  });
+
+  // Zero-flash stacked crossfade shot selector
+  document.querySelectorAll<HTMLButtonElement>('[data-shot-group]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const group = btn.getAttribute('data-shot-group');
+      const targetIdx = btn.getAttribute('data-shot-target');
+      const src = btn.getAttribute('data-shot-src') || '';
+      const title = btn.getAttribute('data-shot-title') || '';
+      const cap = btn.getAttribute('data-shot-cap') || '';
+
+      document.querySelectorAll<HTMLButtonElement>(`[data-shot-group="${group}"]`).forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('border-[var(--accent)]', active);
+        b.classList.toggle('bg-[var(--accent-soft)]', active);
+        b.classList.toggle('border-[var(--border-subtle)]', !active);
+        b.classList.toggle('bg-[var(--bg-surface)]', !active);
+      });
+
+      document.querySelectorAll<HTMLImageElement>(`[data-shot-img="${group}"]`).forEach((img) => {
+        const active = img.getAttribute('data-shot-index') === targetIdx;
+        img.classList.toggle('opacity-100', active);
+        img.classList.toggle('z-10', active);
+        img.classList.toggle('opacity-0', !active);
+        img.classList.toggle('z-0', !active);
+        img.classList.toggle('pointer-events-none', !active);
+      });
+
+      const heroBtn = document.getElementById(`${group}-hero-btn`);
+      const titleEl = document.getElementById(`${group}-hero-title`);
+      const capEl = document.getElementById(`${group}-hero-cap`);
+      if (heroBtn) {
+        heroBtn.setAttribute('data-lightbox-src', src);
+        heroBtn.setAttribute(
+          'data-lightbox-caption',
+          `${group === 'gui' ? 'seadive-gui.exe' : 'seadive.exe ui'} — ${title}`
+        );
+      }
+      if (titleEl) titleEl.textContent = title;
+      if (capEl) capEl.textContent = cap;
+    });
+  });
+</script>

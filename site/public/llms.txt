@@ -1,0 +1,33 @@
+# llms.txt
+
+> Seadive is a single-process, local-first native Windows computer-use runtime built in Rust. CLI/TUI (`seadive.exe`) and native desktop GUI (`seadive-gui.exe`) share the same in-process session, safety, perception, actuation, CDP browser, voice, and SQLite core.
+
+## Quick facts
+
+- **Repository:** https://github.com/Biki-hacker/seadive
+- **Current version:** v0.1.9 (`Apache-2.0`)
+- **Platform:** Windows 10 (1903+) / Windows 11 x64
+- **Interfaces:** `seadive.exe` (15 CLI subcommands + Ratatui TUI), `seadive-gui.exe` (`eframe`/`egui`, `wgpu` with `glow` fallback)
+- **Safety default:** `confirm` approval mode, BLAKE3-bound fingerprints, protected filesystem paths, loopback-only CDP, no unrestricted shell, `WDA_EXCLUDEFROMCAPTURE` overlays, `Esc×2` stop
+- **Credentials:** DPAPI-encrypted `%APPDATA%\Seadive\keys.dpapi` (no API keys in `config.toml`)
+- **Local voice/vision:** On-demand CPU Moonshine (English-only) + Silero VAD (SHA-256 verified), built-in Windows OCR, optional `OmniParser-icon_detect` INT8 ONNX
+- **Not built yet:** MCP server, macOS/Linux ports, Authenticode signing, realtime live audio/video streaming, password-manager screenshot blackout
+
+## Key files
+
+- [README.md](README.md): Overview, downloads, quick start, CLI/TUI controls, architecture
+- [SKILL.md](SKILL.md): Concise operational instructions for coding agents using Seadive
+- [PRODUCT.md](PRODUCT.md): Feature matrix, 15 CLI commands, numbered product invariants
+- [SECURITY.md](SECURITY.md): Outbound data matrix, local storage/ACLs, OWASP Agentic (`ASI01–ASI10`) mapping, honest limits
+- [DESIGN.md](DESIGN.md): Tactile Swiss design tokens, contrast guarantees, automated token checks
+- [ACCESSIBILITY.md](ACCESSIBILITY.md): Keyboard controls, DPI/motion/UIA support, known limitations
+- [ROADMAP.md](ROADMAP.md): Verified completed work and prioritized next steps
+- [SPEC.md](SPEC.md): Full technical specification
+- [AGENTS.md](AGENTS.md) / [AGENT.md](AGENT.md): Contributor and automated-agent engineering rules
+- [GOVERNANCE.md](GOVERNANCE.md): Review model and maintainer roles
+- [CONTRIBUTING.md](CONTRIBUTING.md): Build, test, and PR checklist
+- [docs/ADR/README.md](docs/ADR/README.md): Architecture Decision Records (ADR-001 to ADR-011)
+- [BENCHMARKS/README.md](BENCHMARKS/README.md): `seadive-bench` v1 model & provider publish report (60 tasks, 8 runs)
+- [BENCHMARKS/TEST_CASES.md](BENCHMARKS/TEST_CASES.md): Complete 60-task `seadive-bench` catalog and deterministic pass criteria
+- [docs/benchmarks/M6-baseline.md](docs/benchmarks/M6-baseline.md): Measured Windows release latency baseline
+- [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md): Current release notes (v0.1.9)

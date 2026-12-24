@@ -1,0 +1,61 @@
+---
+import fs from 'node:fs';
+import path from 'node:path';
+import { PROVIDER_ITEMS } from '../data/seadive';
+
+// Read & inline official provider SVG marks at build time (zero external requests,
+// monochrome marks inherit currentColor cleanly in both Light & Dark themes).
+const readSvg = (file: string, suffix: string) => {
+  const full = path.resolve(process.cwd(), 'src', 'assets', 'providers', `${file}.svg`);
+  let raw = fs.readFileSync(full, 'utf-8');
+  raw = raw.replace(/<title>.*?<\/title>/gi, '');
+  raw = raw.replace(/id="([^"]+)"/g, `id="$1-${suffix}"`);
+  raw = raw.replace(/url\(#([^)]+)\)/g, `url(#$1-${suffix})`);
+  return raw;
+};
+
+const trackA = PROVIDER_ITEMS.map((p) => ({ ...p, svg: readSvg(p.icon, 'a') }));
+const trackB = PROVIDER_ITEMS.map((p) => ({ ...p, svg: readSvg(p.icon, 'b') }));
+---
+
+<section
+  aria-label="Supported AI providers"
+  class="border-y border-[var(--border-subtle)] bg-[var(--bg-canvas)] py-9 sm:py-11 overflow-hidden"
+>
+  <div class="swiss-container mb-6">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5 text-center sm:text-left">
+      <p class="font-mono-num text-[11px] uppercase tracking-[0.12em] text-[var(--text-muted)]">
+        10 Built-in Provider Presets
+      </p>
+      <p class="font-mono-num text-[11.5px] text-[var(--accent)]">
+        + Any custom OpenAI-compatible HTTPS or loopback endpoint
+      </p>
+    </div>
+  </div>
+
+  <!-- Continuous side-to-side infinite logo marquee (seamless 50% loop seam) -->
+  <div class="marquee-viewport">
+    <div class="marquee-track items-center">
+      <div class="marquee-group flex shrink-0 items-center gap-3.5 sm:gap-4 pr-3.5 sm:pr-4">
+        {trackA.map((p) => (
+          <div class="inline-flex shrink-0 items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[var(--text-primary)]">
+            <span class="provider-logo-svg shrink-0" aria-hidden="true" set:html={p.svg} />
+            <span class="text-[14px] font-medium tracking-[-0.01em] whitespace-nowrap">
+              {p.name}
+            </span>
+          </div>
+        ))}
+      </div>
+      <div class="marquee-clone flex shrink-0 items-center gap-3.5 sm:gap-4 pr-3.5 sm:pr-4" aria-hidden="true">
+        {trackB.map((p) => (
+          <div class="inline-flex shrink-0 items-center gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[var(--text-primary)]">
+            <span class="provider-logo-svg shrink-0" aria-hidden="true" set:html={p.svg} />
+            <span class="text-[14px] font-medium tracking-[-0.01em] whitespace-nowrap">
+              {p.name}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>

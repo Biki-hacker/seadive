@@ -1,0 +1,194 @@
+---
+import { APPROVAL_MODES, GLOBAL_HOTKEYS, REPO_URL, SAFETY_PILLARS } from '../data/seadive';
+
+const toneClasses: Record<string, string> = {
+  success: 'border-[var(--success)]/45 bg-[var(--success-soft)] text-[var(--success)]',
+  warning: 'border-[var(--warning)]/45 bg-[var(--warning-soft)] text-[var(--warning)]',
+  info: 'border-[var(--info)]/45 bg-[var(--info-soft)] text-[var(--info)]',
+  error: 'border-[var(--error)]/45 bg-[var(--error-soft)] text-[var(--error)]',
+};
+
+const dotClasses: Record<string, string> = {
+  success: 'bg-[var(--success)]',
+  warning: 'bg-[var(--warning)]',
+  info: 'bg-[var(--info)]',
+  error: 'bg-[var(--error)]',
+};
+---
+
+<section id="safety" class="crosshair-band py-20 sm:py-28 relative bg-[var(--bg-window)]">
+  <div class="swiss-container">
+    <div data-reveal class="max-w-3xl">
+      <div class="index-badge">
+        <span class="index-badge-num">05</span>
+        <span class="index-badge-label">Safety &amp; Privacy</span>
+      </div>
+      <h2 class="mt-4 font-display font-semibold tracking-[-0.04em] leading-[1.02] text-[clamp(2rem,4.6vw,3.5rem)] text-[var(--text-primary)]">
+        Consent by default.<br />
+        <span class="text-[var(--text-muted)]">Enforced in Rust, not prompts.</span>
+      </h2>
+      <p class="mt-5 text-[15.5px] leading-[1.65] text-[var(--text-secondary)] max-w-2xl">
+        Every mode keeps schema validation, protected filesystem boundaries, audit logging, and instant hardware abort active. Pick how tightly you want to supervise each run.
+      </p>
+    </div>
+
+    <!-- Interactive 4-mode switcher -->
+    <div data-reveal class="mt-12 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <div class="lg:col-span-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-3" role="tablist" aria-label="Approval modes">
+        {APPROVAL_MODES.map((m, i) => (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={i === 0 ? 'true' : 'false'}
+            data-mode-btn={m.id}
+            class:list={[
+              'mode-btn flex items-center justify-between gap-3 rounded-xl border p-4 text-left transition-all cursor-pointer',
+              i === 0
+                ? 'border-[var(--accent)]/65 bg-[var(--bg-surface-elevated)] ring-1 ring-[var(--accent)]/25'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/40 hover:bg-[var(--bg-surface)]',
+            ]}
+          >
+            <div class="flex items-center gap-3 min-w-0">
+              <span class:list={['h-2.5 w-2.5 rounded-full shrink-0', dotClasses[m.tone]]}></span>
+              <div class="min-w-0">
+                <p class="font-display font-semibold text-[16px] text-[var(--text-primary)]">{m.name}</p>
+                <p class="font-mono-num text-[11px] text-[var(--text-muted)] truncate">{m.flag}</p>
+              </div>
+            </div>
+            <span class:list={['status-pill shrink-0', toneClasses[m.tone]]}>{m.badge}</span>
+          </button>
+        ))}
+      </div>
+
+      <div class="lg:col-span-7 min-w-0">
+        {APPROVAL_MODES.map((m, i) => (
+          <div
+            data-mode-panel={m.id}
+            class:list={['surface-card p-6 sm:p-8', i === 0 ? 'block' : 'hidden']}
+          >
+            <div class="flex flex-wrap items-center justify-between gap-3 pb-5 border-b border-[var(--border-subtle)]">
+              <span class:list={['status-pill', toneClasses[m.tone]]}>
+                <span class:list={['h-1.5 w-1.5 rounded-full', dotClasses[m.tone]]}></span>
+                {m.name} · {m.badge}
+              </span>
+              <code class="font-mono-num text-[12px] text-[var(--text-muted)]">{m.flag}</code>
+            </div>
+
+            <p class="mt-5 text-[16px] font-medium leading-relaxed text-[var(--text-primary)]">
+              {m.summary}
+            </p>
+
+            <!-- Action policy matrix -->
+            <div class="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {[
+                { label: 'Read / UIA', val: m.matrix.read },
+                { label: 'UI / Browser', val: m.matrix.ui },
+                { label: 'Filesystem', val: m.matrix.fs },
+                { label: 'Processes', val: m.matrix.proc },
+              ].map((cell) => (
+                <div class="recessed-well p-3">
+                  <p class="font-mono-num text-[10px] uppercase tracking-wider text-[var(--text-muted)]">{cell.label}</p>
+                  <p class="mt-1 font-mono-num text-[13px] font-semibold text-[var(--text-primary)]">{cell.val}</p>
+                </div>
+              ))}
+            </div>
+
+            <ul class="mt-6 space-y-2.5">
+              {m.details.map((d) => (
+                <li class="flex items-start gap-2.5 text-[14px] text-[var(--text-secondary)]">
+                  <svg class="w-4 h-4 mt-0.5 shrink-0 text-[var(--accent)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20 6 9 17l-5-5"></path>
+                  </svg>
+                  <span>{d}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))}
+      </div>
+    </div>
+
+    <!-- Debloated 4-pillar hairline commitment strip (replaces 12-card wall) -->
+    <div data-reveal class="mt-14 pt-10 border-t border-[var(--border-subtle)]">
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-x-8 gap-y-7">
+        {SAFETY_PILLARS.map((p, idx) => (
+          <div class="flex flex-col">
+            <span class="font-mono-num text-[11px] text-[var(--accent)] tracking-[0.1em]">
+              0{idx + 1}
+            </span>
+            <h3 class="mt-2 font-display font-semibold text-[16px] tracking-tight text-[var(--text-primary)]">
+              {p.title}
+            </h3>
+            <p class="mt-1.5 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+              {p.body}
+            </p>
+          </div>
+        ))}
+      </div>
+
+      <div class="mt-8 flex flex-wrap items-center justify-between gap-4">
+        <a
+          href={`${REPO_URL}/blob/main/SECURITY.md`}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="inline-flex items-center gap-1.5 font-mono-num text-[12px] text-[var(--accent)] hover:underline underline-offset-4"
+        >
+          <span>Full threat model &amp; numbered invariants in SECURITY.md</span>
+          <span aria-hidden="true">→</span>
+        </a>
+        <a
+          href={`${REPO_URL}/blob/main/PRODUCT.md`}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-mono-num text-[12px] text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+        >
+          PRODUCT.md →
+        </a>
+      </div>
+    </div>
+
+    <!-- Compact Global Hotkeys strip -->
+    <div data-reveal class="mt-12 surface-card p-5 sm:p-6">
+      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-4 border-b border-[var(--border-subtle)]">
+        <h3 class="font-display font-semibold text-[15px] text-[var(--text-primary)]">
+          Global Override Hotkeys
+        </h3>
+        <span class="font-mono-num text-[11px] text-[var(--text-muted)]">Work while unfocused or minimized</span>
+      </div>
+      <div class="mt-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+        {GLOBAL_HOTKEYS.map((hk) => (
+          <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-3.5 py-2.5 min-w-0">
+            <span class="text-[12.5px] leading-snug text-[var(--text-secondary)] min-w-0 flex-1">{hk.action}</span>
+            <span class="flex items-center gap-1 shrink-0">
+              {hk.keys.map((k) => <kbd class="keycap">{k}</kbd>)}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const modeBtns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mode-btn]'));
+  const modePanels = Array.from(document.querySelectorAll<HTMLElement>('[data-mode-panel]'));
+
+  modeBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-mode-btn');
+      modeBtns.forEach((b) => {
+        const active = b === btn;
+        b.setAttribute('aria-selected', String(active));
+        b.classList.toggle('border-[var(--accent)]/65', active);
+        b.classList.toggle('bg-[var(--bg-surface-elevated)]', active);
+        b.classList.toggle('ring-1', active);
+        b.classList.toggle('ring-[var(--accent)]/25', active);
+        b.classList.toggle('border-[var(--border-subtle)]', !active);
+        b.classList.toggle('bg-[var(--bg-surface)]/40', !active);
+      });
+      modePanels.forEach((p) => {
+        p.classList.toggle('hidden', p.getAttribute('data-mode-panel') !== id);
+      });
+    });
+  });
+</script>

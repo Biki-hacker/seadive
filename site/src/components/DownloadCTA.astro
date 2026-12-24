@@ -1,0 +1,95 @@
+---
+import { CURRENT_VERSION, RELEASE_ASSETS, RELEASES_LATEST_URL, REPO_URL } from '../data/seadive';
+
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+---
+
+<section id="download" class="crosshair-band relative overflow-hidden bg-[var(--bg-window)]">
+  <!-- Subtle halftone dot-wave terrain strip (Oberon inspired) -->
+  <div class="dot-wave-strip" aria-hidden="true"></div>
+
+  <div class="swiss-container relative z-10 pb-24 sm:pb-32 pt-6 sm:pt-10">
+    <div data-reveal class="max-w-3xl mx-auto text-center">
+      <img
+        src={`${base}assets/seadive-logo.webp`}
+        alt="Seadive sailboat emblem"
+        width="80"
+        height="80"
+        loading="lazy"
+        class="mx-auto rounded-2xl border border-[var(--border-subtle)] shadow-lg mb-6"
+      />
+      <h2 class="font-display font-semibold tracking-[-0.04em] leading-[0.98] text-[clamp(2.45rem,5.4vw,4.35rem)] text-[var(--text-primary)]">
+        Ready to <span class="font-editorial text-[0.99em] text-[var(--accent)]">dive</span> in?
+      </h2>
+      <p class="mt-4 text-[16px] leading-[1.6] text-[var(--text-secondary)]">
+        Download release <span data-release-tag class="font-mono-num text-[var(--text-primary)]">{CURRENT_VERSION}</span> — no Rust toolchain required. Start with <code class="font-mono-num text-[var(--text-primary)]">--dry-run</code> and keep the default Confirm safety mode.
+      </p>
+    </div>
+
+    <!-- 4 Release cards (previous standalone rounded card style) -->
+    <div data-reveal class="mt-14 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      {RELEASE_ASSETS.map((asset, i) => (
+        <a
+          href={asset.url}
+          data-release-asset={asset.name}
+          class:list={[
+            'group flex flex-col justify-between rounded-2xl border p-6 transition-all duration-300 hover:-translate-y-1',
+            i === 0
+              ? 'border-[var(--accent)]/60 bg-[var(--accent-soft)] hover:border-[var(--accent)]'
+              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]',
+          ]}
+        >
+          <div>
+            <div class="flex items-center justify-between gap-2">
+              <span class:list={[
+                'font-mono-num text-[10.5px] uppercase tracking-wider px-2 py-0.5 rounded-md',
+                i === 0
+                  ? 'bg-[var(--accent)] text-[var(--text-on-accent)] font-semibold'
+                  : 'bg-[var(--bg-recessed)] text-[var(--text-muted)]',
+              ]}>
+                {asset.badge}
+              </span>
+              <svg class="w-4 h-4 text-[var(--text-muted)] transition-transform duration-300 group-hover:translate-y-0.5 group-hover:text-[var(--accent)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12m0 0-4-4m4 4 4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
+              </svg>
+            </div>
+            <h3 class="mt-5 font-display font-semibold text-[18px] text-[var(--text-primary)]">
+              {asset.label}
+            </h3>
+            <p class="mt-1 font-mono-num text-[12px] text-[var(--accent)]">
+              {asset.name}
+            </p>
+            <p class="mt-3 text-[13px] leading-relaxed text-[var(--text-secondary)]">
+              {asset.desc}
+            </p>
+          </div>
+          <p class="mt-6 font-mono-num text-[11.5px] font-medium text-[var(--text-primary)] group-hover:text-[var(--accent)] transition-colors">
+            Download →
+          </p>
+        </a>
+      ))}
+    </div>
+
+    <!-- Verification & SmartScreen note -->
+    <div data-reveal class="mt-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4">
+      <div class="max-w-3xl">
+        <p class="font-mono-num text-[10.5px] uppercase tracking-[0.11em] text-[var(--warning)]">
+          Code Signing Notice
+        </p>
+        <p class="mt-1.5 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+          Windows Authenticode signing is in progress. Verify your download against <a href={`${RELEASES_LATEST_URL}/download/SHA256SUMS.txt`} data-release-asset="SHA256SUMS.txt" class="underline underline-offset-4 text-[var(--text-primary)] hover:text-[var(--accent)]">SHA256SUMS.txt</a>; if SmartScreen prompts, click <strong>More info → Run anyway</strong> after confirming the hash.
+        </p>
+      </div>
+      <a
+        href={`${REPO_URL}/blob/main/ROADMAP.md`}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="btn-secondary shrink-0 text-[13px] py-2.5 px-4"
+      >
+        Roadmap (MCP, Linux, macOS)
+      </a>
+    </div>
+  </div>
+</section>

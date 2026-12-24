@@ -1,0 +1,136 @@
+---
+import { ARCH_LAYERS, QUICKSTART_TABS, REPO_URL } from '../data/seadive';
+---
+
+<section id="architecture" class="crosshair-band py-20 sm:py-28 bg-[var(--bg-canvas)] border-y border-[var(--border-subtle)]">
+  <div class="swiss-container">
+    <div data-reveal class="max-w-3xl">
+      <div class="index-badge">
+        <span class="index-badge-num">06</span>
+        <span class="index-badge-label">Architecture &amp; Quick Start</span>
+      </div>
+      <h2 class="mt-4 font-display font-semibold tracking-[-0.04em] leading-[1.02] text-[clamp(2rem,4.6vw,3.5rem)] text-[var(--text-primary)]">
+        Single-process modular Rust.<br />
+        <span class="text-[var(--text-muted)]">Zero daemon overhead.</span>
+      </h2>
+      <p class="mt-5 text-[15.5px] leading-[1.65] text-[var(--text-secondary)] max-w-2xl">
+        No background automation server, no Electron shell, no mandatory database service. Both executables compile from one workspace and link <code class="font-mono-num text-[var(--text-primary)]">seadive-session</code> in-process.
+      </p>
+    </div>
+
+    <!-- Interactive Quick Start PowerShell -->
+    <div data-reveal class="mt-12 surface-card overflow-hidden max-w-full min-w-0">
+      <div class="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5 bg-[var(--bg-surface-elevated)]/40 min-w-0">
+        <div class="flex gap-1 overflow-x-auto no-scrollbar min-w-0 flex-1" role="tablist" aria-label="Quick start steps">
+          {QUICKSTART_TABS.map((tab, i) => (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={i === 0 ? 'true' : 'false'}
+              data-qs-tab={tab.id}
+              class:list={[
+                'qs-tab shrink-0 rounded-lg px-2.5 sm:px-3 py-1.5 font-mono-num text-[11px] sm:text-[11.5px] transition-colors cursor-pointer whitespace-nowrap',
+                i === 0
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+              ]}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          id="qs-copy-btn"
+          data-copy-target="qs-code-verify"
+          class="shrink-0 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono-num text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+        >
+          Copy
+        </button>
+      </div>
+
+      <div class="bg-[var(--bg-recessed)] p-4 sm:p-6 min-w-0 overflow-hidden">
+        {QUICKSTART_TABS.map((tab, i) => (
+          <pre
+            id={`qs-code-${tab.id}`}
+            data-qs-panel={tab.id}
+            class:list={[
+              'w-full max-w-full overflow-x-auto font-mono-num text-[12px] sm:text-[13px] leading-[1.75] text-[var(--text-primary)]',
+              i === 0 ? 'block' : 'hidden',
+            ]}
+          ><code>{tab.code}</code></pre>
+        ))}
+      </div>
+    </div>
+
+    <!-- Debloated 4-layer architecture stack (replaces 16-card crate wall) -->
+    <div data-reveal class="mt-12 surface-card overflow-hidden">
+      <div class="flex flex-wrap items-baseline justify-between gap-2 px-5 sm:px-6 py-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]/40">
+        <h3 class="font-display font-semibold text-[15px] text-[var(--text-primary)]">
+          Workspace Layer Stack
+        </h3>
+        <a
+          href={`${REPO_URL}/blob/main/docs/ADR/README.md`}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-mono-num text-[11.5px] text-[var(--accent)] hover:underline underline-offset-4"
+        >
+          16 crates · ADRs →
+        </a>
+      </div>
+
+      <div class="divide-y divide-[var(--border-subtle)]">
+        {ARCH_LAYERS.map((layer) => (
+          <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 px-5 sm:px-6 py-5 items-center hover:bg-[var(--bg-surface-elevated)]/30 transition-colors">
+            <div class="lg:col-span-5 flex items-start gap-3.5 min-w-0">
+              <span class="font-mono-num text-[11px] font-semibold text-[var(--accent)] mt-1 shrink-0">
+                {layer.index}
+              </span>
+              <div class="min-w-0">
+                <p class="font-display font-semibold text-[15.5px] text-[var(--text-primary)]">
+                  {layer.name}
+                </p>
+                <p class="mt-0.5 text-[13px] leading-snug text-[var(--text-secondary)]">
+                  {layer.summary}
+                </p>
+              </div>
+            </div>
+            <div class="lg:col-span-7 flex flex-wrap gap-1.5 lg:justify-end">
+              {layer.crates.map((crate) => (
+                <code class="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-recessed)] px-2.5 py-1 font-mono-num text-[11.5px] text-[var(--text-secondary)]">
+                  {crate}
+                </code>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const qsTabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-qs-tab]'));
+  const qsPanels = Array.from(document.querySelectorAll<HTMLElement>('[data-qs-panel]'));
+  const copyBtn = document.getElementById('qs-copy-btn');
+
+  qsTabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const id = tab.getAttribute('data-qs-tab');
+      qsTabs.forEach((t) => {
+        const active = t === tab;
+        t.setAttribute('aria-selected', String(active));
+        t.classList.toggle('bg-[var(--accent-soft)]', active);
+        t.classList.toggle('text-[var(--accent)]', active);
+        t.classList.toggle('font-semibold', active);
+        t.classList.toggle('text-[var(--text-muted)]', !active);
+      });
+      qsPanels.forEach((p) => {
+        p.classList.toggle('hidden', p.getAttribute('data-qs-panel') !== id);
+      });
+      if (copyBtn && id) {
+        copyBtn.setAttribute('data-copy-target', `qs-code-${id}`);
+      }
+    });
+  });
+</script>

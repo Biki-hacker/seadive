@@ -1,0 +1,96 @@
+---
+import { VOICE_COMPARISON } from '../data/seadive';
+---
+
+<section class="crosshair-band py-24 sm:py-32 bg-[var(--bg-canvas)] border-y border-[var(--border-subtle)]">
+  <div class="swiss-container">
+    <div data-reveal class="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-start">
+      <!-- Left copy -->
+      <div class="lg:col-span-5">
+        <div class="index-badge">
+          <span class="index-badge-num">04</span>
+          <span class="index-badge-label">Local CPU Voice</span>
+        </div>
+        <h2 class="mt-4 font-display font-semibold tracking-[-0.04em] leading-[1.03] text-[clamp(2rem,4vw,3.1rem)] text-[var(--text-primary)]">
+          Speak naturally.<br />
+          <span class="text-[var(--text-muted)]">Audio never leaves your PC.</span>
+        </h2>
+        <p class="mt-5 text-[15.5px] leading-[1.65] text-[var(--text-secondary)]">
+          Optional on-demand <strong>Moonshine Medium Streaming (en)</strong> paired with <strong>Silero VAD</strong> delivers true 50 Hz streaming transcription with linear compute — zero 30-second padding chunks and zero GPU requirement.
+        </p>
+
+        <div class="mt-8 grid grid-cols-2 gap-4">
+          <div class="surface-card p-4">
+            <p class="font-mono-num text-[22px] font-semibold text-[var(--accent)]">513 ms</p>
+            <p class="mt-1 font-mono-num text-[11px] uppercase tracking-wider text-[var(--text-muted)]">Post-speech finish</p>
+          </div>
+          <div class="surface-card p-4">
+            <p class="font-mono-num text-[22px] font-semibold text-[var(--text-primary)]">138 µs</p>
+            <p class="mt-1 font-mono-num text-[11px] uppercase tracking-wider text-[var(--text-muted)]">Silero VAD frame</p>
+          </div>
+          <div class="surface-card p-4">
+            <p class="font-mono-num text-[22px] font-semibold text-[var(--text-primary)]">0.094</p>
+            <p class="mt-1 font-mono-num text-[11px] uppercase tracking-wider text-[var(--text-muted)]">Real-time factor</p>
+          </div>
+          <div class="surface-card p-4">
+            <p class="font-mono-num text-[22px] font-semibold text-[var(--success)]">0.00%</p>
+            <p class="mt-1 font-mono-num text-[11px] uppercase tracking-wider text-[var(--text-muted)]">Idle CPU</p>
+          </div>
+        </div>
+
+        <p class="mt-5 text-[12.5px] leading-relaxed text-[var(--text-muted)]">
+          Tuned for Intel hybrid (P+E) and AMD Zen / X3D CPUs via <code class="font-mono-num text-[var(--text-secondary)]">GetSystemCpuSetInformation</code> LLC-domain thread pinning, MMCSS audio priority, and adaptive <code class="font-mono-num text-[var(--text-secondary)]">hw_profile.json</code> tiering.
+        </p>
+      </div>
+
+      <!-- Right comparison table -->
+      <div class="lg:col-span-7">
+        <div class="surface-card overflow-hidden">
+          <div class="flex items-center justify-between gap-2 px-6 py-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-elevated)]/40">
+            <h3 class="font-display font-semibold text-[15px] text-[var(--text-primary)]">
+              Published English ASR Comparison
+            </h3>
+            <span class="font-mono-num text-[11px] text-[var(--text-muted)]">Open ASR / model cards</span>
+          </div>
+
+          <div class="overflow-x-auto">
+            <table class="w-full text-left border-collapse">
+              <thead>
+                <tr class="border-b border-[var(--border-subtle)] font-mono-num text-[11px] uppercase tracking-wider text-[var(--text-muted)]">
+                  <th class="px-6 py-3.5 font-medium">Model</th>
+                  <th class="px-4 py-3.5 font-medium text-right">Params</th>
+                  <th class="px-4 py-3.5 font-medium text-right">Download</th>
+                  <th class="px-6 py-3.5 font-medium text-right">Avg WER</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[var(--border-subtle)] text-[13.5px]">
+                {VOICE_COMPARISON.map((row) => (
+                  <tr class={row.highlight ? 'bg-[var(--accent-soft)]' : ''}>
+                    <td class="px-6 py-4">
+                      <div class="flex items-center gap-2">
+                        {row.highlight && <span class="h-1.5 w-1.5 rounded-full bg-[var(--accent)] shrink-0"></span>}
+                        <span class:list={['font-medium', row.highlight ? 'text-[var(--text-primary)] font-semibold' : 'text-[var(--text-secondary)]']}>
+                          {row.model}
+                        </span>
+                      </div>
+                      <p class="mt-0.5 font-mono-num text-[11px] text-[var(--text-muted)]">{row.arch}</p>
+                    </td>
+                    <td class="px-4 py-4 text-right font-mono-num text-[var(--text-secondary)] whitespace-nowrap">{row.params}</td>
+                    <td class="px-4 py-4 text-right font-mono-num text-[var(--text-secondary)] whitespace-nowrap">{row.disk}</td>
+                    <td class:list={['px-6 py-4 text-right font-mono-num font-semibold whitespace-nowrap', row.highlight ? 'text-[var(--accent)]' : 'text-[var(--text-primary)]']}>
+                      {row.wer}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <p class="mt-4 font-mono-num text-[11.5px] text-[var(--text-muted)]">
+          Optional models are never bundled in the core executable. Download only if you enable Voice (<span class="keycap">F2</span> push-to-talk · <span class="keycap">F7</span> hands-free).
+        </p>
+      </div>
+    </div>
+  </div>
+</section>

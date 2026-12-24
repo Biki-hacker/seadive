@@ -1,0 +1,206 @@
+---
+import { PIPELINE_STAGES } from '../data/seadive';
+---
+
+<section id="pipeline" class="crosshair-band py-24 sm:py-32 relative border-t border-[var(--border-subtle)] bg-[var(--bg-window)]">
+  <div class="swiss-container">
+    <!-- Section header -->
+    <div data-reveal class="max-w-3xl">
+      <div class="index-badge">
+        <span class="index-badge-num">01</span>
+        <span class="index-badge-label">The Execution Loop</span>
+      </div>
+      <h2 class="mt-4 font-display font-semibold tracking-[-0.04em] leading-[1.02] text-[clamp(2.2rem,4.6vw,3.6rem)] text-[var(--text-primary)]">
+        Structured, <span class="font-editorial text-[0.99em] text-[var(--accent)]">verified</span> control.<br />
+        <span class="text-[var(--text-muted)]">Never a blind chatbot loop.</span>
+      </h2>
+      <p class="mt-5 text-[16px] leading-[1.65] text-[var(--text-secondary)] max-w-2xl">
+        Every task runs inside a single native Rust process shared by the GUI and CLI/TUI. Seadive observes state deterministically, caches prompts aggressively, validates every untrusted step locally, and tears down event hooks on completion.
+      </p>
+    </div>
+
+    <!-- Interactive 5-stage Swiss selector + stage card -->
+    <div data-reveal class="mt-14 grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <!-- Vertical Timeline Selector -->
+      <div
+        role="tablist"
+        aria-label="Execution loop stages"
+        class="lg:col-span-4 flex flex-col relative"
+      >
+        <div
+          aria-hidden="true"
+          class="hidden lg:block absolute left-[22px] top-7 bottom-7 w-px bg-[var(--border-subtle)]"
+        ></div>
+
+        {PIPELINE_STAGES.map((stage, i) => (
+          <button
+            type="button"
+            role="tab"
+            id={`pipe-tab-${stage.step}`}
+            aria-selected={i === 0 ? 'true' : 'false'}
+            aria-controls={`pipe-panel-${stage.step}`}
+            data-pipe-tab={i}
+            class:list={[
+              'pipe-tab group relative flex items-center gap-4 rounded-xl px-3.5 py-4 text-left transition-all cursor-pointer border',
+              i === 0
+                ? 'bg-[var(--bg-surface)] border-[var(--border-strong)]'
+                : 'border-transparent hover:bg-[var(--bg-surface)]/50',
+            ]}
+          >
+            <span
+              class:list={[
+                'pipe-dot relative z-10 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border font-mono-num text-[12px] font-semibold transition-colors',
+                i === 0
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-window)] text-[var(--text-muted)] group-hover:border-[var(--border-strong)]',
+              ]}
+            >
+              {stage.step}
+            </span>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-display font-semibold text-[16px] text-[var(--text-primary)]">
+                  {stage.name}
+                </span>
+                <span class="font-mono-num text-[11px] text-[var(--text-muted)]">
+                  {stage.latency}
+                </span>
+              </div>
+              <p class="mt-0.5 font-mono-num text-[10.5px] tracking-[0.09em] uppercase text-[var(--text-muted)]">
+                {stage.tag}
+              </p>
+            </div>
+          </button>
+        ))}
+      </div>
+
+      <!-- Active Stage Detail Card -->
+      <div class="lg:col-span-8">
+        {PIPELINE_STAGES.map((stage, i) => (
+          <div
+            role="tabpanel"
+            id={`pipe-panel-${stage.step}`}
+            aria-labelledby={`pipe-tab-${stage.step}`}
+            data-pipe-panel={i}
+            class:list={[
+              'pipe-panel surface-card p-6 sm:p-9',
+              i === 0 ? 'block' : 'hidden',
+            ]}
+          >
+            <div class="flex flex-wrap items-center justify-between gap-3 pb-6 border-b border-[var(--border-subtle)]">
+              <div class="flex items-center gap-2.5">
+                <span class="status-pill border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)]">
+                  Stage {stage.step} · {stage.tag}
+                </span>
+              </div>
+              <span class="font-mono-num text-[12px] text-[var(--text-muted)]">
+                {stage.latency}
+              </span>
+            </div>
+
+            <h3 class="mt-6 font-display font-semibold tracking-[-0.03em] text-[clamp(1.5rem,2.6vw,2.15rem)] leading-[1.12] text-[var(--text-primary)]">
+              {stage.headline}
+            </h3>
+
+            <p class="mt-4 text-[15.5px] leading-[1.68] text-[var(--text-secondary)]">
+              {stage.body}
+            </p>
+
+            <!-- Feature chips -->
+            <div class="mt-6 flex flex-wrap gap-2">
+              {stage.chips.map((chip) => (
+                <span class="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 font-mono-num text-[11.5px] text-[var(--text-secondary)]">
+                  {chip}
+                </span>
+              ))}
+            </div>
+
+            <!-- Execution trace well -->
+            <div class="mt-7 recessed-well overflow-hidden">
+              <div class="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2 font-mono-num text-[11px] text-[var(--text-muted)]">
+                <span>seadive-runtime · trace illustration</span>
+                <span class="text-[var(--success)]">● deterministic</span>
+              </div>
+              <pre class="p-4 overflow-x-auto font-mono-num text-[12.5px] leading-[1.7] text-[var(--text-primary)]"><code>{stage.code}</code></pre>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+
+    <!-- Why turn-based comparison callout -->
+    <div data-reveal class="mt-12 grid grid-cols-1 md:grid-cols-3 gap-5">
+      <div class="surface-card p-6">
+        <p class="font-mono-num text-[11px] uppercase tracking-[0.11em] text-[var(--accent)]">Turn-Based vs Streaming</p>
+        <p class="mt-2.5 font-display font-semibold text-[22px] tracking-tight text-[var(--text-primary)]">
+          $0.25 <span class="text-[var(--text-muted)] font-normal text-[14px]">for 60 tasks</span>
+        </p>
+        <p class="mt-2 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+          Continuous audio/video streaming bills during silence (~$0.63–$3.08/hr Gemini Live, ~$1.33/hr OpenAI Realtime). Seadive's cached turn loop ran the entire 60-task suite for $0.2511 Clean / $0.2604 STT.
+        </p>
+      </div>
+      <div class="surface-card p-6">
+        <p class="font-mono-num text-[11px] uppercase tracking-[0.11em] text-[var(--accent)]">Screenshot Gating</p>
+        <p class="mt-2.5 font-display font-semibold text-[22px] tracking-tight text-[var(--text-primary)]">
+          61.4%–64.9% <span class="text-[var(--text-muted)] font-normal text-[14px]">skipped</span>
+        </p>
+        <p class="mt-2 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+          Anchored UIA/DOM diffs and unchanged-frame gating eliminate redundant image payloads while keeping pixel-accurate look_at_region crops ready when visual detail matters.
+        </p>
+      </div>
+      <div class="surface-card p-6">
+        <p class="font-mono-num text-[11px] uppercase tracking-[0.11em] text-[var(--accent)]">Zero-Cost Fast Paths</p>
+        <p class="mt-2.5 font-display font-semibold text-[22px] tracking-tight text-[var(--text-primary)]">
+          0 LLM calls <span class="text-[var(--text-muted)] font-normal text-[14px]">when obvious</span>
+        </p>
+        <p class="mt-2 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+          Deterministic FastPathIntent rules handle window controls, known folders, overlay clears, web search, and system shortcuts directly in Rust before ever contacting a provider.
+        </p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  import gsap from 'gsap';
+
+  const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-pipe-tab]'));
+  const panels = Array.from(document.querySelectorAll<HTMLElement>('[data-pipe-panel]'));
+  const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  const activate = (idx: number) => {
+    tabs.forEach((tab, i) => {
+      const active = i === idx;
+      tab.setAttribute('aria-selected', String(active));
+      tab.classList.toggle('bg-[var(--bg-surface)]', active);
+      tab.classList.toggle('border-[var(--border-strong)]', active);
+      tab.classList.toggle('border-transparent', !active);
+      const dot = tab.querySelector('.pipe-dot');
+      if (dot) {
+        dot.classList.toggle('border-[var(--accent)]', active);
+        dot.classList.toggle('bg-[var(--accent-soft)]', active);
+        dot.classList.toggle('text-[var(--accent)]', active);
+        dot.classList.toggle('border-[var(--border-subtle)]', !active);
+        dot.classList.toggle('bg-[var(--bg-window)]', !active);
+        dot.classList.toggle('text-[var(--text-muted)]', !active);
+      }
+    });
+
+    panels.forEach((panel, i) => {
+      if (i === idx) {
+        panel.classList.remove('hidden');
+        panel.classList.add('block');
+        if (!prefersReduced) {
+          gsap.fromTo(panel, { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.38, ease: 'power2.out' });
+        }
+      } else {
+        panel.classList.add('hidden');
+        panel.classList.remove('block');
+      }
+    });
+  };
+
+  tabs.forEach((tab, i) => {
+    tab.addEventListener('click', () => activate(i));
+  });
+</script>

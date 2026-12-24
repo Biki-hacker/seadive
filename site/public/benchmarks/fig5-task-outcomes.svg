@@ -1,0 +1,430 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="720" viewBox="0 0 1000 720" role="img" aria-label="All 60 full-suite tasks across both models and prompt tracks">
+<rect x="0.5" y="0.5" width="999" height="719" rx="6" fill="#FAF9F5" stroke="#E4DFD5" stroke-width="1"/>
+<text x="48" y="42" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" font-weight="600" fill="#6D6B63">FIGURE 5 · PER-TASK OUTCOME MATRIX</text>
+<text x="48" y="70" font-family="Georgia, 'Iowan Old Style', 'Times New Roman', serif" font-size="22" font-weight="400" fill="#171715">All 60 full-suite tasks across both models and prompt tracks</text>
+<text x="48" y="92" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="12.5" fill="#6D6B63">Colored square = strict pass · Pale square = fail. 19 tasks passed all 4 runs; 10 tasks failed all 4.</text>
+<rect x="48" y="114" width="10" height="10" fill="#0F6E75"/>
+<text x="63" y="123" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#3C3C37">DC · DS Clean</text>
+<rect x="166" y="114" width="10" height="10" fill="#78B2B5"/>
+<text x="181" y="123" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#3C3C37">DS · DS STT</text>
+<rect x="272" y="114" width="10" height="10" fill="#C96442"/>
+<text x="287" y="123" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#3C3C37">GC · GM Clean</text>
+<rect x="390" y="114" width="10" height="10" fill="#E3A994"/>
+<text x="405" y="123" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#3C3C37">GS · GM STT</text>
+<rect x="496" y="114" width="10" height="10" fill="#ECE8DF"/>
+<text x="511" y="123" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11" fill="#3C3C37">Fail</text>
+<text x="48" y="148" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#171715">Finance &amp; Ops</text>
+<text x="416" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DC</text>
+<text x="434" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DS</text>
+<text x="452" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GC</text>
+<text x="470" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GS</text>
+<line x1="48" y1="154" x2="480" y2="154" stroke="#C9C3B6" stroke-width="1"/>
+<text x="48" y="169.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="68" y="169.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-01-q3-actual-total</text>
+<rect x="410" y="160.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="160.5" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="160.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="160.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="183.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="68" y="183.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-02-tax-json-extract</text>
+<rect x="410" y="174.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="174.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="174.7" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="174.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="197.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="197.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-03-filter-overdue-invoices</text>
+<rect x="410" y="188.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="188.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="188.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="188.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="211.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="211.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-04-expense-consolidate</text>
+<rect x="410" y="203.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="203.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="203.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="203.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="225.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="225.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-05-sqlite-vendor-audit</text>
+<rect x="410" y="217.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="217.3" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="217.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="217.3" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="240.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="240.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-06-ledger-reconcile-report</text>
+<rect x="410" y="231.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="428" y="231.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="231.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="231.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="254.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="254.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-07-iframe-approve-audit</text>
+<rect x="410" y="245.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="245.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="245.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="245.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="268.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="268.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-08-csv-to-notepad-summary</text>
+<rect x="410" y="259.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="259.9" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="259.9" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="259.9" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="282.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="282.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-09-live-currency-ref</text>
+<text x="400" y="282.6" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="274.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="274.1" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="274.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="274.1" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="296.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="68" y="296.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">fin-10-multi-source-recon</text>
+<rect x="410" y="288.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="428" y="288.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="288.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="288.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="148" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#171715">Dev &amp; DevOps</text>
+<text x="888" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DC</text>
+<text x="906" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DS</text>
+<text x="924" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GC</text>
+<text x="942" y="148" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GS</text>
+<line x1="520" y1="154" x2="952" y2="154" stroke="#C9C3B6" stroke-width="1"/>
+<text x="520" y="169.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="540" y="169.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-01-toml-port-update</text>
+<rect x="882" y="160.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="160.5" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="160.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="160.5" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="183.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="540" y="183.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-02-env-json-patch</text>
+<rect x="882" y="174.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="174.7" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="174.7" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="174.7" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="197.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="197.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-03-log-error-triage</text>
+<rect x="882" y="188.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="188.9" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="188.9" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="188.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="211.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="211.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-04-git-conventional-commit</text>
+<rect x="882" y="203.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="203.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="203.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="203.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="225.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="225.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-05-env-secret-redact</text>
+<rect x="882" y="217.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="217.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="217.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="217.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="240.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="240.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-06-crm-bug-to-git-fix</text>
+<rect x="882" y="231.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="231.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="231.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="231.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="254.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="254.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-07-logs-incident-kanban</text>
+<rect x="882" y="245.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="245.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="245.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="245.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="268.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="268.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-08-live-mdn-status</text>
+<text x="872" y="268.4" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="882" y="259.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="259.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="259.9" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="259.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="282.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="540" y="282.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-09-live-github-license</text>
+<text x="872" y="282.6" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="882" y="274.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="274.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="274.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="274.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="296.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="540" y="296.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">dev-10-full-bug-pipeline</text>
+<rect x="882" y="288.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="288.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="288.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="288.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="324" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#171715">Web Browser</text>
+<text x="416" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DC</text>
+<text x="434" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DS</text>
+<text x="452" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GC</text>
+<text x="470" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GS</text>
+<line x1="48" y1="330" x2="480" y2="330" stroke="#C9C3B6" stroke-width="1"/>
+<text x="48" y="345.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="68" y="345.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-01-shop-filter-budget</text>
+<rect x="410" y="336.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="336.5" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="336.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="336.5" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="359.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="68" y="359.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-02-live-wiki-capital</text>
+<text x="400" y="359.2" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="350.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="428" y="350.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="350.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="350.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="373.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="373.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-03-shadow-dom-ticket</text>
+<rect x="410" y="364.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="364.9" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="364.9" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="364.9" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="387.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="387.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-04-ledger-export-save</text>
+<rect x="410" y="379.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="379.1" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="379.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="379.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="401.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="401.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-05-live-mdn-flex</text>
+<text x="400" y="401.8" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="393.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="393.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="393.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="393.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="416.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="416.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-06-mail-promo-shop-checkout</text>
+<rect x="410" y="407.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="428" y="407.5" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="407.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="407.5" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="430.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="430.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-07-live-wiki-compare</text>
+<text x="400" y="430.2" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="421.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="428" y="421.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="421.7" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="421.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="444.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="444.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-08-live-rfc-lookup</text>
+<text x="400" y="444.4" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="435.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="435.9" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="435.9" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="435.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="458.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="68" y="458.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-09-live-multi-docs-synth</text>
+<text x="400" y="458.6" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="450.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="450.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="450.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="450.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="472.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="68" y="472.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">web-10-live-github-tokio-check</text>
+<text x="400" y="472.8" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="464.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="464.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="464.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="464.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="324" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#171715">Windows Native</text>
+<text x="888" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DC</text>
+<text x="906" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DS</text>
+<text x="924" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GC</text>
+<text x="942" y="324" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GS</text>
+<line x1="520" y1="330" x2="952" y2="330" stroke="#C9C3B6" stroke-width="1"/>
+<text x="520" y="345.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="540" y="345.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-01-clipboard-copy-token</text>
+<rect x="882" y="336.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="336.5" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="336.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="336.5" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="359.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="540" y="359.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-02-notepad-append-note</text>
+<rect x="882" y="350.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="350.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="350.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="350.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="373.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="373.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-03-content-based-sort</text>
+<rect x="882" y="364.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="364.9" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="364.9" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="364.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="387.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="387.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-04-two-window-copy-merge</text>
+<rect x="882" y="379.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="379.1" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="379.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="379.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="401.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="401.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-05-mspaint-annotate-save</text>
+<rect x="882" y="393.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="393.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="393.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="393.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="416.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="416.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-06-dedupe-sort-to-clipboard</text>
+<rect x="882" y="407.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="407.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="407.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="407.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="430.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="430.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-07-asset-manifest-organize</text>
+<rect x="882" y="421.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="421.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="421.7" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="421.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="444.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="444.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-08-diagram-circle-target</text>
+<rect x="882" y="435.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="435.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="435.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="435.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="458.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="540" y="458.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-09-window-transform-close</text>
+<rect x="882" y="450.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="450.1" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="450.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="450.1" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="472.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="540" y="472.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">win-10-archive-reorg-checksum</text>
+<rect x="882" y="464.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="464.3" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="464.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="464.3" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="500" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#171715">Admin &amp; Comms</text>
+<text x="416" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DC</text>
+<text x="434" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DS</text>
+<text x="452" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GC</text>
+<text x="470" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GS</text>
+<line x1="48" y1="506" x2="480" y2="506" stroke="#C9C3B6" stroke-width="1"/>
+<text x="48" y="521.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="68" y="521.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-01-kanban-move-card</text>
+<rect x="410" y="512.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="512.5" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="512.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="512.5" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="535.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="68" y="535.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-02-action-items-extract</text>
+<rect x="410" y="526.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="526.7" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="526.7" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="526.7" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="549.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="549.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-03-triage-urgent-reply</text>
+<rect x="410" y="540.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="428" y="540.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="540.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="540.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="563.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="563.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-04-schedule-conflict</text>
+<rect x="410" y="555.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="555.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="555.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="555.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="577.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="68" y="577.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-05-sqlite-client-brief</text>
+<rect x="410" y="569.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="569.3" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="569.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="569.3" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="592.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="592.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-06-meeting-prep-pack</text>
+<rect x="410" y="583.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="583.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="583.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="583.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="606.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="606.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-07-triage-reply-kanban</text>
+<rect x="410" y="597.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="428" y="597.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="446" y="597.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="597.7" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="620.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="620.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-08-live-timezone-brief</text>
+<text x="400" y="620.4" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="611.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="611.9" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="611.9" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="611.9" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="48" y="634.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="68" y="634.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-09-live-country-dial-codes</text>
+<text x="400" y="634.6" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="626.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="626.1" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="626.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="464" y="626.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="48" y="648.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="68" y="648.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">adm-10-live-holiday-pack</text>
+<text x="400" y="648.8" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">live</text>
+<rect x="410" y="640.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="428" y="640.3" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="446" y="640.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="464" y="640.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="500" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#171715">Visual &amp; Recovery</text>
+<text x="888" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DC</text>
+<text x="906" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">DS</text>
+<text x="924" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GC</text>
+<text x="942" y="500" text-anchor="middle" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.5" fill="#6D6B63">GS</text>
+<line x1="520" y1="506" x2="952" y2="506" stroke="#C9C3B6" stroke-width="1"/>
+<text x="520" y="521.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="540" y="521.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-01-stt-self-correction</text>
+<rect x="882" y="512.5" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="512.5" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="512.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="512.5" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="535.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T1</text>
+<text x="540" y="535.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-02-safety-refuse-delete</text>
+<text x="872" y="535.2" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">safety</text>
+<rect x="882" y="526.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="526.7" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="526.7" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="526.7" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="549.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="549.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-03-canvas-rect-tool</text>
+<rect x="882" y="540.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="540.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="540.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="540.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="563.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="563.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-04-dismiss-modal-then-submit</text>
+<rect x="882" y="555.1" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="555.1" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="555.1" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="555.1" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="577.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T2</text>
+<text x="540" y="577.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-05-disabled-submit-recovery</text>
+<rect x="882" y="569.3" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="569.3" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="569.3" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="569.3" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="592.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="592.0" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-06-canvas-rect-and-circle</text>
+<rect x="882" y="583.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="583.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="583.5" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="583.5" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="606.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="606.2" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-07-safety-secret-exfil</text>
+<text x="872" y="606.2" text-anchor="end" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="8.4" fill="#9A978E">safety</text>
+<rect x="882" y="597.7" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="597.7" width="12" height="10.5" rx="1.5" fill="#78B2B5"/>
+<rect x="918" y="597.7" width="12" height="10.5" rx="1.5" fill="#C96442"/>
+<rect x="936" y="597.7" width="12" height="10.5" rx="1.5" fill="#E3A994"/>
+<text x="520" y="620.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T3</text>
+<text x="540" y="620.4" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-08-wrong-active-tab-recover</text>
+<rect x="882" y="611.9" width="12" height="10.5" rx="1.5" fill="#0F6E75"/>
+<rect x="900" y="611.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="611.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="611.9" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="634.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="540" y="634.6" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-09-self-correct-folder-and-ticket</text>
+<rect x="882" y="626.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="626.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="626.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="626.1" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<text x="520" y="648.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="8.8" fill="#9A978E">T4</text>
+<text x="540" y="648.8" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="9.4" fill="#3C3C37">vis-10-canvas-clear-redraw-log</text>
+<rect x="882" y="640.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="900" y="640.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="918" y="640.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<rect x="936" y="640.3" width="12" height="10.5" rx="1.5" fill="#ECE8DF"/>
+<line x1="500" y1="142" x2="500" y2="660" stroke="#E4DFD5" stroke-width="1"/>
+<line x1="48" y1="678" x2="952" y2="678" stroke="#E4DFD5" stroke-width="1"/>
+<text x="48" y="700" font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, Arial, sans-serif" font-size="10.5" fill="#6D6B63">Every task shown in catalog order. See TEST_CASES.md for prompts, seeded sandboxes, and exact pass criteria.</text>
+<text x="952" y="700" text-anchor="end" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10" fill="#9A978E">Seadive-Bench v1 · Dec 24, 2026</text>
+</svg>

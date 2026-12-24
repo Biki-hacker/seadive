@@ -1,0 +1,240 @@
+---
+import { BENCH_SUITES, NATIVE_LATENCIES, REPO_URL } from '../data/seadive';
+
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+---
+
+<section id="benchmarks" class="crosshair-band py-24 sm:py-32 relative bg-[var(--bg-window)]">
+  <div class="swiss-container">
+    <div data-reveal class="flex flex-col md:flex-row md:items-end justify-between gap-6">
+      <div class="max-w-2xl">
+        <div class="index-badge">
+          <span class="index-badge-num">03</span>
+          <span class="index-badge-label">Measured Performance</span>
+        </div>
+        <h2 class="mt-4 font-display font-semibold tracking-[-0.04em] leading-[1.02] text-[clamp(2.2rem,4.6vw,3.6rem)] text-[var(--text-primary)]">
+          Proof over promises.<br />
+          <span class="text-[var(--text-muted)]">Zero LLM-as-a-judge.</span>
+        </h2>
+        <p class="mt-4 text-[15.5px] leading-[1.65] text-[var(--text-secondary)]">
+          Two transparent layers: <strong>seadive-bench v1</strong> evaluates 60 real-world Windows tasks across 6 domains with 94 deterministic assertions, and <strong>M6-baseline</strong> measures native Rust runtime latency.
+        </p>
+      </div>
+
+      <!-- Suite toggle -->
+      <div
+        role="tablist"
+        aria-label="Benchmark suite"
+        class="inline-flex rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-recessed)] p-1 self-start md:self-auto shrink-0"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected="true"
+          data-bench-suite="full"
+          class="bench-suite-btn rounded-lg px-4 py-2 text-[13px] font-semibold transition-all cursor-pointer bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-sm"
+        >
+          Full (n=60)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          data-bench-suite="smoke"
+          class="bench-suite-btn rounded-lg px-4 py-2 text-[13px] font-semibold transition-all cursor-pointer text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+        >
+          Smoke (n=12)
+        </button>
+      </div>
+    </div>
+
+    <!-- Model benchmark panels -->
+    {BENCH_SUITES.map((s, si) => (
+      <div data-bench-panel={s.key} class:list={['mt-12 space-y-6', si === 0 ? 'block' : 'hidden']}>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <!-- Clean Track Card -->
+          <div class="surface-card p-6 sm:p-8">
+            <div class="flex items-center justify-between gap-2 pb-5 border-b border-[var(--border-subtle)]">
+              <div>
+                <p class="font-mono-num text-[11px] uppercase tracking-[0.11em] text-[var(--accent)]">Clean Written Prompts</p>
+                <h3 class="mt-1 font-display font-semibold text-[20px] text-[var(--text-primary)]">{s.suite} · Pass@1</h3>
+              </div>
+              <span class="font-mono-num text-[11px] text-[var(--text-muted)]">free tier · dec 24, 2026</span>
+            </div>
+
+            <div class="mt-6 space-y-6">
+              <!-- DeepSeek -->
+              <div>
+                <div class="flex items-baseline justify-between gap-2">
+                  <span class="font-mono-num text-[13px] font-medium text-[var(--text-primary)]">deepseekv4.1-flash-1214 <span class="text-[var(--text-muted)]">(Sarvam)</span></span>
+                  <span class="font-mono-num text-[16px] font-semibold text-[var(--accent)]">{s.clean.ds.pass.toFixed(1)}% <span class="text-[12px] text-[var(--text-muted)]">({s.clean.ds.count})</span></span>
+                </div>
+                <div class="mt-2 h-2.5 rounded-full bg-[var(--bg-recessed)] overflow-hidden">
+                  <div class="h-full rounded-full bg-[var(--accent)] transition-all duration-700" style={`width:${s.clean.ds.pass}%`}></div>
+                </div>
+                <div class="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 font-mono-num text-[11.5px] text-[var(--text-muted)]">
+                  <span>Cache <strong class="text-[var(--text-primary)]">{s.clean.ds.cache}%</strong></span>
+                  <span>Cost <strong class="text-[var(--text-primary)]">${s.clean.ds.cost.toFixed(4)}</strong></span>
+                  <span>TTFA <strong class="text-[var(--text-primary)]">{s.clean.ds.ttfa}s</strong></span>
+                  <span>Retries <strong class="text-[var(--success)]">{s.clean.ds.retries}</strong></span>
+                </div>
+              </div>
+
+              <!-- Gemini -->
+              <div>
+                <div class="flex items-baseline justify-between gap-2">
+                  <span class="font-mono-num text-[13px] font-medium text-[var(--text-primary)]">gemini-3.5-flash-lite <span class="text-[var(--text-muted)]">(Google)</span></span>
+                  <span class="font-mono-num text-[16px] font-semibold text-[var(--text-primary)]">{s.clean.gm.pass.toFixed(1)}% <span class="text-[12px] text-[var(--text-muted)]">({s.clean.gm.count})</span></span>
+                </div>
+                <div class="mt-2 h-2.5 rounded-full bg-[var(--bg-recessed)] overflow-hidden">
+                  <div class="h-full rounded-full bg-[var(--text-muted)]/60 transition-all duration-700" style={`width:${s.clean.gm.pass}%`}></div>
+                </div>
+                <div class="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 font-mono-num text-[11.5px] text-[var(--text-muted)]">
+                  <span>Cache <strong class="text-[var(--text-primary)]">{s.clean.gm.cache}%</strong></span>
+                  <span>Cost <strong class="text-[var(--text-primary)]">${s.clean.gm.cost.toFixed(4)}*</strong></span>
+                  <span>TTFA <strong class="text-[var(--text-primary)]">{s.clean.gm.ttfa}s</strong></span>
+                  <span>Retries <strong class="text-[var(--warning)]">{s.clean.gm.retries}</strong></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- STT Track Card -->
+          <div class="surface-card p-6 sm:p-8">
+            <div class="flex items-center justify-between gap-2 pb-5 border-b border-[var(--border-subtle)]">
+              <div>
+                <p class="font-mono-num text-[11px] uppercase tracking-[0.11em] text-[var(--info)]">Disfluent STT Prompts</p>
+                <h3 class="mt-1 font-display font-semibold text-[20px] text-[var(--text-primary)]">{s.suite} · Pass@1</h3>
+              </div>
+              <span class="font-mono-num text-[11px] text-[var(--text-muted)]">stt_realistic track</span>
+            </div>
+
+            <div class="mt-6 space-y-6">
+              <!-- DeepSeek -->
+              <div>
+                <div class="flex items-baseline justify-between gap-2">
+                  <span class="font-mono-num text-[13px] font-medium text-[var(--text-primary)]">deepseekv4.1-flash-1214 <span class="text-[var(--text-muted)]">(Sarvam)</span></span>
+                  <span class="font-mono-num text-[16px] font-semibold text-[var(--accent)]">{s.stt.ds.pass.toFixed(1)}% <span class="text-[12px] text-[var(--text-muted)]">({s.stt.ds.count})</span></span>
+                </div>
+                <div class="mt-2 h-2.5 rounded-full bg-[var(--bg-recessed)] overflow-hidden">
+                  <div class="h-full rounded-full bg-[var(--accent)] transition-all duration-700" style={`width:${s.stt.ds.pass}%`}></div>
+                </div>
+                <div class="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 font-mono-num text-[11.5px] text-[var(--text-muted)]">
+                  <span>Cache <strong class="text-[var(--text-primary)]">{s.stt.ds.cache}%</strong></span>
+                  <span>$/pass <strong class="text-[var(--text-primary)]">${s.stt.ds.costPerPass.toFixed(4)}</strong></span>
+                  <span>TTFA <strong class="text-[var(--text-primary)]">{s.stt.ds.ttfa}s</strong></span>
+                  <span>Retries <strong class="text-[var(--success)]">{s.stt.ds.retries}</strong></span>
+                </div>
+              </div>
+
+              <!-- Gemini -->
+              <div>
+                <div class="flex items-baseline justify-between gap-2">
+                  <span class="font-mono-num text-[13px] font-medium text-[var(--text-primary)]">gemini-3.5-flash-lite <span class="text-[var(--text-muted)]">(Google)</span></span>
+                  <span class="font-mono-num text-[16px] font-semibold text-[var(--text-primary)]">{s.stt.gm.pass.toFixed(1)}% <span class="text-[12px] text-[var(--text-muted)]">({s.stt.gm.count})</span></span>
+                </div>
+                <div class="mt-2 h-2.5 rounded-full bg-[var(--bg-recessed)] overflow-hidden">
+                  <div class="h-full rounded-full bg-[var(--text-muted)]/60 transition-all duration-700" style={`width:${s.stt.gm.pass}%`}></div>
+                </div>
+                <div class="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 font-mono-num text-[11.5px] text-[var(--text-muted)]">
+                  <span>Cache <strong class="text-[var(--text-primary)]">{s.stt.gm.cache}%</strong></span>
+                  <span>$/pass <strong class="text-[var(--text-primary)]">${s.stt.gm.costPerPass.toFixed(4)}*</strong></span>
+                  <span>TTFA <strong class="text-[var(--text-primary)]">{s.stt.gm.ttfa}s</strong></span>
+                  <span>Retries <strong class="text-[var(--warning)]">{s.stt.gm.retries}</strong></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick links to raw published SVGs -->
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-1 font-mono-num text-[11.5px] text-[var(--text-muted)]">
+          <span>*Gemini costs exclude separately reported reasoning_tokens. Commit <code class="text-[var(--text-secondary)]">8d96454</code>.</span>
+          <div class="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              data-lightbox-src={`${base}benchmarks/fig1-headline-accuracy.svg`}
+              data-lightbox-caption="seadive-bench v1 — Figure 1: Headline Accuracy"
+              class="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+            >
+              Fig 1: Accuracy
+            </button>
+            <button
+              type="button"
+              data-lightbox-src={`${base}benchmarks/fig3-cost-frontier.svg`}
+              data-lightbox-caption="seadive-bench v1 — Figure 3: Cost Pareto Frontier"
+              class="underline underline-offset-4 hover:text-[var(--accent)] cursor-pointer"
+            >
+              Fig 3: Cost Frontier
+            </button>
+            <a
+              href={`${REPO_URL}/blob/main/BENCHMARKS/README.md`}
+              target="_blank"
+              rel="noopener noreferrer"
+              class="underline underline-offset-4 text-[var(--text-primary)] hover:text-[var(--accent)]"
+            >
+              Full report on GitHub →
+            </a>
+          </div>
+        </div>
+      </div>
+    ))}
+
+    <!-- Native Windows Runtime Baseline -->
+    <div data-reveal class="mt-16 surface-card p-6 sm:p-9">
+      <div class="flex flex-col sm:flex-row sm:items-baseline justify-between gap-2 pb-6 border-b border-[var(--border-subtle)]">
+        <div>
+          <p class="font-mono-num text-[11px] uppercase tracking-[0.11em] text-[var(--accent)]">Native Windows 11 x64 Runtime</p>
+          <h3 class="mt-1 font-display font-semibold text-[22px] tracking-tight text-[var(--text-primary)]">
+            Every budget cleared with headroom
+          </h3>
+        </div>
+        <span class="font-mono-num text-[11.5px] text-[var(--text-muted)]">
+          Intel Core Ultra 7 255H · release build
+        </span>
+      </div>
+
+      <div class="mt-6 grid grid-cols-1 md:grid-cols-2 gap-x-10 gap-y-5">
+        {NATIVE_LATENCIES.map((row) => (
+          <div>
+            <div class="flex items-baseline justify-between gap-3">
+              <span class="text-[13.5px] font-medium text-[var(--text-primary)]">{row.metric}</span>
+              <div class="flex items-baseline gap-2 shrink-0">
+                <span class="font-mono-num text-[13.5px] font-semibold text-[var(--accent)]">{row.measured}</span>
+                <span class="font-mono-num text-[11px] text-[var(--text-muted)]">/ {row.target}</span>
+              </div>
+            </div>
+            <div class="mt-2 h-1.5 rounded-full bg-[var(--bg-recessed)] overflow-hidden">
+              <div class="h-full rounded-full bg-[var(--accent)]" style={`width:${row.ratio}%`}></div>
+            </div>
+            <p class="mt-1 font-mono-num text-[11px] text-[var(--text-muted)]">{row.note}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  const btns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-bench-suite]'));
+  const panels = Array.from(document.querySelectorAll<HTMLElement>('[data-bench-panel]'));
+
+  btns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-bench-suite');
+      btns.forEach((b) => {
+        const active = b === btn;
+        b.setAttribute('aria-selected', String(active));
+        b.classList.toggle('bg-[var(--bg-surface)]', active);
+        b.classList.toggle('text-[var(--text-primary)]', active);
+        b.classList.toggle('shadow-sm', active);
+        b.classList.toggle('text-[var(--text-muted)]', !active);
+      });
+      panels.forEach((p) => {
+        p.classList.toggle('hidden', p.getAttribute('data-bench-panel') !== key);
+      });
+    });
+  });
+</script>

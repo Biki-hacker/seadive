@@ -1,0 +1,228 @@
+---
+import { REPO_URL } from '../data/seadive';
+
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+---
+
+<!-- Inverted Obsidian Slate footer capped with Mineral Sea-Teal datum stripe
+     & interactive dot-matrix wordmark (Runtime / Sable inspired) -->
+<footer class="relative bg-[#111317] text-[#ECEEF2] border-t-[3px] border-[#4FB3B8] overflow-hidden">
+  <div class="swiss-container pt-14 sm:pt-16 pb-10">
+    <div class="grid grid-cols-1 md:grid-cols-12 gap-10">
+      <div class="md:col-span-5">
+        <div class="flex items-center gap-2.5">
+          <img src={`${base}assets/seadive-icon.webp`} alt="" width="28" height="28" class="rounded-lg" />
+          <span class="font-display font-semibold text-[16px] text-[#ECEEF2]">Seadive</span>
+        </div>
+        <p class="mt-3 max-w-sm text-[13.5px] leading-relaxed text-[#ACB4C2]">
+          A native Windows computer-use runtime, built in Rust. Local-first, safety-first, open source under Apache 2.0.
+        </p>
+      </div>
+
+      <div class="md:col-span-7 grid grid-cols-2 sm:grid-cols-3 gap-8 text-[13px]">
+        <div>
+          <p class="font-mono-num text-[10.5px] uppercase tracking-widest text-[#8A93A3] mb-3">Product</p>
+          <ul class="space-y-2 text-[#ACB4C2]">
+            <li><a href="#pipeline" class="hover:text-[#ECEEF2] transition-colors">Execution Loop</a></li>
+            <li><a href="#interfaces" class="hover:text-[#ECEEF2] transition-colors">GUI &amp; Terminal UI</a></li>
+            <li><a href="#benchmarks" class="hover:text-[#ECEEF2] transition-colors">Benchmarks</a></li>
+            <li><a href="#download" class="hover:text-[#ECEEF2] transition-colors">Download</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="font-mono-num text-[10.5px] uppercase tracking-widest text-[#8A93A3] mb-3">Docs</p>
+          <ul class="space-y-2 text-[#ACB4C2]">
+            <li><a href={`${REPO_URL}/blob/main/PRODUCT.md`} target="_blank" rel="noopener noreferrer" class="hover:text-[#ECEEF2] transition-colors">PRODUCT.md</a></li>
+            <li><a href={`${REPO_URL}/blob/main/SECURITY.md`} target="_blank" rel="noopener noreferrer" class="hover:text-[#ECEEF2] transition-colors">SECURITY.md</a></li>
+            <li><a href={`${REPO_URL}/blob/main/DESIGN.md`} target="_blank" rel="noopener noreferrer" class="hover:text-[#ECEEF2] transition-colors">DESIGN.md</a></li>
+            <li><a href={`${base}llms.txt`} class="hover:text-[#ECEEF2] transition-colors">llms.txt</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="font-mono-num text-[10.5px] uppercase tracking-widest text-[#8A93A3] mb-3">Community</p>
+          <ul class="space-y-2 text-[#ACB4C2]">
+            <li><a href={REPO_URL} target="_blank" rel="noopener noreferrer" class="hover:text-[#ECEEF2] transition-colors">GitHub</a></li>
+            <li><a href={`${REPO_URL}/blob/main/CONTRIBUTING.md`} target="_blank" rel="noopener noreferrer" class="hover:text-[#ECEEF2] transition-colors">Contributing</a></li>
+            <li><a href={`${REPO_URL}/issues`} target="_blank" rel="noopener noreferrer" class="hover:text-[#ECEEF2] transition-colors">Issues</a></li>
+            <li><a href={`${REPO_URL}/blob/main/LICENSE`} target="_blank" rel="noopener noreferrer" class="hover:text-[#ECEEF2] transition-colors">Apache 2.0</a></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <!-- Interactive cursor-reactive dot-matrix wordmark -->
+    <div class="mt-12 sm:mt-16 pt-8 border-t border-[#292F3B]">
+      <canvas
+        id="dotmatrix-canvas"
+        role="img"
+        aria-label="SEADIVE dot-matrix wordmark"
+        class="block w-full h-[clamp(76px,13vw,164px)] cursor-crosshair"
+      ></canvas>
+    </div>
+
+    <div class="mt-8 pt-6 border-t border-[#292F3B] flex flex-col sm:flex-row items-center justify-between gap-3 font-mono-num text-[11px] uppercase tracking-[0.08em] text-[#8A93A3]">
+      <span>© 2026 Souvik Dhara · Apache License 2.0</span>
+      <span>Zero analytics · Static GitHub Pages build</span>
+    </div>
+  </div>
+</footer>
+
+<script>
+  // Crisp cursor-reactive dot-matrix "SEADIVE" wordmark (pauses offscreen for 0% idle CPU)
+  const canvas = document.getElementById('dotmatrix-canvas') as HTMLCanvasElement | null;
+  if (canvas) {
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const isTouch = window.matchMedia('(pointer: coarse)').matches;
+
+      type Dot = { x: number; y: number };
+      let dots: Dot[] = [];
+      let w = 0;
+      let h = 0;
+      let dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const pointer = { x: -9999, y: -9999, active: false };
+      let dotRadius = 2.4;
+      let raf = 0;
+      let visible = false;
+
+      const buildDots = () => {
+        const rect = canvas.getBoundingClientRect();
+        w = rect.width;
+        h = rect.height;
+        if (w < 10 || h < 10) return;
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        // Rasterize crisp bold wordmark to offscreen canvas to sample dot grid
+        const off = document.createElement('canvas');
+        off.width = Math.floor(w);
+        off.height = Math.floor(h);
+        const octx = off.getContext('2d');
+        if (!octx) return;
+
+        const fontSize = Math.min(h * 0.96, w * 0.215);
+        octx.fillStyle = '#FFFFFF';
+        octx.font = `700 ${fontSize}px "Inter Tight", "Inter", system-ui, sans-serif`;
+        octx.textAlign = 'center';
+        octx.textBaseline = 'middle';
+        octx.fillText('SEADIVE', w / 2, h / 2 + fontSize * 0.03);
+
+        const img = octx.getImageData(0, 0, off.width, off.height).data;
+        const step = w < 520 ? 5 : w < 900 ? 7 : 9;
+        dotRadius = step * 0.31;
+        dots = [];
+
+        for (let y = Math.floor(step / 2); y < off.height; y += step) {
+          for (let x = Math.floor(step / 2); x < off.width; x += step) {
+            const idx = (y * off.width + x) * 4 + 3;
+            if (img[idx] > 115) {
+              dots.push({ x, y });
+            }
+          }
+        }
+      };
+
+      const render = () => {
+        ctx.clearRect(0, 0, w, h);
+        const influence = Math.max(90, w * 0.14);
+
+        for (let i = 0; i < dots.length; i++) {
+          const d = dots[i];
+          let rx = d.x;
+          let ry = d.y;
+          let r = dotRadius;
+
+          if (pointer.active && !prefersReduced && !isTouch) {
+            const dx = d.x - pointer.x;
+            const dy = d.y - pointer.y;
+            const dist = Math.hypot(dx, dy);
+            if (dist < influence) {
+              const falloff = 1 - dist / influence;
+              const ease = falloff * falloff;
+              r = dotRadius + ease * dotRadius * 0.95;
+              const push = ease * 4.5;
+              const inv = dist > 0.001 ? 1 / dist : 0;
+              rx += dx * inv * push;
+              ry += dy * inv * push;
+              ctx.fillStyle = `rgba(79, 179, 184, ${0.42 + ease * 0.58})`;
+            } else {
+              ctx.fillStyle = 'rgba(236, 238, 242, 0.22)';
+            }
+          } else {
+            ctx.fillStyle = 'rgba(236, 238, 242, 0.24)';
+          }
+
+          ctx.beginPath();
+          ctx.arc(rx, ry, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        if (visible && pointer.active && !prefersReduced && !isTouch) {
+          raf = requestAnimationFrame(render);
+        } else {
+          raf = 0;
+        }
+      };
+
+      const kick = () => {
+        if (!raf && visible) {
+          raf = requestAnimationFrame(render);
+        }
+      };
+
+      buildDots();
+      render();
+
+      // Rebuild once webfonts finish loading so glyph geometry is exact
+      if (document.fonts?.ready) {
+        document.fonts.ready.then(() => {
+          buildDots();
+          render();
+        });
+      }
+
+      let resizeTimer: number | undefined;
+      window.addEventListener(
+        'resize',
+        () => {
+          window.clearTimeout(resizeTimer);
+          resizeTimer = window.setTimeout(() => {
+            buildDots();
+            render();
+          }, 150);
+        },
+        { passive: true }
+      );
+
+      if (!prefersReduced && !isTouch) {
+        canvas.addEventListener('pointermove', (e) => {
+          const rect = canvas.getBoundingClientRect();
+          pointer.x = e.clientX - rect.left;
+          pointer.y = e.clientY - rect.top;
+          pointer.active = true;
+          kick();
+        });
+        canvas.addEventListener('pointerleave', () => {
+          pointer.active = false;
+          render();
+        });
+      }
+
+      const io = new IntersectionObserver((entries) => {
+        visible = entries.some((entry) => entry.isIntersecting);
+        if (visible) {
+          render();
+        } else if (raf) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+        }
+      });
+      io.observe(canvas);
+    }
+  }
+</script>

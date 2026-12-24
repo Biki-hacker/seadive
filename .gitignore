@@ -41,3 +41,8 @@ Desktop.ini
 
 # Benchmark outputs
 /bench-results/
+
+# Website build artifacts
+/site/node_modules/
+/site/dist/
+/site/.astro/

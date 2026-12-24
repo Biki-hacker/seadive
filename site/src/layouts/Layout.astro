@@ -1,0 +1,354 @@
+---
+import '../styles/global.css';
+import { CURRENT_VERSION } from '../data/seadive';
+
+interface Props {
+  title?: string;
+  description?: string;
+}
+
+const {
+  title = 'Seadive | Native Windows Computer-Use Runtime in Rust',
+  description = 'Observe the desktop, plan with your chosen AI provider, and execute validated actions locally. Local Moonshine voice, safety-first confirmation, and zero background polling.',
+} = Astro.props;
+
+const base = import.meta.env.BASE_URL.endsWith('/')
+  ? import.meta.env.BASE_URL
+  : `${import.meta.env.BASE_URL}/`;
+const canonical = new URL(base, Astro.site ?? 'https://biki-hacker.github.io').toString();
+const ogImage = new URL('og-image.png', canonical).toString();
+---
+
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="generator" content={Astro.generator} />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#EDEAE3" id="theme-color-meta" />
+    <link rel="canonical" href={canonical} />
+
+    <!-- Icons -->
+    <link rel="icon" href={`${base}favicon.ico`} sizes="any" />
+    <link rel="icon" type="image/png" href={`${base}favicon.png`} />
+    <link rel="apple-touch-icon" href={`${base}apple-touch-icon.png`} />
+
+    <!-- OpenGraph & Twitter -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={ogImage} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={ogImage} />
+
+    <!-- Crisp Swiss Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Serif:ital,wght@1,600&family=Inter+Tight:wght@400;500;600;700&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Always open in Light theme regardless of OS/browser preference.
+         Dark mode is opt-in via the toggle and remembered per session only. -->
+    <script is:inline>
+      (function () {
+        document.documentElement.classList.add('js-ready');
+        var theme = 'light';
+        try {
+          if (sessionStorage.getItem('seadive-theme') === 'dark') {
+            theme = 'dark';
+          }
+        } catch (e) {}
+        document.documentElement.setAttribute('data-theme', theme);
+        var meta = document.getElementById('theme-color-meta');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#111317' : '#EDEAE3');
+      })();
+    </script>
+  </head>
+  <body data-version={CURRENT_VERSION} data-base={base}>
+    <div id="scroll-progress" aria-hidden="true"></div>
+    <slot />
+
+    <!-- Accessible Screenshot Lightbox -->
+    <div id="lightbox" role="dialog" aria-modal="true" aria-label="Screenshot preview" data-open="false">
+      <div class="relative max-w-6xl w-full flex flex-col items-center gap-3">
+        <div class="w-full flex items-center justify-between gap-3 px-1">
+          <p id="lightbox-caption" class="text-xs sm:text-sm font-medium text-[#ECEEF2] truncate"></p>
+          <button
+            id="lightbox-close"
+            type="button"
+            class="shrink-0 inline-flex items-center gap-2 rounded-lg border border-white/20 bg-black/60 px-3 py-1.5 text-xs font-mono-num text-[#ECEEF2] hover:bg-black/80 cursor-pointer"
+          >
+            Esc · Close
+          </button>
+        </div>
+        <img
+          id="lightbox-img"
+          src=""
+          alt=""
+          class="max-h-[82dvh] max-w-full w-auto rounded-xl border border-white/10 shadow-2xl object-contain bg-[#111317]"
+        />
+      </div>
+    </div>
+
+    <script>
+      import gsap from 'gsap';
+      import { ScrollTrigger } from 'gsap/ScrollTrigger';
+      import Lenis from 'lenis';
+
+      gsap.registerPlugin(ScrollTrigger);
+
+      const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const isTouch = window.matchMedia('(pointer: coarse)').matches;
+
+      // ─── Smooth scrolling (desktop wheel only; keep native iOS/Android inertia) ─
+      let lenis: Lenis | null = null;
+      if (!prefersReduced && !isTouch) {
+        lenis = new Lenis({
+          duration: 1.0,
+          easing: (t) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
+          smoothWheel: true,
+        });
+        lenis.on('scroll', ScrollTrigger.update);
+        gsap.ticker.add((time) => {
+          lenis?.raf(time * 1000);
+        });
+        gsap.ticker.lagSmoothing(0);
+      }
+
+      // Smooth anchor navigation
+      document.querySelectorAll('a[href^="#"]').forEach((anchor) => {
+        anchor.addEventListener('click', (e) => {
+          const href = anchor.getAttribute('href');
+          if (!href || href === '#') return;
+          const target = document.querySelector(href);
+          if (!target) return;
+          e.preventDefault();
+          if (lenis) {
+            lenis.scrollTo(target as HTMLElement, { offset: -72 });
+          } else {
+            target.scrollIntoView({ behavior: prefersReduced ? 'auto' : 'smooth' });
+          }
+        });
+      });
+
+      // ─── Global scroll progress bar ───────────────────────────────────────
+      const progressBar = document.getElementById('scroll-progress');
+      if (progressBar) {
+        gsap.to(progressBar, {
+          scaleX: 1,
+          ease: 'none',
+          scrollTrigger: {
+            trigger: document.body,
+            start: 'top top',
+            end: 'bottom bottom',
+            scrub: 0.15,
+          },
+        });
+      }
+
+      // ─── Theme switcher (Light default; Dark opt-in per session) ──────────
+      const currentTheme = (): 'light' | 'dark' =>
+        document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+
+      const applyTheme = (theme: 'light' | 'dark', persist = true) => {
+        document.documentElement.setAttribute('data-theme', theme);
+        if (persist) {
+          try {
+            sessionStorage.setItem('seadive-theme', theme);
+          } catch {}
+        }
+        const meta = document.getElementById('theme-color-meta');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#111317' : '#EDEAE3');
+        document.querySelectorAll('[data-theme-toggle]').forEach((btn) => {
+          btn.setAttribute('aria-pressed', String(theme === 'dark'));
+          btn.setAttribute(
+            'aria-label',
+            theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
+          );
+          btn.setAttribute(
+            'title',
+            theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'
+          );
+        });
+        window.dispatchEvent(new CustomEvent('seadive:theme', { detail: { theme } }));
+      };
+
+      applyTheme(currentTheme(), false);
+
+      document.querySelectorAll('[data-theme-toggle]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          applyTheme(currentTheme() === 'dark' ? 'light' : 'dark', true);
+        });
+      });
+
+      // ─── Scroll reveal choreography ───────────────────────────────────────
+      const reveals = gsap.utils.toArray<HTMLElement>('[data-reveal]');
+      if (prefersReduced) {
+        reveals.forEach((el) => {
+          el.style.opacity = '1';
+          el.style.transform = 'none';
+        });
+      } else {
+        reveals.forEach((el) => {
+          const delay = parseFloat(el.dataset.revealDelay || '0');
+          gsap.to(el, {
+            opacity: 1,
+            y: 0,
+            duration: 0.78,
+            delay,
+            ease: 'power3.out',
+            scrollTrigger: {
+              trigger: el,
+              start: 'top 95%',
+              once: true,
+            },
+          });
+        });
+        window.addEventListener('load', () => ScrollTrigger.refresh(), { once: true });
+        let resizeTimer: number | undefined;
+        window.addEventListener('resize', () => {
+          window.clearTimeout(resizeTimer);
+          resizeTimer = window.setTimeout(() => ScrollTrigger.refresh(), 180);
+        }, { passive: true });
+      }
+
+      // ─── Hero blur-to-sharp entrance choreography (Runtime inspired) ─────
+      if (!prefersReduced) {
+        gsap.from('[data-hero-enter]', {
+          y: 20,
+          opacity: 0,
+          filter: 'blur(6px)',
+          duration: 0.9,
+          stagger: 0.08,
+          ease: 'power3.out',
+          clearProps: 'transform,filter',
+        });
+      }
+
+      // ─── Live GitHub Release enhancement (graceful static fallback) ───────
+      const releaseKey = 'seadive-latest-release-v1';
+      const applyReleaseTag = (
+        tag: string,
+        assets?: Array<{ name: string; browser_download_url: string }>
+      ) => {
+        document.querySelectorAll('[data-release-tag]').forEach((el) => {
+          el.textContent = tag;
+        });
+        if (assets?.length) {
+          assets.forEach((a) => {
+            document.querySelectorAll(`a[data-release-asset="${a.name}"]`).forEach((link) => {
+              link.setAttribute('href', a.browser_download_url);
+            });
+          });
+        }
+      };
+
+      try {
+        const cached = sessionStorage.getItem(releaseKey);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (parsed?.tag_name) applyReleaseTag(parsed.tag_name, parsed.assets);
+        } else {
+          fetch('https://api.github.com/repos/Biki-hacker/seadive/releases/latest', {
+            headers: { Accept: 'application/vnd.github+json' },
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              if (data?.tag_name) {
+                sessionStorage.setItem(
+                  releaseKey,
+                  JSON.stringify({ tag_name: data.tag_name, assets: data.assets })
+                );
+                applyReleaseTag(data.tag_name, data.assets);
+              }
+            })
+            .catch(() => {});
+        }
+      } catch {}
+
+      // ─── Lightbox modal ───────────────────────────────────────────────────
+      const lightbox = document.getElementById('lightbox');
+      const lbImg = document.getElementById('lightbox-img') as HTMLImageElement | null;
+      const lbCap = document.getElementById('lightbox-caption');
+      const lbClose = document.getElementById('lightbox-close');
+
+      const closeLightbox = () => {
+        if (!lightbox) return;
+        lightbox.setAttribute('data-open', 'false');
+        document.body.style.overflow = '';
+        lenis?.start();
+      };
+
+      window.addEventListener('seadive:lightbox', ((
+        e: CustomEvent<{ src: string; caption: string }>
+      ) => {
+        if (!lightbox || !lbImg || !lbCap) return;
+        lbImg.src = e.detail.src;
+        lbImg.alt = e.detail.caption;
+        lbCap.textContent = e.detail.caption;
+        lightbox.setAttribute('data-open', 'true');
+        document.body.style.overflow = 'hidden';
+        lenis?.stop();
+      }) as EventListener);
+
+      document.querySelectorAll('[data-lightbox-src]').forEach((el) => {
+        el.addEventListener('click', () => {
+          const src = el.getAttribute('data-lightbox-src');
+          const caption = el.getAttribute('data-lightbox-caption') || '';
+          if (src) {
+            window.dispatchEvent(new CustomEvent('seadive:lightbox', { detail: { src, caption } }));
+          }
+        });
+      });
+
+      lbClose?.addEventListener('click', closeLightbox);
+      lightbox?.addEventListener('click', (e) => {
+        if (e.target === lightbox) closeLightbox();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && lightbox?.getAttribute('data-open') === 'true') closeLightbox();
+      });
+
+      // ─── Copy buttons with textarea fallback for older browsers ───────────
+      const copyText = async (text: string) => {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+          return;
+        }
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      };
+
+      document.querySelectorAll('[data-copy-target]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const id = btn.getAttribute('data-copy-target');
+          const el = id ? document.getElementById(id) : null;
+          if (!el) return;
+          try {
+            await copyText(el.innerText.trim());
+            const prev = btn.textContent;
+            btn.textContent = 'Copied';
+            btn.classList.add('border-[var(--accent)]', 'text-[var(--accent)]');
+            setTimeout(() => {
+              btn.textContent = prev;
+              btn.classList.remove('border-[var(--accent)]', 'text-[var(--accent)]');
+            }, 1400);
+          } catch {}
+        });
+      });
+    </script>
+  </body>
+</html>
