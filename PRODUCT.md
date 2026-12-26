@@ -1,6 +1,6 @@
 # Seadive Product Guide
 
-Concise map of what Seadive v0.1.9 does, its non-negotiable invariants, and what is not built yet. Deeper rationale lives in [`SPEC.md`](SPEC.md) and [`docs/ADR/`](docs/ADR/README.md).
+Concise map of what Seadive v0.2.0 does, its non-negotiable invariants, and what is not built yet. Deeper rationale lives in [`SPEC.md`](SPEC.md) and [`docs/ADR/`](docs/ADR/README.md).
 
 ## Feature matrix
 
@@ -12,6 +12,7 @@ Concise map of what Seadive v0.1.9 does, its non-negotiable invariants, and what
 | Approval modes (`confirm`, `auto-ui`, `full-auto`, `guide`) | Yes (`--mode`) | Yes (`F6`, Settings) | Yes (Settings, Console) | Shared via `%APPDATA%\Seadive\config.toml` |
 | Vision screenshots & `look_at_region` ROI | Yes (`--vision`/`--no-vision`) | Yes (`F4`, Settings) | Yes (Settings) | DXGI Desktop Duplication + WGC fallback |
 | Built-in Windows OCR + optional `OmniParser-icon_detect` | Yes (`vision`) | Yes (Setup, `F3`) | Yes (Setup, Settings) | SoM tagging for AI vision (`--no-som` disables) |
+| CPU-only screen annotation & SVG overlays | Yes (`ask`) | Yes | Yes | Sparse Direct2D/DirectWrite + sanitized `resvg` primitives, spotlight cutouts, TTL, window anchors |
 | Local CPU voice (Moonshine + Silero VAD) | Yes (`voice`) | Yes (`F2`/`F7`) | Yes (Setup, Settings) | English-only; microphone stays local |
 | Pooled loopback CDP browser automation | Yes (`--cdp-port`) | Yes (`--cdp-port`) | Yes | Loopback only; `0` disables |
 | Scoped filesystem & bounded process tools | Yes | Yes | Yes | No unrestricted shell; protected paths blocked |
@@ -49,7 +50,7 @@ Most read/report commands accept `--json`. Global flags: `--config <PATH>`, `--d
 - **PRIV-3:** Remote custom provider URLs must use `https://`; plain `http://` is restricted to `localhost`, `127.0.0.1`, and `[::1]`.
 - **DATA-1:** Runtime API keys live encrypted in `%APPDATA%\Seadive\keys.dpapi` (Windows DPAPI, current user) and are never written to `config.toml`.
 - **DATA-2:** `seadive.db` does not store screenshots by default and applies `redact_secrets_cow` for recognized secret markers before persistence.
-- **DATA-3:** Seadive overlays set `WDA_EXCLUDEFROMCAPTURE` so DWM excludes Seadive's own UI from screen capture.
+- **DATA-3:** Seadive permanently sets `WDA_EXCLUDEFROMCAPTURE` on the floating notch and its 4 buttons, virtual cursor, controls/provenance pill (`AI Overlay · Turn Off [Ctrl+Alt+X]`), and `ConfirmYesNo` / `UserQuestion` / centered cards. Annotation and spotlight surfaces default to `WDA_EXCLUDEFROMCAPTURE` and unmask (`WDA_NONE` + `DwmFlush()`) only during explicit local overlay-verification capture, restoring exclusion via RAII drop guard before any LLM call.
 - **DATA-4:** Uninstall defaults safely to keeping user data; deleting data requires explicit confirmation.
 
 ### Browser (`WEB`)

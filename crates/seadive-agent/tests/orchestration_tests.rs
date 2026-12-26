@@ -13,9 +13,9 @@ use seadive_agent::{
 };
 use seadive_browser::{BrowserDomSnapshot, DomElementInfo};
 use seadive_core::{
-    ActionId, ActionKind, ActionStep, AnnotationColor, AnnotationShape, FailureClass, Rect,
-    ScreenAnnotation, ScreenPoint, TaskId, TaskState, UiQuery, UiTargetRef, VerificationSpec,
-    WindowId, WindowInfo,
+    ActionId, ActionKind, ActionStep, AnnotationColor, AnnotationMode, AnnotationShape,
+    FailureClass, OverlayAnchor, Rect, ScreenAnnotation, ScreenPoint, TaskId, TaskState, UiQuery,
+    UiTargetRef, VerificationSpec, WindowId, WindowInfo,
 };
 use seadive_intelligence::{
     CompactContext, IntelligenceError, IntelligenceProvider, MockProvider, TurnPlan,
@@ -1745,26 +1745,27 @@ async fn annotate_screen_renders_persistent_overlay_until_cleared_and_surfaces_v
                                 right: 900,
                                 bottom: 780,
                             }),
-                            point: None,
-                            radius: None,
-                            from: None,
-                            to: None,
                             label: Some("Chat box".to_string()),
                             step: Some(1),
+                            ..Default::default()
                         },
                         ScreenAnnotation {
                             shape: AnnotationShape::Arrow,
                             color: AnnotationColor::Amber,
-                            rect: None,
-                            point: None,
-                            radius: None,
                             from: Some(ScreenPoint { x: 180, y: 620 }),
                             to: Some(ScreenPoint { x: 240, y: 698 }),
                             label: Some("Look".to_string()),
-                            step: None,
+                            ..Default::default()
                         },
                     ],
                     clear: false,
+                    mode: AnnotationMode::Replace,
+                    layer: None,
+                    ids: Vec::new(),
+                    ttl_ms: None,
+                    anchor: OverlayAnchor::Screen,
+                    spotlight: None,
+                    verify_overlay: false,
                 },
                 timeout_ms: 1000,
                 verification: VerificationSpec::None,
@@ -1826,6 +1827,13 @@ async fn annotate_screen_renders_persistent_overlay_until_cleared_and_surfaces_v
                     message: None,
                     annotations: Vec::new(),
                     clear: true,
+                    mode: AnnotationMode::Replace,
+                    layer: None,
+                    ids: Vec::new(),
+                    ttl_ms: None,
+                    anchor: OverlayAnchor::Screen,
+                    spotlight: None,
+                    verify_overlay: false,
                 },
                 timeout_ms: 1000,
                 verification: VerificationSpec::None,
@@ -2599,15 +2607,19 @@ async fn annotation_and_draw_tasks_reject_fake_empty_completion_without_action()
                     annotations: vec![ScreenAnnotation {
                         shape: AnnotationShape::Circle,
                         color: AnnotationColor::Cyan,
-                        rect: None,
                         point: Some(ScreenPoint { x: 47, y: 180 }),
                         radius: Some(45),
-                        from: None,
-                        to: None,
                         label: Some("Oracle VirtualBox".to_string()),
-                        step: None,
+                        ..Default::default()
                     }],
                     clear: false,
+                    mode: AnnotationMode::Replace,
+                    layer: None,
+                    ids: Vec::new(),
+                    ttl_ms: None,
+                    anchor: OverlayAnchor::Screen,
+                    spotlight: None,
+                    verify_overlay: false,
                 },
                 timeout_ms: 1000,
                 verification: VerificationSpec::None,
@@ -2959,14 +2971,18 @@ async fn preprocess_enforces_annotate_screen_even_when_turn_returns_non_annotati
                             right: 180,
                             bottom: 140,
                         }),
-                        point: None,
-                        radius: None,
-                        from: None,
-                        to: None,
                         label: Some("Settings".to_string()),
                         step: Some(1),
+                        ..Default::default()
                     }],
                     clear: false,
+                    mode: AnnotationMode::Replace,
+                    layer: None,
+                    ids: Vec::new(),
+                    ttl_ms: None,
+                    anchor: OverlayAnchor::Screen,
+                    spotlight: None,
+                    verify_overlay: false,
                 },
                 timeout_ms: 1000,
                 verification: VerificationSpec::None,
@@ -4608,5 +4624,82 @@ async fn skips_unchanged_screenshot_on_repeat_turn_and_crops_for_look_at_region(
         recorded,
         vec![Some((200, 200)), None, Some((80, 80))],
         "turn 1 sends full frame, turn 2 skips unchanged frame, turn 3 sends exact 80x80 ROI crop"
+    );
+}
+
+#[tokio::test]
+async fn consecutive_jittered_observe_and_look_at_region_turns_stop_boundedly() {
+    let plans: Vec<TurnPlan> = (0..8)
+        .map(|i| TurnPlan {
+            done: false,
+            summary: format!("Zooming again {i}"),
+            display_text: None,
+            question: None,
+            needs_vision: false,
+            blocked: false,
+            steps: vec![
+                ActionStep {
+                    id: ActionId(1),
+                    action: ActionKind::LookAtRegion {
+                        rect: Rect {
+                            left: 100 + i * 5,
+                            top: 100 + i * 5,
+                            right: 300 + i * 5,
+                            bottom: 300 + i * 5,
+                        },
+                    },
+                    timeout_ms: 1000,
+                    verification: VerificationSpec::None,
+                },
+                ActionStep {
+                    id: ActionId(2),
+                    action: ActionKind::Observe {
+                        window: None,
+                        capture: true,
+                    },
+                    timeout_ms: 1000,
+                    verification: VerificationSpec::None,
+                },
+            ],
+        })
+        .collect();
+    let provider = MockProvider::with_turn_plans(plans);
+    let exec = ScriptedExecutor {
+        calls: AtomicU32::new(0),
+        fail_first_attempts: 0,
+        verify_already_true: false,
+        step_delay: Duration::ZERO,
+    };
+    let report = Orchestrator::default()
+        .execute_interactive_task(
+            TaskId(1104),
+            "Inspect repeatedly",
+            &[],
+            &AgentLoopConfig {
+                som_enabled: false,
+                ..AgentLoopConfig::default()
+            },
+            &ForcedVisionObserver {
+                flags: Arc::new(std::sync::Mutex::new(Vec::new())),
+            },
+            &provider,
+            &exec,
+            Some(&ApproveAll),
+            &CancelToken::new(),
+        )
+        .await;
+    assert_eq!(report.final_state, TaskState::Failed);
+    assert!(
+        report.turns_executed <= 5,
+        "observe-only loop must stop at <=5 turns, got {}",
+        report.turns_executed
+    );
+    assert!(
+        report
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("observe/look_at_region")),
+        "unexpected error: {:?}",
+        report.error
     );
 }

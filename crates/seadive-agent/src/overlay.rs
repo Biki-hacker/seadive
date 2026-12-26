@@ -3,8 +3,8 @@ use std::time::Duration;
 use crate::error::AgentError;
 use seadive_browser::locate_active_browser_element_screen_rect;
 use seadive_core::{
-    ActionKind, ActionStep, ActionTarget, AnnotationColor, AnnotationShape, MouseButtonKind, Rect,
-    ScreenAnnotation, TaskState,
+    ActionKind, ActionStep, ActionTarget, AnnotationColor, AnnotationMode, AnnotationShape,
+    MouseButtonKind, OverlayAnchor, Rect, ScreenAnnotation, TaskState,
 };
 use seadive_intelligence::CompactContext;
 use seadive_perception::DesktopObservation;
@@ -12,7 +12,8 @@ use seadive_runtime::CancelToken;
 use seadive_safety::AuditEntry;
 use seadive_windows::{
     HighlightShape, OverlayAction, OverlayActions, OverlayArrow, OverlayCue, OverlayHandle,
-    OverlayIntent, OverlayTarget, enable_per_monitor_v2_dpi,
+    OverlayIntent, OverlayRenderReport, OverlaySceneCommand, OverlayTarget,
+    enable_per_monitor_v2_dpi, inspect_window,
 };
 
 /// Read-only per-stage observation timings reported by [`LoopObserver`].
@@ -176,6 +177,17 @@ fn build_overlay_cue_from_annotation(
                     });
                 }
             }
+            _ => {
+                if let Some(rect) = item.resolved_rect() {
+                    targets.push(OverlayTarget {
+                        rect,
+                        shape: HighlightShape::RoundedBox,
+                        intent,
+                        step_number: item.step,
+                        label: item.label.clone(),
+                    });
+                }
+            }
         }
     }
 
@@ -201,37 +213,94 @@ pub(crate) fn apply_annotate_steps_to_overlay(
     overlay: Option<&dyn UiOverlaySink>,
     clear_on_drop: &mut bool,
     emit: &dyn Fn(AgentEvent),
-) {
+) -> Option<OverlayRenderReport> {
+    let mut last_report: Option<OverlayRenderReport> = None;
     for step in steps {
         if let ActionKind::AnnotateScreen {
             title,
             message,
             annotations,
             clear,
+            mode,
+            layer,
+            ids,
+            ttl_ms,
+            anchor,
+            spotlight,
+            ..
         } = &step.action
         {
             let has_text = title.as_deref().is_some_and(|t| !t.trim().is_empty())
                 || message.as_deref().is_some_and(|m| !m.trim().is_empty());
-            if *clear && annotations.is_empty() && !has_text {
+            let is_full_clear = *clear
+                && annotations.is_empty()
+                && !has_text
+                && spotlight.is_none()
+                && ids.is_empty()
+                && layer
+                    .as_deref()
+                    .is_none_or(|l| l.trim().is_empty() || l.trim() == "default");
+            if is_full_clear {
                 if let Some(ui) = overlay {
                     ui.clear();
                 }
                 *clear_on_drop = true;
                 emit(AgentEvent::OverlayUpdated { active: false });
             } else {
-                let cue = build_overlay_cue_from_annotation(
-                    title.as_deref(),
-                    message.as_deref(),
-                    annotations,
-                );
+                let cue = has_text.then(|| {
+                    build_overlay_cue_from_annotation(
+                        title.as_deref(),
+                        message.as_deref(),
+                        annotations,
+                    )
+                });
+                let anchor_origin_rect = match anchor {
+                    OverlayAnchor::Window { window } => {
+                        inspect_window(*window).ok().map(|w| w.rect)
+                    }
+                    OverlayAnchor::Screen => None,
+                };
+                let cmd = OverlaySceneCommand {
+                    mode: *mode,
+                    layer: layer.clone().unwrap_or_else(|| "default".to_string()),
+                    ids: ids.clone(),
+                    items: annotations.clone(),
+                    clear: *clear,
+                    anchor: *anchor,
+                    anchor_origin_rect,
+                    spotlight: spotlight.clone(),
+                    ttl_ms: *ttl_ms,
+                };
                 if let Some(ui) = overlay {
-                    ui.show(cue);
-                    *clear_on_drop = false;
-                    emit(AgentEvent::OverlayUpdated { active: true });
+                    if let Some(rep) = ui.apply_scene(cmd, cue.clone()) {
+                        let active = rep.item_count > 0 || rep.has_spotlight || cue.is_some();
+                        *clear_on_drop = !active;
+                        emit(AgentEvent::OverlayUpdated { active });
+                        last_report = Some(rep);
+                    } else {
+                        // Fallback for mock/passive `UiOverlaySink` implementations that only implement `show`.
+                        let fallback_cue = cue.unwrap_or_else(|| {
+                            build_overlay_cue_from_annotation(
+                                title.as_deref(),
+                                message.as_deref(),
+                                annotations,
+                            )
+                        });
+                        if matches!(mode, AnnotationMode::Remove) && annotations.is_empty() {
+                            ui.clear();
+                            *clear_on_drop = true;
+                            emit(AgentEvent::OverlayUpdated { active: false });
+                        } else {
+                            ui.show(fallback_cue);
+                            *clear_on_drop = false;
+                            emit(AgentEvent::OverlayUpdated { active: true });
+                        }
+                    }
                 }
             }
         }
     }
+    last_report
 }
 
 pub(crate) fn is_valid_rect(r: Rect) -> bool {
@@ -536,6 +605,30 @@ pub trait AgentEventSink: Send + Sync {
 pub trait UiOverlaySink: Send + Sync {
     fn show(&self, cue: OverlayCue);
     fn clear(&self);
+
+    /// Applies a rich retained scene graph command (paths, cards, SVGs, spotlight, anchor, TTL).
+    /// Returns `None` for mock sinks that only handle [`Self::show`].
+    fn apply_scene(
+        &self,
+        _cmd: OverlaySceneCommand,
+        _card_cue: Option<OverlayCue>,
+    ) -> Option<OverlayRenderReport> {
+        None
+    }
+
+    /// Toggles temporary capture visibility for **annotation/drawing/spotlight** surfaces only.
+    /// Notch, controls strip, provenance badge, and Y/N or question overlays stay permanently masked.
+    fn set_capture_visible(&self, _visible: bool) {}
+
+    /// Tight virtual-desktop bounds across drawn annotation items (used for token-saving ROI verify crops).
+    fn verification_bounds(&self) -> Option<Rect> {
+        None
+    }
+
+    /// Returns the most recent local CPU render report (`None` for mock sinks).
+    fn last_render_report(&self) -> Option<OverlayRenderReport> {
+        None
+    }
 }
 
 /// Live Win32 Direct2D click-through overlay adapter backing [`UiOverlaySink`].
@@ -575,6 +668,34 @@ impl UiOverlaySink for WindowsUiOverlaySink {
         if let Err(err) = self.handle.clear() {
             tracing::warn!("overlay clear failed: {err}");
         }
+    }
+
+    fn apply_scene(
+        &self,
+        cmd: OverlaySceneCommand,
+        card_cue: Option<OverlayCue>,
+    ) -> Option<OverlayRenderReport> {
+        match self.handle.apply_scene(cmd, card_cue) {
+            Ok(rep) => Some(rep),
+            Err(err) => {
+                tracing::warn!("overlay apply_scene failed: {err}");
+                None
+            }
+        }
+    }
+
+    fn set_capture_visible(&self, visible: bool) {
+        if let Err(err) = self.handle.set_capture_visible(visible) {
+            tracing::warn!("overlay set_capture_visible({visible}) failed: {err}");
+        }
+    }
+
+    fn verification_bounds(&self) -> Option<Rect> {
+        self.handle.verification_bounds()
+    }
+
+    fn last_render_report(&self) -> Option<OverlayRenderReport> {
+        Some(self.handle.last_render_report())
     }
 }
 
@@ -639,5 +760,43 @@ impl UiOverlaySink for LazyWindowsUiOverlaySink {
         if let Some(sink) = guard.as_ref() {
             sink.clear();
         }
+    }
+
+    fn apply_scene(
+        &self,
+        cmd: OverlaySceneCommand,
+        card_cue: Option<OverlayCue>,
+    ) -> Option<OverlayRenderReport> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return None;
+        };
+        if guard.is_none() {
+            *guard = match &self.on_action {
+                Some(cb) => {
+                    let cb = std::sync::Arc::clone(cb);
+                    WindowsUiOverlaySink::spawn_with_actions(move |act| cb(act)).ok()
+                }
+                None => WindowsUiOverlaySink::spawn().ok(),
+            };
+        }
+        guard.as_ref().and_then(|s| s.apply_scene(cmd, card_cue))
+    }
+
+    fn set_capture_visible(&self, visible: bool) {
+        if let Ok(guard) = self.inner.lock()
+            && let Some(sink) = guard.as_ref()
+        {
+            sink.set_capture_visible(visible);
+        }
+    }
+
+    fn verification_bounds(&self) -> Option<Rect> {
+        let guard = self.inner.lock().ok()?;
+        guard.as_ref()?.verification_bounds()
+    }
+
+    fn last_render_report(&self) -> Option<OverlayRenderReport> {
+        let guard = self.inner.lock().ok()?;
+        guard.as_ref()?.last_render_report()
     }
 }

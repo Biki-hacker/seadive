@@ -44,7 +44,10 @@ pub use cursor::{
     pulse_agent_cursor, shutdown_agent_cursor,
 };
 pub use dpapi::{protect_bytes, unprotect_bytes};
-pub use dpi::{enable_per_monitor_v2_dpi, virtual_screen_bounds, window_dpi};
+pub use dpi::{
+    MonitorDisplayInfo, enable_per_monitor_v2_dpi, enumerate_monitors, virtual_screen_bounds,
+    window_dpi,
+};
 pub use drives::fixed_non_system_drive_roots;
 pub use dwm::{
     WindowBackdrop, WindowChromeOptions, apply_window_chrome, is_windows_11_or_newer,
@@ -64,15 +67,15 @@ pub use ocr::{
 };
 pub use overlay::{
     HighlightShape, OverlayAction, OverlayActions, OverlayArrow, OverlayCue, OverlayHandle,
-    OverlayIntent, OverlayTarget, TypewriterReveal, choose_highlight_shape,
-    compute_arrow_endpoints, compute_centered_callout_rect, compute_compact_callout_rect,
-    poll_left_click_inside_rect,
+    OverlayIntent, OverlayRenderReport, OverlaySceneCommand, OverlayTarget, TypewriterReveal,
+    choose_highlight_shape, compute_arrow_endpoints, compute_bottom_right_callout_rect,
+    compute_centered_callout_rect, compute_compact_callout_rect, poll_left_click_inside_rect,
 };
 pub use uia::{UiaClient, bump_uia_cache_epoch};
 pub use window::{
     DesktopIconInfo, WinEventKind, WinEventWatcher, WindowArrangeMode, active_window,
     active_window_id, arrange_window, close_window, cursor_position, enumerate_desktop_icons,
-    enumerate_windows, find_taskbar_window, focus_window, inspect_window, move_resize_window,
-    primary_monitor_rect, validate_window, wait_for_window_event, window_bounds_state,
-    window_capture_origin,
+    enumerate_windows, find_taskbar_window, flush_dwm_frame, focus_window, inspect_window,
+    move_resize_window, primary_monitor_rect, validate_window, wait_for_window_event,
+    window_bounds_state, window_capture_affinity_excluded, window_capture_origin,
 };

@@ -1,8 +1,10 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use seadive_core::{Rect, ScreenPoint, VirtualScreenBounds};
 use seadive_windows::{
     HighlightShape, OverlayActions, OverlayArrow, OverlayCue, OverlayHandle, OverlayIntent,
     OverlayTarget, TypewriterReveal, choose_highlight_shape, compute_arrow_endpoints,
-    compute_centered_callout_rect, compute_compact_callout_rect,
+    compute_bottom_right_callout_rect, compute_centered_callout_rect, compute_compact_callout_rect,
 };
 
 #[test]
@@ -66,6 +68,18 @@ fn compact_callout_placement_avoids_target_and_clamps_to_screen_bounds() {
     assert_eq!(centered.top, 470);
     assert_eq!(centered.width(), 360);
     assert_eq!(centered.height(), 140);
+
+    let work_area = Rect {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1032,
+    };
+    let br = compute_bottom_right_callout_rect(work_area, 320, 110);
+    assert_eq!(br.right, 1904);
+    assert_eq!(br.bottom, 1016);
+    assert_eq!(br.left, 1584);
+    assert_eq!(br.top, 906);
 }
 
 #[test]
@@ -206,5 +220,211 @@ fn direct2d_overlay_renders_circles_boxes_arrows_and_free_text() {
     });
     assert!(res.is_ok(), "freeform overlay render failed: {res:?}");
     std::thread::sleep(std::time::Duration::from_millis(60));
+    assert!(handle.clear().is_ok());
+}
+
+#[test]
+fn sparse_scene_renders_svg_primitives_and_enforces_selective_capture_affinity() {
+    use seadive_core::{
+        AnnotationColor, AnnotationMode, AnnotationShape, ArrowHeadStyle, OverlayAnchor,
+        OverlayAnimation, OverlaySpotlight, ScreenAnnotation, SpotlightCutout, SpotlightShape,
+    };
+    use seadive_windows::{OverlaySceneCommand, window_capture_affinity_excluded};
+
+    let handle = match OverlayHandle::spawn() {
+        Ok(h) => h,
+        Err(err) => panic!("failed spawning overlay thread: {err}"),
+    };
+
+    let cmd = OverlaySceneCommand {
+        mode: AnnotationMode::Replace,
+        layer: "scene".to_string(),
+        items: vec![
+            ScreenAnnotation {
+                shape: AnnotationShape::Circle,
+                id: Some("c1".to_string()),
+                point: Some(ScreenPoint { x: 90, y: 90 }),
+                radius: Some(26),
+                stroke_hex: Some("#38BDF8".to_string()),
+                fill_hex: Some("#38BDF833".to_string()),
+                animation: OverlayAnimation::FadeIn,
+                ..Default::default()
+            },
+            ScreenAnnotation {
+                shape: AnnotationShape::Arrow,
+                id: Some("a1".to_string()),
+                from: Some(ScreenPoint { x: 120, y: 120 }),
+                to: Some(ScreenPoint { x: 240, y: 200 }),
+                arrow_head: Some(ArrowHeadStyle::Curved),
+                color: AnnotationColor::Amber,
+                dashed: true,
+                ..Default::default()
+            },
+            ScreenAnnotation {
+                shape: AnnotationShape::Path,
+                id: Some("p1".to_string()),
+                d: Some("M 600 100 C 660 40 740 160 800 100".to_string()),
+                stroke_hex: Some("#34D399".to_string()),
+                stroke_width_tenths: Some(40),
+                ..Default::default()
+            },
+            ScreenAnnotation {
+                shape: AnnotationShape::Card,
+                id: Some("score".to_string()),
+                rect: Some(Rect {
+                    left: 600,
+                    top: 180,
+                    right: 780,
+                    bottom: 250,
+                }),
+                label: Some("Score".to_string()),
+                value: Some("12 - 8".to_string()),
+                ..Default::default()
+            },
+            ScreenAnnotation {
+                shape: AnnotationShape::Progress,
+                id: Some("prog".to_string()),
+                rect: Some(Rect {
+                    left: 600,
+                    top: 270,
+                    right: 780,
+                    bottom: 298,
+                }),
+                progress_pct: Some(72),
+                label: Some("Build".to_string()),
+                ..Default::default()
+            },
+            ScreenAnnotation {
+                shape: AnnotationShape::Svg,
+                id: Some("svg1".to_string()),
+                rect: Some(Rect {
+                    left: 820,
+                    top: 100,
+                    right: 920,
+                    bottom: 200,
+                }),
+                svg: Some(
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" fill="none" stroke="#F43F5E" stroke-width="6"/><text x="50" y="57" text-anchor="middle" font-size="24" fill="#FFFFFF">AI</text></svg>"##
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        ],
+        anchor: OverlayAnchor::Screen,
+        spotlight: Some(OverlaySpotlight {
+            cutouts: vec![SpotlightCutout {
+                rect: Rect {
+                    left: 60,
+                    top: 60,
+                    right: 120,
+                    bottom: 120,
+                },
+                shape: SpotlightShape::Circle,
+            }],
+            dim_opacity_bps: Some(3500),
+        }),
+        ..Default::default()
+    };
+
+    let rep = handle.apply_scene(cmd, None).expect("apply_scene succeeds");
+    assert_eq!(rep.item_count, 6);
+    assert!(
+        rep.surface_count >= 2,
+        "sparse items should split across >=2 compact surfaces, got {}",
+        rep.surface_count
+    );
+    assert!(
+        rep.visible_pixels > 500,
+        "expected rendered pixels > 500, got {}",
+        rep.visible_pixels
+    );
+    assert!(rep.has_spotlight);
+    assert!(rep.bounds.is_some());
+
+    // By default, BOTH controls strip AND drawing surfaces are capture-excluded.
+    let (_card, ctrl, surfaces, spotlights, _sens) = handle.diagnostic_hwnds();
+    assert!(!surfaces.is_empty());
+    assert_eq!(window_capture_affinity_excluded(ctrl), Some(true));
+    let mut ctrl_rc = windows::Win32::Foundation::RECT::default();
+    // SAFETY: `ctrl` is a live overlay controls HWND returned by `diagnostic_hwnds()`.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+            windows::Win32::Foundation::HWND(ctrl as *mut std::ffi::c_void),
+            &mut ctrl_rc,
+        )
+        .expect("GetWindowRect on controls pill");
+    }
+    assert_eq!(ctrl_rc.right - ctrl_rc.left, 320);
+    assert_eq!(ctrl_rc.bottom - ctrl_rc.top, 40);
+    assert_eq!(window_capture_affinity_excluded(surfaces[0]), Some(true));
+    if let Some(&sp) = spotlights.first() {
+        assert_eq!(window_capture_affinity_excluded(sp), Some(true));
+    }
+
+    // Verification reveal unmasks ONLY drawing/spotlight surfaces; controls strip stays masked!
+    handle.set_capture_visible(true).expect("reveal succeeds");
+    assert_eq!(window_capture_affinity_excluded(ctrl), Some(true));
+    assert_eq!(window_capture_affinity_excluded(surfaces[0]), Some(false));
+    if let Some(&sp) = spotlights.first() {
+        assert_eq!(window_capture_affinity_excluded(sp), Some(false));
+    }
+
+    // Re-masking restores `WDA_EXCLUDEFROMCAPTURE`.
+    handle.set_capture_visible(false).expect("remask succeeds");
+    assert_eq!(window_capture_affinity_excluded(surfaces[0]), Some(true));
+
+    // Sensitive Y/N confirmation overlay ALWAYS stays capture-excluded even if reveal is requested.
+    handle
+        .show(OverlayCue {
+            title: "Confirm Action (Y/N)".to_string(),
+            message: "Delete temp.txt?".to_string(),
+            hint: None,
+            intent: OverlayIntent::UserQuestion,
+            step_progress: None,
+            targets: Vec::new(),
+            arrows: Vec::new(),
+            animate_typing: false,
+            centered: true,
+            actions: OverlayActions::ConfirmYesNo,
+        })
+        .expect("show confirm");
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    handle
+        .set_capture_visible(true)
+        .expect("reveal with confirm");
+    let (card, ctrl, _surfaces, _spotlights, sens) = handle.diagnostic_hwnds();
+    assert!(sens, "ConfirmYesNo card must be marked sensitive");
+    assert_eq!(window_capture_affinity_excluded(card), Some(true));
+    assert_eq!(window_capture_affinity_excluded(ctrl), Some(true));
+
+    assert!(handle.clear().is_ok());
+
+    // Malicious SVG renders 0 pixels (blocked by sanitizer).
+    let bad_rep = handle
+        .apply_scene(
+            OverlaySceneCommand {
+                mode: AnnotationMode::Replace,
+                layer: "default".to_string(),
+                items: vec![ScreenAnnotation {
+                    shape: AnnotationShape::Svg,
+                    rect: Some(Rect {
+                        left: 100,
+                        top: 100,
+                        right: 220,
+                        bottom: 220,
+                    }),
+                    svg: Some(
+                        r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><rect width="100" height="100" fill="red"/></svg>"#
+                            .to_string(),
+                    ),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("apply bad svg");
+    assert_eq!(bad_rep.visible_pixels, 0);
+
     assert!(handle.clear().is_ok());
 }

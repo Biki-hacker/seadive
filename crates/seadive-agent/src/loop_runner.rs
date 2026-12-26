@@ -294,6 +294,7 @@ impl crate::orchestrator::Orchestrator {
         let mut invalid_plan_retries = 0usize;
         let mut consecutive_failed_turns = 0usize;
         let mut consecutive_vision_requests = 0usize;
+        let mut consecutive_observe_only_turns = 0usize;
         let mut previous_plan_sig: Option<u64> = None;
         let mut previous_context_sig: Option<u64> = None;
         let mut repeated_plan_runs = 0usize;
@@ -358,6 +359,7 @@ impl crate::orchestrator::Orchestrator {
                 previous_context_sig = None;
                 consecutive_failed_turns = 0;
                 consecutive_vision_requests = 0;
+                consecutive_observe_only_turns = 0;
                 suppress_next_vision = false;
                 next_turn_needs_vision = observer.vision_enabled();
                 next_look_region = None;
@@ -682,6 +684,38 @@ impl crate::orchestrator::Orchestrator {
                     ..Default::default()
                 }
             };
+            // Temporarily unmask ONLY annotation/drawing/spotlight surfaces during explicit overlay
+            // verification capture (notch, 4 notch buttons, cursor, controls strip, and Y/N dialogs
+            // remain permanently `WDA_EXCLUDEFROMCAPTURE`). Immediately re-masked on Drop!
+            struct OverlayCaptureRevealGuard<'a> {
+                sink: Option<&'a dyn UiOverlaySink>,
+                revealed: bool,
+            }
+            impl Drop for OverlayCaptureRevealGuard<'_> {
+                fn drop(&mut self) {
+                    if self.revealed
+                        && let Some(sink) = self.sink
+                    {
+                        sink.set_capture_visible(false);
+                    }
+                }
+            }
+            let reveal_for_verify =
+                overlay_verification_pending && turn_obs_plan.need_vision && overlay.is_some();
+            let _reveal_guard = if reveal_for_verify {
+                if let Some(ui) = overlay {
+                    ui.set_capture_visible(true);
+                }
+                OverlayCaptureRevealGuard {
+                    sink: overlay,
+                    revealed: true,
+                }
+            } else {
+                OverlayCaptureRevealGuard {
+                    sink: None,
+                    revealed: false,
+                }
+            };
             // Overlap Start Menu app lookup with desktop/browser observation when a local app is requested.
             let observe_fut = observer.observe_with_plan(
                 turn,
@@ -710,6 +744,7 @@ impl crate::orchestrator::Orchestrator {
             };
             let (obs_res, (prefetched_start_entry, prefetched_reg_path)) =
                 tokio::join!(observe_fut, app_lookup_fut);
+            drop(_reveal_guard);
             let mut snapshot = match obs_res {
                 Ok(s) => s,
                 Err(err) => {
@@ -1436,6 +1471,7 @@ impl crate::orchestrator::Orchestrator {
                 }
             }
 
+            let was_overlay_verify_turn = overlay_verification_pending;
             if snapshot.screenshot.is_some() {
                 overlay_verification_pending = false;
             }
@@ -1575,6 +1611,48 @@ impl crate::orchestrator::Orchestrator {
             {
                 raw_snapshot_for_diff = Some((Arc::new(cropped), cropped_origin));
                 is_zoomed_roi_frame = true;
+            } else if was_overlay_verify_turn
+                && let Some(ui) = overlay
+                && let Some(vb) = ui.verification_bounds()
+                && !ui.last_render_report().is_some_and(|r| r.has_spotlight)
+                && let Some((ref raw_f, raw_orig)) = raw_snapshot_for_diff
+            {
+                // Token-saving overlay verification ROI crop: pad drawn area by 140 px for context;
+                // only crop when strictly under 60% of the captured frame so nothing important is clipped.
+                let pad = 140i32;
+                let frame_r = Rect {
+                    left: raw_orig.x,
+                    top: raw_orig.y,
+                    right: raw_orig
+                        .x
+                        .saturating_add(i32::try_from(raw_f.width).unwrap_or(0)),
+                    bottom: raw_orig
+                        .y
+                        .saturating_add(i32::try_from(raw_f.height).unwrap_or(0)),
+                };
+                let padded = Rect {
+                    left: vb.left.saturating_sub(pad).max(frame_r.left),
+                    top: vb.top.saturating_sub(pad).max(frame_r.top),
+                    right: vb.right.saturating_add(pad).min(frame_r.right),
+                    bottom: vb.bottom.saturating_add(pad).min(frame_r.bottom),
+                };
+                let frame_area =
+                    i64::from(frame_r.width().max(1)) * i64::from(frame_r.height().max(1));
+                let padded_area =
+                    i64::from(padded.width().max(0)) * i64::from(padded.height().max(0));
+                if padded.width() >= 160
+                    && padded.height() >= 120
+                    && padded_area * 100 < frame_area * 60
+                    && let Some((cropped, cropped_origin)) =
+                        crop_physical_roi(raw_f, raw_orig, padded)
+                {
+                    raw_snapshot_for_diff = Some((Arc::new(cropped), cropped_origin));
+                    is_zoomed_roi_frame = true;
+                    recent_window.push(format!(
+                        "overlay_verify_crop: [{},{}..{},{}] (annotations temporarily unmasked; notch/buttons/Y-N stay hidden)",
+                        padded.left, padded.top, padded.right, padded.bottom
+                    ));
+                }
             }
             let uia_canvas_surface = detect_uia_canvas_surface(&snapshot.observation);
             let detected_canvas_roi = resolve_canvas_candidate_rect(
@@ -2414,6 +2492,41 @@ impl crate::orchestrator::Orchestrator {
             if turn_plan.done || !turn_plan.steps.is_empty() {
                 consecutive_vision_requests = 0;
             }
+            const MAX_CONSECUTIVE_OBSERVE_ONLY_TURNS: usize = 5;
+            let observe_only_turn = !turn_plan.done
+                && !turn_plan.blocked
+                && !turn_plan.steps.is_empty()
+                && turn_plan.steps.iter().all(|s| {
+                    matches!(
+                        s.action,
+                        ActionKind::Observe { .. }
+                            | ActionKind::LookAtRegion { .. }
+                            | ActionKind::Wait { .. }
+                    )
+                });
+            if observe_only_turn {
+                consecutive_observe_only_turns = consecutive_observe_only_turns.saturating_add(1);
+                if consecutive_observe_only_turns >= MAX_CONSECUTIVE_OBSERVE_ONLY_TURNS {
+                    return AgentLoopReport {
+                        task_id,
+                        final_state: TaskState::Failed,
+                        summary,
+                        turns_executed: turn,
+                        steps: all_steps,
+                        audit: all_audit,
+                        error: Some(format!(
+                            "stopped after {consecutive_observe_only_turns} consecutive observe/look_at_region turns without acting"
+                        )),
+                    };
+                }
+                if consecutive_observe_only_turns >= 3 {
+                    turn_notes.push(format!(
+                        "observation_loop_warning: {consecutive_observe_only_turns} consecutive observe/look_at_region turns without acting (only one look_at_region applies per turn) — act NOW using the coordinates already visible, or set blocked:true if the target is absent"
+                    ));
+                }
+            } else if !turn_plan.steps.is_empty() || turn_plan.done {
+                consecutive_observe_only_turns = 0;
+            }
             if !plan_has_visual_annotation(&turn_plan.steps)
                 && verification_screenshot_available
                 && !ink_verification_blocked
@@ -2821,7 +2934,7 @@ impl crate::orchestrator::Orchestrator {
             }
 
             if config.guide_mode {
-                apply_annotate_steps_to_overlay(
+                let render_rep = apply_annotate_steps_to_overlay(
                     &turn_plan.steps,
                     overlay,
                     &mut overlay_guard.clear_on_drop,
@@ -2839,6 +2952,16 @@ impl crate::orchestrator::Orchestrator {
                 if annotate_visual {
                     visual_verification_required = true;
                     visual_verification_confirmed = false;
+                    overlay_verification_pending = true;
+                    if let Some(rep) = render_rep
+                        && rep.visible_pixels == 0
+                        && !rep.has_spotlight
+                    {
+                        turn_notes.push(
+                            "overlay_render_warning: local CPU pixel check saw 0 visible drawn pixels (off-screen/blocked SVG/empty bounds); adjust coordinates or markup before claiming done"
+                                .to_string(),
+                        );
+                    }
                 }
                 let guided_steps: Vec<&ActionStep> = turn_plan
                     .steps
@@ -3478,18 +3601,29 @@ impl crate::orchestrator::Orchestrator {
                         cached_taskbar_items = None;
                     }
                     let executed_visual = plan_has_visual_annotation(executed_slice);
-                    if executed_visual {
-                        visual_verification_required = true;
-                        visual_verification_confirmed = false;
-                        // Overlays carry `WDA_EXCLUDEFROMCAPTURE`, so DWM hides them from capture
-                        // with zero flicker and zero 150 ms settle sleep.
-                    }
-                    apply_annotate_steps_to_overlay(
+                    let render_rep = apply_annotate_steps_to_overlay(
                         executed_slice,
                         overlay,
                         &mut overlay_guard.clear_on_drop,
                         &emit,
                     );
+                    if executed_visual {
+                        visual_verification_required = true;
+                        visual_verification_confirmed = false;
+                        // Unmask annotation/drawing surfaces strictly during the next verification
+                        // screenshot (notch, 4 notch buttons, cursor, controls strip, and Y/N stay
+                        // permanently `WDA_EXCLUDEFROMCAPTURE`).
+                        overlay_verification_pending = true;
+                        if let Some(rep) = render_rep
+                            && rep.visible_pixels == 0
+                            && !rep.has_spotlight
+                        {
+                            turn_notes.push(
+                                "overlay_render_warning: local CPU pixel check saw 0 visible drawn pixels (off-screen/blocked SVG/empty bounds); adjust coordinates or markup before claiming done"
+                                    .to_string(),
+                            );
+                        }
+                    }
                     if executed_slice.iter().any(|s| {
                         matches!(
                             s.action.permission_class(),
@@ -3758,13 +3892,23 @@ impl crate::orchestrator::Orchestrator {
                         if plan_has_visual_annotation(&verified_steps) {
                             visual_verification_required = true;
                             visual_verification_confirmed = false;
+                            overlay_verification_pending = true;
                         }
-                        apply_annotate_steps_to_overlay(
+                        let render_rep = apply_annotate_steps_to_overlay(
                             &verified_steps,
                             overlay,
                             &mut overlay_guard.clear_on_drop,
                             &emit,
                         );
+                        if let Some(rep) = render_rep
+                            && rep.visible_pixels == 0
+                            && !rep.has_spotlight
+                        {
+                            turn_notes.push(
+                                "overlay_render_warning: local CPU pixel check saw 0 visible drawn pixels (off-screen/blocked SVG/empty bounds)"
+                                    .to_string(),
+                            );
+                        }
                     }
                     let err_msg = report
                         .error

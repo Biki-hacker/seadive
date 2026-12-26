@@ -1,40 +1,65 @@
-# Seadive v0.1.9
+# Seadive v0.2.0
 
-Release **v0.1.9** adds local component status and on-demand downloads to the
-CLI/TUI (`seadive ui`) Setup Wizard and Settings modal, adds matching
-descriptive subtexts to the Desktop GUI Setup Wizard, and adds an uninstall
-confirmation dialog letting users keep or permanently remove their local data.
+Release **v0.2.0** upgrades Seadive's screen overlay into a 100% CPU-only
+sparse multi-surface drawing engine with sanitized static SVG rendering,
+selective `WDA_EXCLUDEFROMCAPTURE` self-isolation, bottom-right drawing controls,
+and improved annotation routing and provider resilience.
 
-## What's new in v0.1.9
+## What's new in v0.2.0
 
-- **CLI/TUI local components (`seadive-cli`):**
-  - Adds a **Local Components** section to Step 3 of the `seadive ui` Setup
-    Wizard (`[F1]` / `--setup`) showing **Windows OCR** (built-in), **Moonshine
-    Medium STT** (`~257 MiB` download), and **Icon Detection ONNX** (`~3 MiB`
-    download), with descriptive subtexts matching the GUI and keyboard
-    navigation (`Tab`/`Up`/`Down` + `Enter`/`Space` to download without
-    modifying form fields).
-  - Adds **Windows OCR** (`Built-in (no download)`) and **Icon Detection ONNX**
-    (status + `Enter` to download) to `[F3] Settings` directly below
-    **Moonshine STT (CPU)**, with row-specific descriptions in the modal footer.
-  - Handles asynchronous `OmniParser-icon_detect` download completion via
-    `TuiUpdateEvent::IconDetectFinished`, refreshing installed status when
-    opening Setup Wizard or Settings.
-- **Desktop GUI Setup Wizard (`seadive-gui`):**
-  - Updates all three local component rows (`Windows OCR`, `Moonshine Medium
-    STT`, and `Icon Detection ONNX`) in the Setup Wizard to use the consistent
-    `settings_row` layout with short subtexts explaining each component's role.
-- **Uninstaller user-data choice (`scripts/installer/seadive.iss`):**
-  - Adds a `SuppressibleTaskDialogMsgBox` confirmation on uninstall when
-    `%APPDATA%\Seadive` or `%LOCALAPPDATA%\Seadive` exists, letting users either
-    **Keep user data (recommended, safe default for silent uninstalls)** or
-    **Delete everything** (removing `config.toml`, `gui-prefs.json`,
-    `keys.dpapi`, `seadive.db*`, downloaded models, `hw_profile.json`,
-    `chrome-profile`, `bench-sandbox`, and `gui-crash.log`). Reports an error if
-    any directory cannot be deleted because a file is still in use.
-- **Tests:**
-  - Adds TUI unit tests verifying `[F3] Settings` row listing/index shifts and
-    Setup Wizard Step 3 local component rendering and typing guards.
+- **CPU-only sparse multi-surface overlay engine (`seadive-windows`):**
+  - Replaces the single flat overlay surface with a modular
+    `crates/seadive-windows/src/overlay/` engine (`Direct2D` software +
+    `DirectWrite` + pure-Rust `resvg 0.45.1`, Apache-2.0/MIT, with zero GPU/D3D
+    or browser-runtime dependency).
+  - Supports vector and UI primitives (`box`, `circle`, `ellipse`, `line`,
+    `arrow`, `polyline`, `spline`, `arc`, `bezier`, `path`, `text`, `badge`,
+    `card`, `progress`, and `svg`), `#RRGGBB[AA]` colors, stroke widths, dashed
+    and filled styles, opacity, font sizing, bold text, arrow head styles,
+    z-ordering, rotation, self-stopping animations (`fade_in`, `draw_in`,
+    `pulse`), TTL expiry, per-monitor spotlight cutouts (capped at 65% opacity),
+    and debounced `SetWinEventHook` window-anchor tracking.
+  - Clusters distant shapes across up to 12 compact layered HWNDs per monitor
+    DPI so sparse drawings stay cheap in memory and CPU.
+- **Selective capture self-isolation & anti-spoofing:**
+  - Permanently enforces `WDA_EXCLUDEFROMCAPTURE` on the floating notch and its
+    4 buttons, virtual cursor, controls strip (`AI Overlay · Turn Off
+    [Ctrl+Alt+X]`, `Yes`/`No`), and `ConfirmYesNo` / `UserQuestion` / centered
+    cards.
+  - Annotation and spotlight surfaces default to excluded and unmask
+    (`WDA_NONE` + `DwmFlush()`) strictly during explicit local verification
+    capture, re-masking immediately via an RAII drop guard before any LLM call.
+  - Hides freeform annotation and spotlight surfaces whenever `ConfirmYesNo`
+    is visible so drawings cannot obscure or spoof approval controls.
+- **Static SVG sanitizer (`overlay/svg.rs`):**
+  - Compiles `resvg` with `raster-images`, `svgz`, and `memmap-fonts` disabled
+    and hard-rejects all image hrefs.
+  - Blocks `<!DOCTYPE`/`<!ENTITY`, `<script>`, `<foreignObject>`, `<iframe>`,
+    `<object>`, `<embed>`, audio/video/image elements, animations, `<link>`,
+    `on*=`/`src=` attributes, external/`data:` URLs, and non-`#id` `url()`
+    references; caps size (`32 KiB`), elements (`512`), depth (`24`), and
+    dimensions (`2048×2048` px), with a bounded 16-entry BGRA8 cache.
+- **Bottom-right drawing controls (`overlay/mod.rs`):**
+  - Docks drawing-task text cards and the standalone **`AI Overlay · Turn Off
+    [Ctrl+Alt+X]`** pill at the bottom-right corner above the taskbar (leaving
+    `guide` callouts near their targets and `ConfirmYesNo` dialogs centered).
+  - Enlarges the drawing-specific **`AI Overlay · Turn Off [Ctrl+Alt+X]`** pill
+    to `320 × 40 px` (`15 DIP` bold, `1.8 px` border, `20 px` capsule radius)
+    for clear visibility without obscuring the scene.
+- **Annotation routing, schema & provider resilience (`seadive-core`, `seadive-intelligence`, `seadive-agent`):**
+  - Routes screen/overlay/SVG/`circles`/`boxes around` requests directly to
+    `annotate_screen` instead of launching MS Paint unless an explicit canvas
+    app is named, and adds parser aliases (`overlay`, `draw_overlay`,
+    `draw_svg`).
+  - Accepts `center` as a serde alias for `ScreenAnnotation::point` (matching
+    `CanvasPrimitive`) and lists `rx`, `ry`, `start_deg`, and `end_deg` in
+    `ACTION_SCHEMA_SPEC`.
+  - Defaults `Google`, `DeepSeek`, and `*.sarvam.ai` endpoints to
+    `json_object` mode and automatically downgrades strict `json_schema`
+    requests to `json_object` on timeout.
+  - Adds local `visible_pixels == 0` warnings, `+140 px` ROI verification crops
+    when annotations cover `< 60%` of the frame without a spotlight, and a
+    bounded `consecutive_observe_only_turns` guard (warns at 3, stops at 5).
 
 ## Download assets
 
@@ -51,6 +76,9 @@ The GitHub Release publishes:
 - Target platform: Windows 10 (1903+) / Windows 11 x64 (compatible with Intel,
   AMD, and Windows ARM64 x64 emulation) with Microsoft Visual C++ 2015–2022
   Redistributable (x64).
+- Overlays run strictly on CPU (`Direct2D` software + `DirectWrite` + `resvg`),
+  supporting HDR monitors via SDR BGRA8 layered surfaces mapped by Windows' SDR
+  white-level slider.
 - API keys stored in `keys.dpapi` are encrypted for the current Windows user
   account via DPAPI (`CryptProtectData`); they are never written to
   `config.toml` or printed in full by the UI/CLI.

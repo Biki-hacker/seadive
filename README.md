@@ -82,11 +82,14 @@ service.
   Anthropic, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, and local
   Ollama (plus custom OpenAI-compatible endpoints), with provider- and
   model-specific thinking/reasoning depth controls.
-- **Safety controls & overlays:** confirmation by default (persisted across
-  restarts), typed and validated actions, always-on-top overlays with clickable
-  **Yes / No / Turn Off** buttons and global hotkeys, `Esc×2` runtime abort,
-  protected filesystem locations, cancellation, and an inspectable action
-  history.
+- **Safety controls & CPU-only overlays:** confirmation by default (persisted
+  across restarts), typed and validated actions, sparse multi-surface
+  click-through overlays (`Direct2D` software + `DirectWrite` + sanitized static
+  `resvg` SVG primitives, spotlight cutouts, TTL expiry, and window anchors)
+  with selective `WDA_EXCLUDEFROMCAPTURE` isolation, a bottom-right
+  **AI Overlay · Turn Off** pill for drawing tasks, **Yes / No / Turn Off**
+  buttons and global hotkeys, `Esc×2` runtime abort, protected filesystem
+  locations, cancellation, and an inspectable action history.
 - **Browser and computer workflows:** pooled loopback-only Chrome DevTools
   Protocol integration, primary logged-in Chrome profile launching, scoped
   filesystem operations, and bounded process execution.

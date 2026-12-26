@@ -22,7 +22,9 @@ pub use desktop::{
 pub use error::{ConfigError, CoreError, DesktopError};
 pub use hash::sha256_hex;
 pub use task::{
-    ActionId, ActionKind, ActionStep, ActionTarget, AnnotationColor, AnnotationShape,
-    CanvasPrimitive, FailureClass, MouseButtonKind, PermissionClass, ScreenAnnotation, TaskId,
-    TaskState, VerificationSpec, WindowArrangeKind,
+    ActionId, ActionKind, ActionStep, ActionTarget, AnnotationColor, AnnotationMode,
+    AnnotationShape, ArrowHeadStyle, CanvasPrimitive, FailureClass, MAX_SPOTLIGHT_OPACITY_BPS,
+    MouseButtonKind, OverlayAnchor, OverlayAnimation, OverlaySpotlight, PermissionClass,
+    ScreenAnnotation, SpotlightCutout, SpotlightShape, TaskId, TaskState, VerificationSpec,
+    WindowArrangeKind, parse_hex_color,
 };

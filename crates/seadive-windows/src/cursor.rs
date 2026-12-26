@@ -464,6 +464,7 @@ fn render_cursor(hwnd: HWND, state: &mut CursorState) {
         );
         if !state.visible {
             state.visible = true;
+            crate::window::exclude_window_from_capture(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,

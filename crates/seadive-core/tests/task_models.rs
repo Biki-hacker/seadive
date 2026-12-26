@@ -1,9 +1,10 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use seadive_core::{
-    ActionKind, ActionTarget, AnnotationColor, AnnotationShape, CoreError, FailureClass,
-    MouseButtonKind, PermissionClass, Rect, ScreenAnnotation, ScreenPoint, TaskState, UiQuery,
-    UiTargetRef, WindowId,
+    ActionKind, ActionTarget, AnnotationColor, AnnotationMode, AnnotationShape, CoreError,
+    FailureClass, MouseButtonKind, OverlayAnchor, OverlaySpotlight, PermissionClass, Rect,
+    ScreenAnnotation, ScreenPoint, SpotlightCutout, SpotlightShape, TaskState, UiQuery,
+    UiTargetRef, WindowId, parse_hex_color,
 };
 
 #[test]
@@ -209,58 +210,105 @@ fn action_validation_and_permission_classification() {
                     right: 400,
                     bottom: 260,
                 }),
-                point: None,
-                radius: None,
-                from: None,
-                to: None,
                 label: Some("Input".to_string()),
                 step: Some(1),
+                ..Default::default()
             },
             ScreenAnnotation {
                 shape: AnnotationShape::Circle,
                 color: AnnotationColor::Green,
-                rect: None,
                 point: Some(ScreenPoint { x: 430, y: 230 }),
                 radius: Some(20),
-                from: None,
-                to: None,
-                label: None,
                 step: Some(2),
+                ..Default::default()
             },
             ScreenAnnotation {
                 shape: AnnotationShape::Arrow,
                 color: AnnotationColor::Amber,
-                rect: None,
-                point: None,
-                radius: None,
                 from: Some(ScreenPoint { x: 50, y: 120 }),
                 to: Some(ScreenPoint { x: 100, y: 200 }),
                 label: Some("Click".to_string()),
-                step: None,
+                ..Default::default()
             },
             ScreenAnnotation {
                 shape: AnnotationShape::Text,
                 color: AnnotationColor::Red,
-                rect: None,
                 point: Some(ScreenPoint { x: 250, y: 150 }),
-                radius: None,
-                from: None,
-                to: None,
                 label: Some("Look here".to_string()),
-                step: None,
+                ..Default::default()
+            },
+            ScreenAnnotation {
+                shape: AnnotationShape::Svg,
+                id: Some("diagram".to_string()),
+                rect: Some(Rect {
+                    left: 50,
+                    top: 50,
+                    right: 250,
+                    bottom: 250,
+                }),
+                svg: Some(
+                    r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" fill="#38BDF8"/></svg>"##
+                        .to_string(),
+                ),
+                ..Default::default()
             },
         ],
         clear: false,
+        mode: AnnotationMode::Upsert,
+        layer: Some("hud".to_string()),
+        ids: Vec::new(),
+        ttl_ms: Some(10_000),
+        anchor: OverlayAnchor::Screen,
+        spotlight: Some(OverlaySpotlight {
+            cutouts: vec![SpotlightCutout {
+                rect: Rect {
+                    left: 100,
+                    top: 200,
+                    right: 400,
+                    bottom: 260,
+                },
+                shape: SpotlightShape::RoundedBox,
+            }],
+            dim_opacity_bps: Some(4500),
+        }),
+        verify_overlay: true,
     };
     assert_eq!(annotate.permission_class(), PermissionClass::Read);
     assert!(annotate.is_safe_to_retry());
     annotate.validate().unwrap();
+    assert_eq!(parse_hex_color("#38BDF8"), Some([0x38, 0xBD, 0xF8, 0xFF]));
+    assert_eq!(parse_hex_color("#38BDF880"), Some([0x38, 0xBD, 0xF8, 0x80]));
+    assert_eq!(parse_hex_color("not-hex"), None);
+
+    assert!(
+        OverlaySpotlight {
+            cutouts: vec![SpotlightCutout {
+                rect: Rect {
+                    left: 10,
+                    top: 10,
+                    right: 100,
+                    bottom: 100,
+                },
+                shape: SpotlightShape::RoundedBox,
+            }],
+            dim_opacity_bps: Some(9000),
+        }
+        .validate()
+        .is_err()
+    );
 
     let clear_overlay = ActionKind::AnnotateScreen {
         title: None,
         message: None,
         annotations: Vec::new(),
         clear: true,
+        mode: AnnotationMode::Replace,
+        layer: None,
+        ids: Vec::new(),
+        ttl_ms: None,
+        anchor: OverlayAnchor::Screen,
+        spotlight: None,
+        verify_overlay: false,
     };
     clear_overlay.validate().unwrap();
 
@@ -271,6 +319,13 @@ fn action_validation_and_permission_classification() {
             message: None,
             annotations: Vec::new(),
             clear: false,
+            mode: AnnotationMode::Replace,
+            layer: None,
+            ids: Vec::new(),
+            ttl_ms: None,
+            anchor: OverlayAnchor::Screen,
+            spotlight: None,
+            verify_overlay: false,
         }
         .validate()
         .is_err()
@@ -281,16 +336,18 @@ fn action_validation_and_permission_classification() {
             message: None,
             annotations: vec![ScreenAnnotation {
                 shape: AnnotationShape::Arrow,
-                color: AnnotationColor::Cyan,
-                rect: None,
-                point: None,
-                radius: None,
                 from: Some(ScreenPoint { x: 10, y: 10 }),
                 to: Some(ScreenPoint { x: 10, y: 10 }),
-                label: None,
-                step: None,
+                ..Default::default()
             }],
             clear: false,
+            mode: AnnotationMode::Replace,
+            layer: None,
+            ids: Vec::new(),
+            ttl_ms: None,
+            anchor: OverlayAnchor::Screen,
+            spotlight: None,
+            verify_overlay: false,
         }
         .validate()
         .is_err()
@@ -301,16 +358,18 @@ fn action_validation_and_permission_classification() {
             message: None,
             annotations: vec![ScreenAnnotation {
                 shape: AnnotationShape::Text,
-                color: AnnotationColor::Cyan,
-                rect: None,
                 point: Some(ScreenPoint { x: 50, y: 50 }),
-                radius: None,
-                from: None,
-                to: None,
                 label: Some("   ".to_string()),
-                step: None,
+                ..Default::default()
             }],
             clear: false,
+            mode: AnnotationMode::Replace,
+            layer: None,
+            ids: Vec::new(),
+            ttl_ms: None,
+            anchor: OverlayAnchor::Screen,
+            spotlight: None,
+            verify_overlay: false,
         }
         .validate()
         .is_err()
@@ -349,16 +408,18 @@ fn launch_app_with_args_is_modifying_and_annotation_handles_i32_min() {
         message: None,
         annotations: vec![ScreenAnnotation {
             shape: AnnotationShape::Arrow,
-            color: AnnotationColor::Cyan,
-            rect: None,
-            point: None,
-            radius: None,
             from: Some(ScreenPoint { x: i32::MIN, y: 0 }),
             to: Some(ScreenPoint { x: 0, y: 0 }),
-            label: None,
-            step: None,
+            ..Default::default()
         }],
         clear: false,
+        mode: AnnotationMode::Replace,
+        layer: None,
+        ids: Vec::new(),
+        ttl_ms: None,
+        anchor: OverlayAnchor::Screen,
+        spotlight: None,
+        verify_overlay: false,
     };
     assert!(min_arrow.validate().is_err());
 

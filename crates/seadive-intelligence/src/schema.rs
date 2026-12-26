@@ -262,15 +262,53 @@ fn action_defs(flags: ToolGateFlags) -> Value {
         ]
     });
     let screen_annotation = strict_object(vec![
-        ("shape", string_enum(&["box", "circle", "arrow", "text"])),
+        (
+            "shape",
+            string_enum(&[
+                "box", "circle", "ellipse", "line", "arrow", "polyline", "spline", "arc", "bezier",
+                "path", "text", "badge", "card", "progress", "svg",
+            ]),
+        ),
         ("color", string_enum(&["cyan", "amber", "green", "red"])),
+        ("id", nullable(str_type())),
         ("rect", nullable(def_ref("rect"))),
         ("point", nullable(def_ref("screen_point"))),
         ("radius", nullable(int_type())),
+        ("rx", nullable(int_type())),
+        ("ry", nullable(int_type())),
+        ("start_deg", nullable(int_type())),
+        ("end_deg", nullable(int_type())),
         ("from", nullable(def_ref("screen_point"))),
         ("to", nullable(def_ref("screen_point"))),
+        ("control", nullable(def_ref("screen_point"))),
+        ("control2", nullable(def_ref("screen_point"))),
+        ("points", nullable(array_of(def_ref("screen_point")))),
+        ("closed", bool_type()),
+        ("d", nullable(str_type())),
+        ("svg", nullable(str_type())),
         ("label", nullable(str_type())),
+        ("value", nullable(str_type())),
+        ("progress_pct", nullable(int_type())),
         ("step", nullable(int_type())),
+        ("stroke_hex", nullable(str_type())),
+        ("fill_hex", nullable(str_type())),
+        ("stroke_width_tenths", nullable(int_type())),
+        ("dashed", bool_type()),
+        ("filled", bool_type()),
+        ("opacity_pct", nullable(int_type())),
+        ("font_size", nullable(int_type())),
+        ("bold", bool_type()),
+        (
+            "arrow_head",
+            nullable(string_enum(&["end", "none", "both", "curved"])),
+        ),
+        ("z_index", int_type()),
+        ("rotation_deg", int_type()),
+        (
+            "animation",
+            string_enum(&["none", "fade_in", "pulse", "draw_in"]),
+        ),
+        ("ttl_ms", nullable(int_type())),
     ]);
     let canvas_primitive = json!({
         "anyOf": [
@@ -514,12 +552,38 @@ fn action_defs(flags: ToolGateFlags) -> Value {
         ]);
     }
     if flags.allows(ToolGateFlags::ANNOTATE) {
+        let anchor_schema = json!({
+            "anyOf": [
+                strict_object(vec![("kind", string_enum(&["screen"]))]),
+                strict_object(vec![
+                    ("kind", string_enum(&["window"])),
+                    ("window", int_type()),
+                ]),
+            ]
+        });
+        let spotlight_schema = strict_object(vec![
+            (
+                "cutouts",
+                array_of(strict_object(vec![
+                    ("rect", def_ref("rect")),
+                    ("shape", string_enum(&["rounded_box", "circle"])),
+                ])),
+            ),
+            ("dim_opacity_bps", nullable(int_type())),
+        ]);
         action_variants.push(strict_object(vec![
             ("action", string_enum(&["annotate_screen"])),
             ("title", nullable(str_type())),
             ("message", nullable(str_type())),
             ("annotations", array_of(def_ref("screen_annotation"))),
             ("clear", bool_type()),
+            ("mode", string_enum(&["replace", "upsert", "remove"])),
+            ("layer", nullable(str_type())),
+            ("ids", array_of(str_type())),
+            ("ttl_ms", nullable(int_type())),
+            ("anchor", anchor_schema),
+            ("spotlight", nullable(spotlight_schema)),
+            ("verify_overlay", bool_type()),
         ]));
     }
     let action_kind = json!({ "anyOf": action_variants });

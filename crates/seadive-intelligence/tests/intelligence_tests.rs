@@ -2483,3 +2483,114 @@ fn adaptive_thinking_only_applies_to_auto_mode_and_circuit_breaker_classifies_st
         std::time::Duration::from_secs(60)
     );
 }
+
+#[tokio::test]
+async fn strict_schema_timeout_auto_downgrades_to_json_object_and_succeeds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let seen_bg = Arc::clone(&seen);
+
+    tokio::spawn(async move {
+        for idx in 0..2 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let seen_conn = Arc::clone(&seen_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let body = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    seen_conn.lock().await.push(body);
+                    if idx == 0 {
+                        // Simulate provider stalling while compiling huge strict json_schema grammar.
+                        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                    } else {
+                        let reply = serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "content": r#"{"summary":"ok","needs_vision":false,"target_candidates":[]}"#
+                                }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    }
+                });
+            }
+        }
+    });
+
+    let cfg = IntelligenceConfig {
+        provider: seadive_core::ProviderKind::OpenAi,
+        base_url: format!("http://{addr}/v1"),
+        model: "test-model".to_string(),
+        timeout_ms: 250,
+        max_retries: 0,
+        ..IntelligenceConfig::default()
+    };
+    let prov = OpenAiProvider::new(cfg, Arc::new(StaticKey("test-key".to_string()))).unwrap();
+    let obs = DesktopObservation {
+        active_window: None,
+        target_window: None,
+        windows: Vec::new(),
+        focused_element: None,
+        tree: Vec::new(),
+        uia_error: None,
+        capture: None,
+        timestamp_ms: 1,
+    };
+    let ctx = build_compact_context("inspect", &obs, &[], 4, None);
+    let res = prov.interpret(&ctx, &CancelToken::new()).await;
+    assert!(
+        res.is_ok(),
+        "timeout on strict json_schema must auto-downgrade to json_object: {res:?}"
+    );
+    let reqs = seen.lock().await;
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0].contains("\"json_schema\""));
+    assert!(reqs[1].contains("\"json_object\""));
+}
+
+#[test]
+fn screen_annotation_accepts_center_alias_for_point_and_arc_fields() {
+    use seadive_core::{ScreenAnnotation, ScreenPoint};
+
+    let ann: ScreenAnnotation = serde_json::from_str(
+        r#"{"shape":"arc","center":{"x":300,"y":240},"rx":60,"ry":40,"start_deg":0,"end_deg":180}"#,
+    )
+    .expect("center alias should deserialize into point");
+    assert_eq!(ann.point, Some(ScreenPoint { x: 300, y: 240 }));
+    assert_eq!(ann.rx, Some(60));
+    assert_eq!(ann.ry, Some(40));
+    assert_eq!(ann.start_deg, Some(0));
+    assert_eq!(ann.end_deg, Some(180));
+    let action = ActionKind::AnnotateScreen {
+        title: None,
+        message: None,
+        annotations: vec![ann.clone()],
+        clear: false,
+        mode: seadive_core::AnnotationMode::Replace,
+        layer: None,
+        ids: Vec::new(),
+        ttl_ms: None,
+        anchor: seadive_core::OverlayAnchor::Screen,
+        spotlight: None,
+        verify_overlay: false,
+    };
+    assert!(action.validate().is_ok());
+
+    let roundtrip = serde_json::to_value(&ann).expect("serialize annotation");
+    assert_eq!(roundtrip["point"]["x"], 300);
+    assert_eq!(roundtrip["point"]["y"], 240);
+    assert!(roundtrip.get("center").is_none());
+
+    let by_point: ScreenAnnotation =
+        serde_json::from_str(r#"{"shape":"circle","point":{"x":120,"y":90},"radius":25}"#)
+            .expect("canonical point field still works");
+    assert_eq!(by_point.point, Some(ScreenPoint { x: 120, y: 90 }));
+    assert_eq!(by_point.radius, Some(25));
+}

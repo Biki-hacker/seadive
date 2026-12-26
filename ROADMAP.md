@@ -1,11 +1,11 @@
 # Seadive Roadmap
 
-Current release: **v0.1.9** (Windows 10 1903+ / Windows 11 x64). Priorities below track concrete gaps verified against the codebase and [`SPEC.md`](SPEC.md) §19 deferred items. No dates are promised.
+Current release: **v0.2.0** (Windows 10 1903+ / Windows 11 x64). Priorities below track concrete gaps verified against the codebase and [`SPEC.md`](SPEC.md) §19 deferred items. No dates are promised.
 
-## Done (through v0.1.9)
+## Done (through v0.2.0)
 
 - Native Rust single-process runtime shared by CLI/TUI (`seadive.exe`) and desktop GUI (`seadive-gui.exe`, `wgpu` with `glow` fallback).
-- UI Automation (`IUIAutomationCacheRequest`), DXGI Desktop Duplication + WGC fallback, built-in Windows OCR, optional `OmniParser-icon_detect` SoM, `SendInput` + virtual cursor, `WDA_EXCLUDEFROMCAPTURE` overlays.
+- UI Automation (`IUIAutomationCacheRequest`), DXGI Desktop Duplication + WGC fallback, built-in Windows OCR, optional `OmniParser-icon_detect` SoM, `SendInput` + virtual cursor, and 100% CPU-only sparse multi-surface overlays (`Direct2D` software + `DirectWrite` + sanitized static `resvg` SVG, vector primitives, spotlight cutouts, TTL expiry, `SetWinEventHook` window anchors, selective `WDA_EXCLUDEFROMCAPTURE` verification unmasking, and bottom-right drawing controls pill).
 - Anchored hybrid UIA/DOM diffs, unchanged-frame skipping, `look_at_region` ROI zoom, lane-parallel waves, local post-condition assertions, prompt prefix caching.
 - Top 10 provider presets + custom OpenAI-compatible endpoints, native Gemini SSE streaming, DPAPI-encrypted multi-key store (`keys.dpapi`).
 - Pooled loopback-only CDP integration, scoped filesystem operations, bounded non-shell process execution.

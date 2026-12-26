@@ -13,9 +13,16 @@ const MAX_CANVAS_STROKES: usize = 64;
 const MAX_CANVAS_VERTICES: usize = 64;
 const MAX_SCROLL_NOTCHES: i32 = 50;
 const MAX_WAIT_MS: u64 = 60_000;
-const MAX_ANNOTATIONS: usize = 32;
+const MAX_ANNOTATIONS: usize = 64;
 const MAX_ANNOTATION_COORD: i32 = 32_768;
-const MAX_ANNOTATION_RADIUS: i32 = 1_000;
+const MAX_ANNOTATION_RADIUS: i32 = 2_000;
+const MAX_ANNOTATION_POINTS: usize = 128;
+const MAX_ANNOTATION_PATH_CHARS: usize = 8_192;
+const MAX_ANNOTATION_SVG_BYTES: usize = 32_768;
+const MAX_SPOTLIGHT_CUTOUTS: usize = 8;
+pub const MAX_SPOTLIGHT_OPACITY_BPS: u16 = 6_500;
+const MAX_OVERLAY_TTL_MS: u32 = 600_000;
+const MAX_OVERLAY_ID_CHARS: usize = 64;
 
 const fn default_left_button() -> MouseButtonKind {
     MouseButtonKind::Left
@@ -176,6 +183,196 @@ impl fmt::Display for PermissionClass {
     }
 }
 
+/// Parses `#RRGGBB` or `#RRGGBBAA` into `[r, g, b, a]` bytes without allocations.
+#[must_use]
+pub fn parse_hex_color(raw: &str) -> Option<[u8; 4]> {
+    let hex = raw.trim().strip_prefix('#')?;
+    let bytes = hex.as_bytes();
+    let nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(10 + (b - b'a')),
+            b'A'..=b'F' => Some(10 + (b - b'A')),
+            _ => None,
+        }
+    };
+    let byte_at = |idx: usize| -> Option<u8> {
+        Some((nibble(*bytes.get(idx)?)? << 4) | nibble(*bytes.get(idx + 1)?)?)
+    };
+    match bytes.len() {
+        6 => Some([byte_at(0)?, byte_at(2)?, byte_at(4)?, 255]),
+        8 => Some([byte_at(0)?, byte_at(2)?, byte_at(4)?, byte_at(6)?]),
+        _ => None,
+    }
+}
+
+fn validate_overlay_ident(raw: &str, field: &'static str) -> Result<(), CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_OVERLAY_ID_CHARS {
+        return Err(CoreError::InvalidArgument {
+            field,
+            reason: format!("identifier must be 1..={MAX_OVERLAY_ID_CHARS} chars"),
+        });
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(CoreError::InvalidArgument {
+            field,
+            reason: "identifier may only contain ASCII alphanumeric, '-', '_', '.', ':'"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_annotation_coord(pt: ScreenPoint, field: &'static str) -> Result<(), CoreError> {
+    if !(-MAX_ANNOTATION_COORD..=MAX_ANNOTATION_COORD).contains(&pt.x)
+        || !(-MAX_ANNOTATION_COORD..=MAX_ANNOTATION_COORD).contains(&pt.y)
+    {
+        return Err(CoreError::InvalidArgument {
+            field,
+            reason: format!("coordinate exceeds +/-{MAX_ANNOTATION_COORD}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_annotation_rect(r: Rect, field: &'static str) -> Result<(), CoreError> {
+    validate_annotation_coord(
+        ScreenPoint {
+            x: r.left,
+            y: r.top,
+        },
+        field,
+    )?;
+    validate_annotation_coord(
+        ScreenPoint {
+            x: r.right,
+            y: r.bottom,
+        },
+        field,
+    )?;
+    if !r.is_valid() {
+        return Err(CoreError::InvalidArgument {
+            field,
+            reason: "rect must satisfy left < right and top < bottom".to_string(),
+        });
+    }
+    Ok(())
+}
+
+const fn is_false_flag(v: &bool) -> bool {
+    !*v
+}
+
+const fn is_zero_i16(v: &i16) -> bool {
+    *v == 0
+}
+
+const fn is_anim_none(v: &OverlayAnimation) -> bool {
+    matches!(v, OverlayAnimation::None)
+}
+
+/// Update semantics for [`ActionKind::AnnotateScreen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationMode {
+    /// Replace the target layer (or entire overlay when `layer` is `None`).
+    #[default]
+    Replace,
+    /// Add or update items by `id` while leaving untouched items on screen.
+    Upsert,
+    /// Remove specific item `ids` or the named `layer`.
+    Remove,
+}
+
+/// Arrowhead style for [`AnnotationShape::Arrow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArrowHeadStyle {
+    #[default]
+    End,
+    None,
+    Both,
+    Curved,
+}
+
+/// Self-terminating CPU animation style for overlay elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayAnimation {
+    #[default]
+    None,
+    FadeIn,
+    Pulse,
+    DrawIn,
+}
+
+/// Coordinate anchor keeping overlays locked to moving/resizing windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OverlayAnchor {
+    #[default]
+    Screen,
+    Window {
+        window: WindowId,
+    },
+}
+
+/// Cutout shape punched out of an [`OverlaySpotlight`] scrim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpotlightShape {
+    #[default]
+    RoundedBox,
+    Circle,
+}
+
+/// Single illuminated hole inside an [`OverlaySpotlight`] backdrop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpotlightCutout {
+    pub rect: Rect,
+    #[serde(default)]
+    pub shape: SpotlightShape,
+}
+
+/// Anti-spoofing-capped translucent backdrop dimming everything except `cutouts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlaySpotlight {
+    pub cutouts: Vec<SpotlightCutout>,
+    /// Dimming opacity in basis points (`500..=6500`, hard-capped at `65%` so real UI stays visible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dim_opacity_bps: Option<u16>,
+}
+
+impl OverlaySpotlight {
+    /// Validates cutout count, coordinate bounds, and anti-spoofing opacity cap.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.cutouts.is_empty() || self.cutouts.len() > MAX_SPOTLIGHT_CUTOUTS {
+            return Err(CoreError::InvalidArgument {
+                field: "action.spotlight.cutouts",
+                reason: format!("cutouts count must be 1..={MAX_SPOTLIGHT_CUTOUTS}"),
+            });
+        }
+        for c in &self.cutouts {
+            validate_annotation_rect(c.rect, "action.spotlight.cutouts.rect")?;
+        }
+        if let Some(bps) = self.dim_opacity_bps
+            && !(500..=MAX_SPOTLIGHT_OPACITY_BPS).contains(&bps)
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.spotlight.dim_opacity_bps",
+                reason: format!("dim_opacity_bps must be within 500..={MAX_SPOTLIGHT_OPACITY_BPS}"),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Visual shape drawn by [`ActionKind::AnnotateScreen`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -183,10 +380,22 @@ pub enum AnnotationShape {
     #[default]
     #[serde(alias = "rectangle", alias = "rounded_box")]
     Box,
-    #[serde(alias = "ellipse")]
+    #[serde(alias = "circle_highlight")]
     Circle,
+    Ellipse,
+    Line,
     Arrow,
+    Polyline,
+    Spline,
+    Arc,
+    #[serde(alias = "quadratic_bezier", alias = "cubic_bezier")]
+    Bezier,
+    Path,
     Text,
+    Badge,
+    Card,
+    Progress,
+    Svg,
 }
 
 /// Semantic accent color for [`ScreenAnnotation`].
@@ -200,8 +409,8 @@ pub enum AnnotationColor {
     Red,
 }
 
-/// Single shape, arrow, or floating label item inside [`ActionKind::AnnotateScreen`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Single shape, arrow, curve, HUD widget, label, or sanitized SVG item inside [`ActionKind::AnnotateScreen`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenAnnotation {
     #[serde(default)]
@@ -209,58 +418,118 @@ pub struct ScreenAnnotation {
     #[serde(default)]
     pub color: AnnotationColor,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rect: Option<Rect>,
+    pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<Rect>,
+    #[serde(default, alias = "center", skip_serializing_if = "Option::is_none")]
     pub point: Option<ScreenPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ry: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_deg: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_deg: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<ScreenPoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<ScreenPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<ScreenPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control2: Option<ScreenPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<Vec<ScreenPoint>>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub d: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg: Option<String>,
     #[serde(default, alias = "text", skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_hex: Option<String>,
+    /// Stroke thickness in tenths of a pixel (`5..=240`, e.g. `30` = `3.0 px`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width_tenths: Option<u16>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub dashed: bool,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub filled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_false_flag")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrow_head: Option<ArrowHeadStyle>,
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub z_index: i16,
+    #[serde(default, skip_serializing_if = "is_zero_i16")]
+    pub rotation_deg: i16,
+    #[serde(default, skip_serializing_if = "is_anim_none")]
+    pub animation: OverlayAnimation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u32>,
 }
 
 impl ScreenAnnotation {
-    /// Resolves bounding rectangle from explicit `rect` or centered `point` + `radius`.
+    /// Resolves bounding rectangle from explicit `rect` or centered `point` + `radius`/`rx`/`ry`.
     #[must_use]
     pub fn resolved_rect(&self) -> Option<Rect> {
         if let Some(r) = self.rect {
             return r.is_valid().then_some(r);
         }
         let pt = self.point?;
-        let r = self.radius.unwrap_or(24).clamp(4, MAX_ANNOTATION_RADIUS);
+        let rx = self
+            .rx
+            .or(self.radius)
+            .unwrap_or(24)
+            .clamp(4, MAX_ANNOTATION_RADIUS);
+        let ry = self
+            .ry
+            .or(self.radius)
+            .unwrap_or(24)
+            .clamp(4, MAX_ANNOTATION_RADIUS);
         Some(Rect {
-            left: pt.x.saturating_sub(r),
-            top: pt.y.saturating_sub(r),
-            right: pt.x.saturating_add(r),
-            bottom: pt.y.saturating_add(r),
+            left: pt.x.saturating_sub(rx),
+            top: pt.y.saturating_sub(ry),
+            right: pt.x.saturating_add(rx),
+            bottom: pt.y.saturating_add(ry),
         })
     }
 
     fn validate(&self) -> Result<(), CoreError> {
-        let check_pt = |pt: ScreenPoint, field: &'static str| -> Result<(), CoreError> {
-            if !(-MAX_ANNOTATION_COORD..=MAX_ANNOTATION_COORD).contains(&pt.x)
-                || !(-MAX_ANNOTATION_COORD..=MAX_ANNOTATION_COORD).contains(&pt.y)
-            {
-                return Err(CoreError::InvalidArgument {
-                    field,
-                    reason: format!("coordinate exceeds +/-{MAX_ANNOTATION_COORD}"),
-                });
-            }
-            Ok(())
-        };
+        if let Some(id) = &self.id {
+            validate_overlay_ident(id, "action.annotations.id")?;
+        }
         if let Some(pt) = self.point {
-            check_pt(pt, "action.annotations.point")?;
+            validate_annotation_coord(pt, "action.annotations.point")?;
         }
         if let Some(from) = self.from {
-            check_pt(from, "action.annotations.from")?;
+            validate_annotation_coord(from, "action.annotations.from")?;
         }
         if let Some(to) = self.to {
-            check_pt(to, "action.annotations.to")?;
+            validate_annotation_coord(to, "action.annotations.to")?;
+        }
+        if let Some(c) = self.control {
+            validate_annotation_coord(c, "action.annotations.control")?;
+        }
+        if let Some(c2) = self.control2 {
+            validate_annotation_coord(c2, "action.annotations.control2")?;
         }
         if let Some(radius) = self.radius
             && !(4..=MAX_ANNOTATION_RADIUS).contains(&radius)
@@ -270,54 +539,239 @@ impl ScreenAnnotation {
                 reason: format!("radius must be within 4..={MAX_ANNOTATION_RADIUS}"),
             });
         }
+        if let Some(rx) = self.rx
+            && !(4..=MAX_ANNOTATION_RADIUS).contains(&rx)
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.rx",
+                reason: format!("rx must be within 4..={MAX_ANNOTATION_RADIUS}"),
+            });
+        }
+        if let Some(ry) = self.ry
+            && !(4..=MAX_ANNOTATION_RADIUS).contains(&ry)
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.ry",
+                reason: format!("ry must be within 4..={MAX_ANNOTATION_RADIUS}"),
+            });
+        }
         if let Some(label) = &self.label
-            && label.chars().count() > 120
+            && label.chars().count() > 240
         {
             return Err(CoreError::InvalidArgument {
                 field: "action.annotations.label",
-                reason: "annotation label exceeds 120 chars".to_string(),
+                reason: "annotation label exceeds 240 chars".to_string(),
+            });
+        }
+        if let Some(val) = &self.value
+            && val.chars().count() > 160
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.value",
+                reason: "annotation value exceeds 160 chars".to_string(),
+            });
+        }
+        if let Some(hex) = &self.stroke_hex
+            && parse_hex_color(hex).is_none()
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.stroke_hex",
+                reason: "expected #RRGGBB or #RRGGBBAA hex color".to_string(),
+            });
+        }
+        if let Some(hex) = &self.fill_hex
+            && parse_hex_color(hex).is_none()
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.fill_hex",
+                reason: "expected #RRGGBB or #RRGGBBAA hex color".to_string(),
+            });
+        }
+        if let Some(sw) = self.stroke_width_tenths
+            && !(5..=240).contains(&sw)
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.stroke_width_tenths",
+                reason: "stroke_width_tenths must be within 5..=240".to_string(),
+            });
+        }
+        if let Some(op) = self.opacity_pct
+            && !(5..=100).contains(&op)
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.opacity_pct",
+                reason: "opacity_pct must be within 5..=100".to_string(),
+            });
+        }
+        if let Some(fs) = self.font_size
+            && !(9..=96).contains(&fs)
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.font_size",
+                reason: "font_size must be within 9..=96".to_string(),
+            });
+        }
+        if let Some(pct) = self.progress_pct
+            && pct > 100
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.progress_pct",
+                reason: "progress_pct must be within 0..=100".to_string(),
+            });
+        }
+        if !(-100..=100).contains(&self.z_index) {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.z_index",
+                reason: "z_index must be within -100..=100".to_string(),
+            });
+        }
+        if !(-360..=360).contains(&self.rotation_deg) {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.rotation_deg",
+                reason: "rotation_deg must be within -360..=360".to_string(),
+            });
+        }
+        if let Some(ttl) = self.ttl_ms
+            && !(100..=MAX_OVERLAY_TTL_MS).contains(&ttl)
+        {
+            return Err(CoreError::InvalidArgument {
+                field: "action.annotations.ttl_ms",
+                reason: format!("ttl_ms must be within 100..={MAX_OVERLAY_TTL_MS}"),
             });
         }
         if let Some(r) = self.rect {
-            check_pt(
-                ScreenPoint {
-                    x: r.left,
-                    y: r.top,
-                },
-                "action.annotations.rect",
-            )?;
-            check_pt(
-                ScreenPoint {
-                    x: r.right,
-                    y: r.bottom,
-                },
-                "action.annotations.rect",
-            )?;
-            if !r.is_valid() {
-                return Err(CoreError::InvalidArgument {
-                    field: "action.annotations.rect",
-                    reason: "rect must satisfy left < right and top < bottom".to_string(),
-                });
-            }
+            validate_annotation_rect(r, "action.annotations.rect")?;
         }
         match self.shape {
-            AnnotationShape::Box | AnnotationShape::Circle => {
+            AnnotationShape::Box | AnnotationShape::Circle | AnnotationShape::Ellipse => {
                 if self.resolved_rect().is_none() {
                     return Err(CoreError::InvalidArgument {
                         field: "action.annotations",
-                        reason: "box/circle requires valid rect or point".to_string(),
+                        reason: "box/circle/ellipse requires valid rect or point".to_string(),
                     });
                 }
             }
-            AnnotationShape::Arrow => match (self.from, self.to) {
+            AnnotationShape::Arrow | AnnotationShape::Line => match (self.from, self.to) {
                 (Some(a), Some(b)) if a != b => {}
                 _ => {
                     return Err(CoreError::InvalidArgument {
                         field: "action.annotations",
-                        reason: "arrow requires distinct 'from' and 'to' points".to_string(),
+                        reason: "arrow/line requires distinct 'from' and 'to' points".to_string(),
                     });
                 }
             },
+            AnnotationShape::Polyline | AnnotationShape::Spline => {
+                let min_pts = if matches!(self.shape, AnnotationShape::Spline) {
+                    3
+                } else {
+                    2
+                };
+                let Some(pts) = &self.points else {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.points",
+                        reason: "polyline/spline requires 'points'".to_string(),
+                    });
+                };
+                if !(min_pts..=MAX_ANNOTATION_POINTS).contains(&pts.len()) {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.points",
+                        reason: format!(
+                            "points count must be within {min_pts}..={MAX_ANNOTATION_POINTS}"
+                        ),
+                    });
+                }
+                for pt in pts {
+                    validate_annotation_coord(*pt, "action.annotations.points")?;
+                }
+            }
+            AnnotationShape::Arc => {
+                let Some(_pt) = self.point else {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.point",
+                        reason: "arc requires center 'point'".to_string(),
+                    });
+                };
+                let rx = self.rx.or(self.radius).unwrap_or(0);
+                let ry = self.ry.or(self.radius).unwrap_or(0);
+                if !(4..=MAX_ANNOTATION_RADIUS).contains(&rx)
+                    || !(4..=MAX_ANNOTATION_RADIUS).contains(&ry)
+                {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations",
+                        reason: "arc requires rx/ry or radius within bounds".to_string(),
+                    });
+                }
+                let s = self.start_deg.unwrap_or(0);
+                let e = self.end_deg.unwrap_or(180);
+                if !(-720..=720).contains(&s) || !(-720..=720).contains(&e) || s == e {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations",
+                        reason: "arc start_deg/end_deg must be distinct and within -720..=720"
+                            .to_string(),
+                    });
+                }
+            }
+            AnnotationShape::Bezier => {
+                if self.from.is_none() || self.control.is_none() || self.to.is_none() {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations",
+                        reason: "bezier requires from, control, and to points".to_string(),
+                    });
+                }
+            }
+            AnnotationShape::Path => {
+                let Some(d) = self.d.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.d",
+                        reason: "path requires non-empty SVG path 'd' string".to_string(),
+                    });
+                };
+                if d.len() > MAX_ANNOTATION_PATH_CHARS {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.d",
+                        reason: format!("path 'd' exceeds {MAX_ANNOTATION_PATH_CHARS} bytes"),
+                    });
+                }
+                if !d.bytes().all(|b| {
+                    matches!(
+                        b,
+                        b'0'..=b'9'
+                            | b'.'
+                            | b','
+                            | b'-'
+                            | b'+'
+                            | b'e'
+                            | b'E'
+                            | b' '
+                            | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b'M'
+                            | b'm'
+                            | b'L'
+                            | b'l'
+                            | b'H'
+                            | b'h'
+                            | b'V'
+                            | b'v'
+                            | b'C'
+                            | b'c'
+                            | b'S'
+                            | b's'
+                            | b'Q'
+                            | b'q'
+                            | b'T'
+                            | b't'
+                            | b'Z'
+                            | b'z'
+                    )
+                }) {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.d",
+                        reason: "path 'd' contains unsupported command or character".to_string(),
+                    });
+                }
+            }
             AnnotationShape::Text => {
                 let has_text = self.label.as_deref().is_some_and(|s| !s.trim().is_empty());
                 if !has_text || self.resolved_rect().is_none() {
@@ -325,6 +779,54 @@ impl ScreenAnnotation {
                         field: "action.annotations",
                         reason: "text annotation requires non-empty label and point or rect"
                             .to_string(),
+                    });
+                }
+            }
+            AnnotationShape::Badge => {
+                let has_badge = self.step.is_some()
+                    || self.label.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_badge || self.resolved_rect().is_none() {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations",
+                        reason: "badge requires step or label and point or rect".to_string(),
+                    });
+                }
+            }
+            AnnotationShape::Card => {
+                let has_body = self.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || self.value.as_deref().is_some_and(|s| !s.trim().is_empty());
+                if !has_body || self.resolved_rect().is_none() {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations",
+                        reason: "card requires label or value and point or rect".to_string(),
+                    });
+                }
+            }
+            AnnotationShape::Progress => {
+                if self.rect.is_none() || self.progress_pct.is_none() {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations",
+                        reason: "progress requires rect and progress_pct (0..=100)".to_string(),
+                    });
+                }
+            }
+            AnnotationShape::Svg => {
+                let Some(svg) = self.svg.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.svg",
+                        reason: "svg shape requires non-empty 'svg' markup".to_string(),
+                    });
+                };
+                if svg.len() > MAX_ANNOTATION_SVG_BYTES {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.svg",
+                        reason: format!("svg exceeds max {MAX_ANNOTATION_SVG_BYTES} bytes"),
+                    });
+                }
+                if self.rect.is_none() {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.annotations.rect",
+                        reason: "svg shape requires explicit bounding 'rect'".to_string(),
                     });
                 }
             }
@@ -793,6 +1295,20 @@ pub enum ActionKind {
         annotations: Vec<ScreenAnnotation>,
         #[serde(default)]
         clear: bool,
+        #[serde(default)]
+        mode: AnnotationMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u32>,
+        #[serde(default)]
+        anchor: OverlayAnchor,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spotlight: Option<OverlaySpotlight>,
+        #[serde(default, skip_serializing_if = "is_false_flag")]
+        verify_overlay: bool,
     },
 }
 
@@ -1139,6 +1655,13 @@ impl ActionKind {
                 message,
                 annotations,
                 clear,
+                mode,
+                layer,
+                ids,
+                ttl_ms,
+                anchor,
+                spotlight,
+                ..
             } => {
                 if annotations.len() > MAX_ANNOTATIONS {
                     return Err(CoreError::InvalidArgument {
@@ -1158,15 +1681,58 @@ impl ActionKind {
                         reason: "overlay message exceeds 512 chars".to_string(),
                     });
                 }
+                if let Some(layer_name) = layer {
+                    validate_overlay_ident(layer_name, "action.layer")?;
+                }
+                if ids.len() > MAX_ANNOTATIONS {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.ids",
+                        reason: format!("ids count exceeds max {MAX_ANNOTATIONS}"),
+                    });
+                }
+                for id in ids {
+                    validate_overlay_ident(id, "action.ids")?;
+                }
+                if let Some(ttl) = ttl_ms
+                    && !(100..=MAX_OVERLAY_TTL_MS).contains(ttl)
+                {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.ttl_ms",
+                        reason: format!("ttl_ms must be within 100..={MAX_OVERLAY_TTL_MS}"),
+                    });
+                }
+                if let OverlayAnchor::Window { window } = anchor
+                    && window.0 == 0
+                {
+                    return Err(CoreError::InvalidArgument {
+                        field: "action.anchor.window",
+                        reason: "window anchor handle must be nonzero".to_string(),
+                    });
+                }
+                if let Some(sp) = spotlight {
+                    sp.validate()?;
+                }
                 let has_text = title.as_deref().is_some_and(|t| !t.trim().is_empty())
                     || message.as_deref().is_some_and(|m| !m.trim().is_empty());
-                if !*clear && annotations.is_empty() && !has_text {
-                    return Err(CoreError::InvalidArgument {
-                        field: "action.annotations",
-                        reason:
-                            "annotate_screen requires annotations, title/message, or clear=true"
-                                .to_string(),
-                    });
+                match mode {
+                    AnnotationMode::Remove => {
+                        if !*clear && ids.is_empty() && layer.is_none() {
+                            return Err(CoreError::InvalidArgument {
+                                field: "action.ids",
+                                reason: "remove mode requires ids, layer, or clear=true"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    AnnotationMode::Replace | AnnotationMode::Upsert => {
+                        if !*clear && annotations.is_empty() && !has_text && spotlight.is_none() {
+                            return Err(CoreError::InvalidArgument {
+                                field: "action.annotations",
+                                reason: "annotate_screen requires annotations, spotlight, title/message, or clear=true"
+                                    .to_string(),
+                            });
+                        }
+                    }
                 }
                 for item in annotations {
                     item.validate()?;

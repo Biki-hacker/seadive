@@ -731,3 +731,35 @@ fn paint_app_name_open_and_close_never_trigger_requires_drawing() {
         );
     }
 }
+
+#[test]
+fn screen_overlay_draw_svg_and_plural_circles_route_to_annotate_not_paint() {
+    use seadive_intelligence::ToolGateFlags;
+
+    for prompt in [
+        "draw a svg cat on the screen",
+        "Draw a zig-zag on the screen",
+        "draw circles around the flying dragons on my screen wallpaper",
+        "draw an SVG flowchart on my screen pointing at the active window and spotlight it",
+        "draw a diagram on my desktop",
+    ] {
+        let pre = preprocess_prompt(prompt, &[], &[], &[], None, &[]);
+        assert!(
+            pre.requires_annotation,
+            "prompt `{prompt}` must set requires_annotation=true: {pre:?}"
+        );
+        assert!(
+            !pre.requires_drawing,
+            "prompt `{prompt}` must NOT hijack to MS Paint (requires_drawing=false): {pre:?}"
+        );
+        let flags = ToolGateFlags::from_preprocess(Some(&pre), false);
+        assert!(
+            flags.allows(ToolGateFlags::ANNOTATE),
+            "prompt `{prompt}` must include annotate_screen in tool gate"
+        );
+        assert!(
+            !flags.allows(ToolGateFlags::DRAW),
+            "prompt `{prompt}` must NOT force draw_canvas in tool gate"
+        );
+    }
+}

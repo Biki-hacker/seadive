@@ -2751,6 +2751,64 @@ Test live physical microphone `[F2]` and `[F7]` accuracy/responsiveness on real 
 
 ---
 
+## Session 034 — 2026-12-26
+
+### Objective
+
+Upgrade Seadive's Windows overlay engine to support Skydive-style arbitrary screen drawing strictly on CPU (`Direct2D` software + `DirectWrite` + `resvg`), enforce selective `WDA_EXCLUDEFROMCAPTURE` self-isolation, resolve live annotation routing/timeout/schema issues, dock and enlarge the drawing-task controls pill, update docs, and release **v0.2.0**.
+
+### Completed
+
+- **CPU-only sparse multi-surface overlay engine (`crates/seadive-windows/src/overlay/{mod,path,scene,svg}.rs`, `dpi.rs`, `window.rs`, `notch.rs`, `cursor.rs`):** Replaced flat `overlay.rs` with bounded sparse clustering (`<= 12` cluster HWNDs + per-monitor spotlight pool `<= 4` + dedicated card + permanently-masked controls strip), added `resvg = "0.45.1"` (default features off; `text` + `system-fonts` only), SVG path/Catmull-Rom/arc geometry, strict static SVG sanitizer (`32 KiB`, `512` elements, depth `24`, `2048×2048` px, no scripts/embeds/external or `data:` URLs/animations, `image_href_resolver` returning `None`), 16-entry BGRA8 cache, self-stopping animations (`FadeIn`, `DrawIn`, `Pulse`), TTL expiry, and debounced `SetWinEventHook` window-anchor tracking.
+- **Selective capture affinity & anti-spoofing:** Permanently enforces `WDA_EXCLUDEFROMCAPTURE` on the notch + 4 buttons, virtual cursor, controls/provenance pill (`AI Overlay · Turn Off [Ctrl+Alt+X]`), and `ConfirmYesNo` / `UserQuestion` / centered cards. Annotation and spotlight surfaces default to excluded, unmask (`WDA_NONE` + `DwmFlush()`) strictly during local verification capture via `OverlayCaptureRevealGuard` (dropped before LLM HTTP calls), and hide behind `ConfirmYesNo`.
+- **Extended schema & agent loop (`seadive-core`, `seadive-agent`, `seadive-intelligence`):** Added `ScreenAnnotation` vector/UI primitives, `AnnotationMode`, spotlight cutouts (capped at 65% opacity), parser aliases (`overlay`, `draw_overlay`, `draw_svg`), screen/overlay/SVG/`circles`/`boxes around` routing without hijacking to MS Paint, `#[serde(alias = "center")]` on `ScreenAnnotation::point` + `rx`/`ry`/`start_deg`/`end_deg` in `ACTION_SCHEMA_SPEC`, `json_object` default for Google/DeepSeek/`*.sarvam.ai` with timeout downgrade from strict `json_schema`, `+140 px` ROI verification crops (`< 60%` frame, no spotlight), local `visible_pixels == 0` warnings, and bounded `consecutive_observe_only_turns` guard (warn at 3, stop at 5).
+- **Bottom-right drawing controls (`overlay/mod.rs`):** Docked drawing-task text cards and standalone controls pill at bottom-right above the taskbar (`compute_bottom_right_callout_rect`), leaving `guide` callouts near targets and `ConfirmYesNo` centered. Enlarged the drawing-specific `AI Overlay · Turn Off [Ctrl+Alt+X]` pill to `320 × 40 px` (`15 DIP` bold, `1.8 px` border, `20 px` capsule radius).
+- **Release v0.2.0 metadata & docs:** Bumped `Cargo.toml`/`Cargo.lock`, `scripts/installer/seadive.iss`, `scripts/package.ps1`, `site/src/data/seadive.ts`, `llms.txt`, `site/public/llms.txt`, `PRODUCT.md`, `ROADMAP.md`, `README.md`, `SECURITY.md` (selective affinity, SVG sanitizer, `overlay/` anchor, verified test counts), and `docs/RELEASE_NOTES.md`.
+
+### Files changed
+
+- `Cargo.toml`, `Cargo.lock`
+- `crates/seadive-core/src/{lib,task}.rs`, `crates/seadive-core/tests/task_models.rs`
+- `crates/seadive-windows/Cargo.toml`, `crates/seadive-windows/src/{cursor,dpi,lib,notch,window}.rs`, `crates/seadive-windows/src/overlay/{mod,path,scene,svg}.rs` (deleted `src/overlay.rs`), `crates/seadive-windows/tests/overlay_tests.rs`
+- `crates/seadive-intelligence/src/{parser,preprocess,provider,schema}.rs`, `crates/seadive-intelligence/tests/{intelligence_tests,preprocess_tests}.rs`
+- `crates/seadive-agent/src/{helpers,loop_runner,overlay}.rs`, `crates/seadive-agent/tests/orchestration_tests.rs`
+- `scripts/installer/seadive.iss`, `scripts/package.ps1`, `site/src/data/seadive.ts`, `site/public/llms.txt`, `llms.txt`
+- `PRODUCT.md`, `ROADMAP.md`, `README.md`, `SECURITY.md`, `docs/RELEASE_NOTES.md`, `PLAN.md`
+
+### Tests executed
+
+| Command | Result |
+|---|---|
+| `.\scripts\check.ps1` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo check --workspace --all-targets`) | PASS (0 warnings) |
+| `.\scripts\test.ps1` (`cargo test --workspace` + `cargo nextest run --workspace`) | PASS (305 passed, 0 failed, 10 ignored/skipped) |
+| `cargo build --release --bin seadive --bin seadive-gui` | PASS (prior to version bump; release workflow builds tagged `v0.2.0` artifacts on GitHub Actions) |
+
+### Problems encountered
+
+- Live `seadive.db` audits caught MS Paint hijacking (`#52–#55`, `#61`), 30 s strict-schema timeouts (`#49–#51`), 22-turn observe loops (`#55`), and `center` vs `point` mismatch (`#62`); all fixed except the optional `#61` `"standing on the top edge of"` phrasing and DeepSeek reasoning-token capping (`thinking_mode`).
+- Initial `task_models.rs` test used `serde_json` (not in `seadive-core` deps) and private `ScreenAnnotation::validate`; moved to `crates/seadive-intelligence/tests/intelligence_tests.rs` using `ActionKind::validate()`.
+
+### Decisions made
+
+- Keep overlays strictly 100% CPU-only (`Direct2D` software + `DirectWrite` + `resvg`); no GPU/D3D/DirectComposition/WebView2.
+- Use selective `WDA_EXCLUDEFROMCAPTURE` rather than unconditional exclusion so the agent can verify its own annotations while keeping notch, buttons, cursor, controls pill, and Y/N confirmations permanently masked.
+- Keep `schema.rs` unchanged for `center` (use `#[serde(alias = "center")]` on `ScreenAnnotation::point` only) to avoid bloating strict schemas.
+
+### Incomplete work
+
+- Live Sarvam API verification after the `center` alias and multi-monitor / alternate taskbar-position visual checks were not run manually.
+- Optional speed follow-ups remain open: capping/tuning `thinking_mode` on `deepseekv4.1-flash-1214`, `"standing on the top edge of"` routing (`#61`), skipping SoM on overlay-verification turns, conditional verification, and `total_llm_ms` accounting for failed/timed-out HTTP calls.
+
+### Current Git status
+
+Committed and tagged `v0.2.0` on `main`, pushed to `origin`.
+
+### Next session
+
+Monitor the `v0.2.0` GitHub Actions release build, test the live `v0.2.0` overlay with `"standing on the top edge of"`, and optionally apply the DeepSeek reasoning-effort cap / SoM-skip speed improvements.
+
+---
+
 # 8. Blockers and Risks
 
 Current known risks:

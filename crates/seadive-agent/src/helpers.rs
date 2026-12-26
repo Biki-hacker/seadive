@@ -109,10 +109,12 @@ pub(crate) fn plan_has_visual_annotation(steps: &[ActionStep]) -> bool {
             message,
             annotations,
             clear,
+            spotlight,
+            ..
         } => {
             let has_text = title.as_deref().is_some_and(|t| !t.trim().is_empty())
                 || message.as_deref().is_some_and(|m| !m.trim().is_empty());
-            !(*clear && annotations.is_empty() && !has_text)
+            !(*clear && annotations.is_empty() && !has_text && spotlight.is_none())
         }
         _ => false,
     })

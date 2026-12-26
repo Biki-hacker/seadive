@@ -18,6 +18,7 @@ unwrap_used = "warn"
 
 [dependencies]
 png.workspace = true
+resvg.workspace = true
 seadive-core.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = [

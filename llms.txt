@@ -5,10 +5,10 @@
 ## Quick facts
 
 - **Repository:** https://github.com/Biki-hacker/seadive
-- **Current version:** v0.1.9 (`Apache-2.0`)
+- **Current version:** v0.2.0 (`Apache-2.0`)
 - **Platform:** Windows 10 (1903+) / Windows 11 x64
 - **Interfaces:** `seadive.exe` (15 CLI subcommands + Ratatui TUI), `seadive-gui.exe` (`eframe`/`egui`, `wgpu` with `glow` fallback)
-- **Safety default:** `confirm` approval mode, BLAKE3-bound fingerprints, protected filesystem paths, loopback-only CDP, no unrestricted shell, `WDA_EXCLUDEFROMCAPTURE` overlays, `Esc×2` stop
+- **Safety default:** `confirm` approval mode, BLAKE3-bound fingerprints, protected filesystem paths, loopback-only CDP, no unrestricted shell, selective `WDA_EXCLUDEFROMCAPTURE` overlays (CPU-only Direct2D/DirectWrite + sanitized `resvg` SVG), `Esc×2` stop
 - **Credentials:** DPAPI-encrypted `%APPDATA%\Seadive\keys.dpapi` (no API keys in `config.toml`)
 - **Local voice/vision:** On-demand CPU Moonshine (English-only) + Silero VAD (SHA-256 verified), built-in Windows OCR, optional `OmniParser-icon_detect` INT8 ONNX
 - **Not built yet:** MCP server, macOS/Linux ports, Authenticode signing, realtime live audio/video streaming, password-manager screenshot blackout
@@ -30,4 +30,4 @@
 - [BENCHMARKS/README.md](BENCHMARKS/README.md): `seadive-bench` v1 model & provider publish report (60 tasks, 8 runs)
 - [BENCHMARKS/TEST_CASES.md](BENCHMARKS/TEST_CASES.md): Complete 60-task `seadive-bench` catalog and deterministic pass criteria
 - [docs/benchmarks/M6-baseline.md](docs/benchmarks/M6-baseline.md): Measured Windows release latency baseline
-- [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md): Current release notes (v0.1.9)
+- [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md): Current release notes (v0.2.0)

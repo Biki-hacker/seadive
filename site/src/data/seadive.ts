@@ -1,6 +1,6 @@
 export const REPO_URL = 'https://github.com/Biki-hacker/seadive';
 export const RELEASES_LATEST_URL = `${REPO_URL}/releases/latest`;
-export const CURRENT_VERSION = 'v0.1.9';
+export const CURRENT_VERSION = 'v0.2.0';
 
 export const RELEASE_ASSETS = [
   {

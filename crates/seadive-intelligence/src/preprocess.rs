@@ -2284,12 +2284,71 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
     let single_clause = clauses.len() <= 1;
     let spatial_hints = detect_spatial_hints(&lower, &tokens);
 
-    let has_canvas_word = tokens.iter().enumerate().any(|(idx, &t)| {
-        matches!(
-            t,
-            "sketch" | "illustrate" | "doodle" | "diagram" | "drawing" | "whiteboard"
-        ) && !token_has_preceding_negation(&tokens, idx)
-    });
+    let has_explicit_canvas_app = [
+        "in paint",
+        "in ms paint",
+        "in mspaint",
+        "on paint",
+        "using paint",
+        "in excalidraw",
+        "in figma",
+        "in photoshop",
+        "in gimp",
+        "in krita",
+        "in inkscape",
+        "in draw.io",
+        "in whiteboard",
+        "on the canvas",
+        "on canvas",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    let has_overlay_target_cue = [
+        "around ",
+        "on screen",
+        "on the screen",
+        "on my screen",
+        "on desktop",
+        "on the desktop",
+        "on my desktop",
+        "wallpaper",
+        "on top of",
+        "over my screen",
+        "over the screen",
+        "over the window",
+        "over active window",
+        "over my ",
+        "overlay",
+        "spotlight",
+        "scoreboard",
+        "annotate",
+        "highlight",
+        "point out",
+        "point to",
+        "callout",
+    ]
+    .iter()
+    .any(|cue| lower.contains(cue));
+    let has_pos_svg = tokens
+        .iter()
+        .enumerate()
+        .any(|(idx, &t)| t == "svg" && !token_has_preceding_negation(&tokens, idx))
+        && (!lower.contains(".svg")
+            || lower.contains("on screen")
+            || lower.contains("on the screen")
+            || lower.contains("on my screen"));
+    let has_any_pos_draw_verb = tokens
+        .iter()
+        .enumerate()
+        .any(|(idx, &t)| t == "draw" && !token_has_preceding_negation(&tokens, idx));
+
+    let has_canvas_word = !has_overlay_target_cue
+        && tokens.iter().enumerate().any(|(idx, &t)| {
+            matches!(
+                t,
+                "sketch" | "illustrate" | "doodle" | "diagram" | "drawing" | "whiteboard"
+            ) && !token_has_preceding_negation(&tokens, idx)
+        });
     // Bare "paint" usually refers to the MS Paint app ("Close MS Paint", "Open Paint");
     // only treat it as a drawing intent when used as a verb followed by an article/object.
     let has_paint_verb_phrase = [
@@ -2313,10 +2372,7 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
                 || before.ends_with("without"))
         })
     });
-    let has_canvas_context = lower.contains("on the canvas")
-        || lower.contains("on canvas")
-        || has_canvas_word
-        || has_paint_verb_phrase;
+    let has_canvas_context = has_explicit_canvas_app || has_canvas_word || has_paint_verb_phrase;
     let has_pos_draw_phrase = ["draw a ", "draw an "].iter().any(|p| {
         lower.find(p).is_some_and(|pos| {
             if pos > 0 && lower.as_bytes()[pos - 1].is_ascii_alphanumeric() {
@@ -2330,23 +2386,12 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
                 || before.ends_with("without"))
         })
     });
-    let has_overlay_target_cue = [
-        "around ",
-        "on screen",
-        "on the screen",
-        "annotate",
-        "highlight",
-        "point out",
-        "point to",
-        "callout",
-    ]
-    .iter()
-    .any(|cue| lower.contains(cue));
 
     // Check annotation phrases with preceding-negation awareness (do not hijack "text box"
     // UI controls or "draw a circle/box in Paint" canvas requests).
     let annotation_phrases: &[&[&str]] = &[
         &["annotate"],
+        &["spotlight"],
         &["point", "out"],
         &["point", "to"],
         &["show", "on", "screen"],
@@ -2358,26 +2403,43 @@ pub fn analyze_prompt(instruction: &str) -> PromptAnalysis {
         &["steps", "with", "numbers"],
         &["step", "by", "step", "on", "screen"],
         &["box", "around"],
+        &["boxes", "around"],
         &["put", "a", "box"],
         &["draw", "a", "circle", "around"],
         &["circle", "around"],
+        &["circles", "around"],
         &["circle", "the"],
+        &["circles", "on"],
         &["arrow", "pointing"],
+        &["arrows", "pointing"],
+        &["scoreboard", "on", "screen"],
+        &["diagram", "on", "screen"],
+        &["flowchart", "on", "screen"],
+        &["draw", "on", "screen"],
+        &["draw", "on", "my", "screen"],
+        &["draw", "on", "the", "screen"],
+        &["draw", "over"],
     ];
     let has_draw_box = find_token_phrase_index(&tokens, &["draw", "a", "box"])
         .is_some_and(|idx| !token_has_preceding_negation(&tokens, idx))
         && (!has_canvas_context || has_overlay_target_cue);
+    let has_draw_on_overlay = !has_explicit_canvas_app
+        && has_any_pos_draw_verb
+        && (has_overlay_target_cue || has_pos_svg);
     let has_pos_annotation_phrase = has_draw_box
+        || has_draw_on_overlay
+        || (!has_explicit_canvas_app && has_pos_svg)
         || annotation_phrases.iter().any(|p| {
             find_token_phrase_index(&tokens, p)
                 .is_some_and(|idx| !token_has_preceding_negation(&tokens, idx))
         });
-    let has_pos_circle = tokens.iter().enumerate().any(|(idx, &t)| {
-        t == "circle"
-            && !token_has_preceding_negation(&tokens, idx)
-            && !has_canvas_context
-            && !has_pos_draw_phrase
-    });
+    let has_pos_circle = !has_explicit_canvas_app
+        && tokens.iter().enumerate().any(|(idx, &t)| {
+            matches!(t, "circle" | "circles")
+                && !token_has_preceding_negation(&tokens, idx)
+                && !has_canvas_context
+                && (!has_pos_draw_phrase || has_overlay_target_cue)
+        });
     let global_no_annotations = contains_token_phrase_slice(&tokens, &["without", "annotations"])
         || contains_token_phrase_slice(&tokens, &["without", "annotation"])
         || contains_token_phrase_slice(&tokens, &["no", "annotations"])

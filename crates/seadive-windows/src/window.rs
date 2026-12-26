@@ -23,12 +23,13 @@ use windows::Win32::UI::Accessibility::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DispatchMessageW, EnumWindows, FindWindowExW, GWL_EXSTYLE, GetClassNameW,
     GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, MSG, MoveWindow, MsgWaitForMultipleObjects, OBJID_CLIENT, PM_NOREMOVE,
-    PM_REMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, QS_ALLINPUT, SM_CXSCREEN,
-    SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    SetWindowDisplayAffinity, ShowWindow, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WM_CLOSE,
-    WM_QUIT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    GetWindowDisplayAffinity, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MSG, MoveWindow,
+    MsgWaitForMultipleObjects, OBJID_CLIENT, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, QS_ALLINPUT, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowDisplayAffinity, ShowWindow,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE, WM_QUIT, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR, w};
@@ -52,11 +53,40 @@ pub(crate) fn to_hwnd(id: WindowId) -> HWND {
     HWND(id.0 as *mut _)
 }
 
+/// Sets whether `hwnd` is excluded from DXGI Desktop Duplication and WGC capture (`WDA_EXCLUDEFROMCAPTURE` vs `WDA_NONE`).
+pub(crate) fn set_window_capture_excluded(hwnd: HWND, excluded: bool) {
+    let affinity = if excluded {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    // SAFETY: `hwnd` is a live window owned by the calling UI thread; ignored gracefully on older OS builds.
+    let _ = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+}
+
 /// Excludes a Seadive overlay window from DXGI Desktop Duplication and WGC capture on
 /// Windows 10 2004+ (build 19041+) with zero flicker and zero sleep.
 pub(crate) fn exclude_window_from_capture(hwnd: HWND) {
-    // SAFETY: `hwnd` is a live window owned by the calling UI thread; ignored gracefully on older OS builds.
-    let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    set_window_capture_excluded(hwnd, true);
+}
+
+/// Forces DWM to commit pending display-affinity / layered surface updates before capture.
+pub fn flush_dwm_frame() {
+    // SAFETY: Process-wide DWM composition fence taking no pointers.
+    let _ = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() };
+}
+
+/// Queries whether `hwnd_raw` currently carries `WDA_EXCLUDEFROMCAPTURE` (used for diagnostics/tests).
+#[must_use]
+pub fn window_capture_affinity_excluded(hwnd_raw: isize) -> Option<bool> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    let mut affinity = 0u32;
+    // SAFETY: Queries affinity into valid stack `u32` for caller-supplied HWND.
+    unsafe { GetWindowDisplayAffinity(HWND(hwnd_raw as *mut _), &mut affinity) }
+        .ok()
+        .map(|()| affinity == WDA_EXCLUDEFROMCAPTURE.0)
 }
 
 /// Deterministic window arrangement mode executed via native `ShowWindow`/`MoveWindow`.

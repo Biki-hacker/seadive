@@ -999,12 +999,21 @@ impl OpenAiProvider {
         let is_anthropic = is_anthropic_endpoint(&config.base_url);
         // Live A/B benchmarks on Gemini OpenAI-compat (`gemini-3.5-flash-lite`) measured strict
         // 28-variant `json_schema` adding +1.0..2.5s TTFT and 2.2-4.2x output tokens vs `json_object`.
-        let initial_schema_mode =
-            if thinking_provider_family(&config.base_url) == ThinkingProviderFamily::Google {
-                SCHEMA_MODE_JSON_OBJECT
-            } else {
-                SCHEMA_MODE_STRICT
-            };
+        // DeepSeek/Sarvam endpoints also stall or emit excessive nulls under huge nested strict grammars,
+        // while Rust strictly validates every parsed action locally.
+        let family = thinking_provider_family(&config.base_url);
+        let host_lower = extract_url_host(&config.base_url)
+            .map(|h| h.to_ascii_lowercase())
+            .unwrap_or_default();
+        let initial_schema_mode = if matches!(
+            family,
+            ThinkingProviderFamily::Google | ThinkingProviderFamily::DeepSeek
+        ) || host_lower.ends_with("sarvam.ai")
+        {
+            SCHEMA_MODE_JSON_OBJECT
+        } else {
+            SCHEMA_MODE_STRICT
+        };
         let vision = config.vision_enabled;
         Ok(Self {
             client,
@@ -1871,6 +1880,15 @@ impl OpenAiProvider {
                             });
                         }
                         Err(_) => {
+                            if active_schema_mode == SCHEMA_MODE_STRICT && compat_downgrades < 5 {
+                                tracing::debug!(
+                                    "provider timed out under strict json_schema; falling back to json_object immediately"
+                                );
+                                self.schema_mode
+                                    .store(SCHEMA_MODE_JSON_OBJECT, Ordering::Relaxed);
+                                compat_downgrades += 1;
+                                continue 'compat_retry;
+                            }
                             if attempt < self.config.max_retries {
                                 wait_backoff(attempt, cancel).await?;
                                 break 'compat_retry;
@@ -2538,6 +2556,7 @@ const ACTION_SEMANTIC_HINTS: &str = "\
 Semantics (enforced by JSON schema):\n\
 - `keys` for `press_key`/`key_hold`: ctrl, shift, alt, win, enter, tab, esc, backspace, space, delete, insert, home, end, page_up, page_down, up, down, left, right, f1..f24, a..z, 0..9, punctuation, numpad0..9, media keys.\n\
 - `drag` supports 2..=256 screen points; `canvas_rect` / `click` / `annotate_screen` use physical virtual-screen pixels.\n\
+- `annotate_screen` supports `mode:\"replace\"|\"upsert\"|\"remove\"`, `layer`, `ids`, `ttl_ms`, `anchor:{\"kind\":\"screen\"}|{\"kind\":\"window\",\"window\":<id>}`, `spotlight:{\"cutouts\":[{\"rect\":<Rect>,\"shape\":\"rounded_box\"|\"circle\"}],\"dim_opacity_bps\":500..=6500}`, and shapes `box|circle|ellipse|line|arrow|polyline|spline|arc|bezier|path|text|badge|card|progress|svg` (static safe SVG <=32KB in `rect`; hex `#RRGGBB[AA]`, `dashed`, `filled`, `arrow_head:\"end\"|\"both\"|\"curved\"`, `animation:\"fade_in\"|\"draw_in\"|\"pulse\"`). Omit unused/null optional fields in JSON output. Prefer `upsert` + `id` or `ttl_ms` for incremental updates (lower token cost). Verification screenshots unmask drawings briefly while keeping notch, buttons, and Y/N prompts hidden.\n\
 - `CanvasPrimitive` points inside `draw_canvas` use normalized `0..=1000` Y-down coordinates inside `canvas_rect`.\n\
 - `browser_*` `endpoint_port` and `target_id` must match `context.browser`; `selector` must be standard CSS or `ax:<backendDOMNodeId>` (never `:has-text()`/`text=`). Call `browser_type` on a `<select>` to choose an option.\n\
 - `target: {\"kind\":\"element_id\",\"value\":<id>}` resolves to the matching `id` in `context.som_marks`, `context.elements`, or `context.browser.elements` (IDs remain stable across `is_diff: true` turns until a window/URL switch).\n\
@@ -2596,7 +2615,7 @@ Allowed ActionKind objects (tag field \"action\"):\n\
 - {\"action\":\"browser_extract\",\"endpoint_port\":<u16>,\"target_id\":null|<string>,\"selector\":<string>}\n\
 - {\"action\":\"browser_click\",\"endpoint_port\":<u16>,\"target_id\":null|<string>,\"selector\":<string>}\n\
 - {\"action\":\"browser_type\",\"endpoint_port\":<u16>,\"target_id\":null|<string>,\"selector\":<string>,\"text\":<string>}\n\
-- {\"action\":\"annotate_screen\",\"title\":null|<string>,\"message\":null|<string>,\"annotations\":[{\"shape\":\"box\"|\"circle\"|\"arrow\"|\"text\",\"color\":\"cyan\"|\"amber\"|\"green\"|\"red\",\"rect\":null|{\"left\":<int>,\"top\":<int>,\"right\":<int>,\"bottom\":<int>},\"point\":null|{\"x\":<int>,\"y\":<int>},\"radius\":null|<int 4..=1000>,\"from\":null|{\"x\":<int>,\"y\":<int>},\"to\":null|{\"x\":<int>,\"y\":<int>},\"label\":null|<string>,\"step\":null|<int>}],\"clear\":<bool>}\n\
+- {\"action\":\"annotate_screen\",\"title\":null|<string>,\"message\":null|<string>,\"annotations\":[{\"shape\":\"box\"|\"circle\"|\"ellipse\"|\"line\"|\"arrow\"|\"polyline\"|\"spline\"|\"arc\"|\"bezier\"|\"path\"|\"text\"|\"badge\"|\"card\"|\"progress\"|\"svg\",\"color\":\"cyan\"|\"amber\"|\"green\"|\"red\",\"id\":null|<str>,\"rect\":null|<Rect>,\"point\":null|<pt>,\"radius\":null|<int>,\"rx\":null|<int>,\"ry\":null|<int>,\"start_deg\":null|<int>,\"end_deg\":null|<int>,\"from\":null|<pt>,\"to\":null|<pt>,\"control\":null|<pt>,\"control2\":null|<pt>,\"points\":null|[<pt>],\"closed\":<bool>,\"d\":null|<svg path>,\"svg\":null|<static SVG>,\"label\":null|<str>,\"value\":null|<str>,\"progress_pct\":null|<0..100>,\"step\":null|<int>,\"stroke_hex\":null|<#RRGGBB[AA]>,\"fill_hex\":null|<#RRGGBB[AA]>,\"stroke_width_tenths\":null|<5..240>,\"dashed\":<bool>,\"filled\":<bool>,\"arrow_head\":null|\"end\"|\"none\"|\"both\"|\"curved\",\"animation\":\"none\"|\"fade_in\"|\"pulse\"|\"draw_in\",\"ttl_ms\":null|<ms>}],\"clear\":<bool>,\"mode\":\"replace\"|\"upsert\"|\"remove\",\"layer\":null|<str>,\"ids\":[],\"ttl_ms\":null|<ms>,\"anchor\":{\"kind\":\"screen\"}|{\"kind\":\"window\",\"window\":<id>},\"spotlight\":null|{\"cutouts\":[{\"rect\":<Rect>,\"shape\":\"rounded_box\"|\"circle\"}],\"dim_opacity_bps\":500..6500},\"verify_overlay\":<bool>}\n\
 Keys for press_key/key_hold: modifiers (ctrl, shift, alt, win), enter, tab, esc, backspace, space, delete, insert, home, end, page_up, page_down, up, down, left, right, f1..f24, a..z, 0..9, punctuation (+, -, =, [, ], /, \\, ;, ', ,, ., `), numpad0..9, media keys.\n\
 Drag supports 2..=256 screen points for sliders, drag-and-drop, text selection, or continuous canvas strokes.\n\
 CanvasPrimitive shapes (normalized 0..=1000 space inside `canvas_rect`, Y-down): {\"kind\":\"circle\",\"center\":{\"x\":500,\"y\":350},\"radius\":130} | {\"kind\":\"ellipse\",\"center\":{\"x\":500,\"y\":600},\"rx\":140,\"ry\":160} | {\"kind\":\"arc\",\"center\":{\"x\":500,\"y\":380},\"rx\":40,\"ry\":25,\"start_deg\":0,\"end_deg\":180} | {\"kind\":\"line\",\"from\":{\"x\":<int>,\"y\":<int>},\"to\":{\"x\":<int>,\"y\":<int>}} | {\"kind\":\"polyline\",\"points\":[...],\"closed\":<bool>} | {\"kind\":\"spline\",\"points\":[...],\"closed\":<bool>} | {\"kind\":\"rect\",\"left\":<int>,\"top\":<int>,\"right\":<int>,\"bottom\":<int>} | {\"kind\":\"quadratic_bezier\",\"start\":<pt>,\"control\":<pt>,\"end\":<pt>}.\n

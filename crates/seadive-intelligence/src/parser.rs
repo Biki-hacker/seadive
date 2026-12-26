@@ -187,7 +187,7 @@ fn canonical_action_name(raw: &str) -> String {
         "invoke" => "invoke_control".to_string(),
         "select" => "select_control_item".to_string(),
         "focus" => "focus_window".to_string(),
-        "annotate" => "annotate_screen".to_string(),
+        "annotate" | "overlay" | "draw_overlay" | "draw_svg" => "annotate_screen".to_string(),
         "draw" | "canvas_draw" => "draw_canvas".to_string(),
         _ => lowered,
     }

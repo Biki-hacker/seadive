@@ -2983,6 +2983,7 @@ fn render_notch_window(hwnd: HWND, state: &mut NotchWindowState) {
         );
         if !state.hwnd_shown {
             state.hwnd_shown = true;
+            crate::window::exclude_window_from_capture(hwnd);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,
